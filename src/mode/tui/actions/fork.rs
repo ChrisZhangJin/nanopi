@@ -328,6 +328,9 @@ pub(in crate::mode::tui) async fn execute_fork(
 
     app.model_probe = None;
     app.session_id = new_session_id.to_string();
+    app.trace = session::read_session(&new_path)
+        .map(|(_, e)| Trace::from_entries(&e))
+        .unwrap_or_default();
     refresh_status(app, agent_slot).await;
     start_resume_compact(app, agent_slot);
     app.input.clear();

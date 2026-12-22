@@ -761,12 +761,12 @@ pub(in crate::mode::tui) fn poll_agent_timelines(
         // The running tool's usual duration, when its class has a baseline.
         info.tool_expect = app.watchdog.expect_hint(&info.id);
     }
-    if let Some(p) = app.agent_panel.as_mut() {
-        p.view.watch_note = app.watchdog.info_line(&p.view.id);
-        p.view.tool_expect = snapshot
+    if let Some(view) = app.agent_panel.as_mut().and_then(|p| p.view.as_mut()) {
+        view.watch_note = app.watchdog.info_line(&view.id);
+        view.tool_expect = snapshot
             .iter()
-            .any(|e| e.id == p.view.id && !e.state.is_terminal())
-            .then(|| app.watchdog.expect_line(&p.view.id))
+            .any(|e| e.id == view.id && !e.state.is_terminal())
+            .then(|| app.watchdog.expect_line(&view.id))
             .flatten();
     }
 }

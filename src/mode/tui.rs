@@ -92,12 +92,13 @@ mod scrollback;
 mod status_lines;
 mod submit;
 mod terminal;
+mod trace_view;
 mod turn_policy;
 use self::{
     actions::*, cards::*, commands::*, dock_layout::*, draw::*, effort_background::*,
     event_loop::*, follow_up::*, goal::*, image::*, keymap::*, model_picker::*, panels::*,
     panes::*, profile_cmd::*, prompts::*, quit::*, reload::*, routing::*, scrollback::*,
-    status_lines::*, submit::*, terminal::*,
+    status_lines::*, submit::*, terminal::*, trace_view::*,
 };
 
 /// Slash commands available in the palette.
@@ -1730,6 +1731,11 @@ struct App {
     stream_buf: String,
     /// The think and tools panes of the running turn (`panes.rs`).
     panes: Panes,
+    /// Every tool call and thought of the session, for the Trace panel.
+    trace: Trace,
+    /// `Some` while the Trace panel holds the right column; the split
+    /// screen itself is `agent_panel`, with no agent view.
+    trace_view: Option<TraceView>,
     /// While true the status strip shows `✻ thinking · NNs`. Set by the
     /// first `ThinkingDelta` of a run; cleared by the first real content
     /// event (text/tool/error/skill), by Esc, and at turn end.
@@ -1959,6 +1965,8 @@ impl App {
             turn_count: 0,
             stream_buf: String::new(),
             panes: Panes::default(),
+            trace: Trace::default(),
+            trace_view: None,
             thinking_active: false,
             thinking_started_at: None,
             pending_tool_calls: Vec::new(),

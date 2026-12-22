@@ -109,6 +109,107 @@ pub fn recent(n: usize) -> Vec<Recorded> {
         .collect()
 }
 
+// ── scroll state ─────────────────────────────────────────────────────
+
+/// Tail-following scroll of a column of wrapped rows, shared by the right
+/// column's views. The interior mutability lets draw code clamp it.
+#[derive(Default)]
+pub struct Scroll {
+    /// Content rows scrolled up from the bottom; 0 follows the tail.
+    up: std::cell::Cell<usize>,
+    at_top: std::cell::Cell<bool>,
+    /// The content rows of the last draw: the size of one scroll page.
+    /// 0 before the first draw (then a page scrolls a single row).
+    rows: std::cell::Cell<usize>,
+    /// The most rows there are above the tail, as of the last draw
+    /// (`None` before the first one: unbounded).
+    max_up: std::cell::Cell<Option<usize>>,
+    /// While scrolled up: the row count the view is anchored to, so new
+    /// output does not move it.
+    anchor: std::cell::Cell<Option<usize>>,
+}
+
+impl Scroll {
+    /// Scroll by whole pages (positive = up). A page is the content
+    /// height of the last draw (one row before the first draw).
+    pub fn page(&self, pages: i32) {
+        let step = self.rows.get().max(1) as i64;
+        let rows = (pages as i64).saturating_mul(step);
+        self.by(rows.clamp(i32::MIN as i64, i32::MAX as i64) as i32);
+    }
+
+    /// Scroll by single content rows (positive = up), never past the top.
+    pub fn by(&self, rows: i32) {
+        if self.at_top.get() {
+            if rows >= 0 {
+                return;
+            }
+            self.at_top.set(false);
+        }
+        let cur = self.up.get();
+        let next = if rows >= 0 {
+            cur.saturating_add(rows as usize)
+        } else {
+            cur.saturating_sub(rows.unsigned_abs() as usize)
+        };
+        self.up
+            .set(next.min(self.max_up.get().unwrap_or(usize::MAX)));
+        if self.up.get() == 0 {
+            self.anchor.set(None);
+        }
+    }
+
+    /// Jump to the top of what is shown (`Home`). Before the first draw
+    /// the page count is unknown; the draw clamps it.
+    pub fn to_top(&self) {
+        self.at_top.set(true);
+    }
+
+    /// Back to the live tail (`End`).
+    pub fn to_bottom(&self) {
+        self.at_top.set(false);
+        self.up.set(0);
+        self.anchor.set(None);
+    }
+
+    /// Content rows the view is scrolled up, as of the last draw.
+    pub fn rows_up(&self) -> usize {
+        self.up.get()
+    }
+
+    /// The `(top, bottom)` rows to show of `total`, in a `height`-row view.
+    pub fn window(&self, total: usize, height: usize) -> (usize, usize) {
+        self.rows.set(height);
+        let anchored_total = self.anchor.get().unwrap_or(total).min(total);
+        let max_up = anchored_total.saturating_sub(height);
+        self.max_up.set(Some(max_up));
+        let up = if self.at_top.get() {
+            max_up
+        } else {
+            self.up.get().min(max_up)
+        };
+        self.up.set(up);
+        let base = if up == 0 {
+            self.anchor.set(None);
+            total
+        } else {
+            // Anchor on first draw after scrolling up; later output is below.
+            self.anchor.set(Some(anchored_total));
+            anchored_total
+        };
+        let bottom = base.saturating_sub(up).max(height.min(total));
+        (bottom.saturating_sub(height), bottom)
+    }
+
+    /// Put row `top` of `total` at the top of the view.
+    pub fn set_top(&self, top: usize, total: usize, height: usize) {
+        let up = total.saturating_sub(height).saturating_sub(top);
+        self.at_top.set(false);
+        self.up.set(up);
+        self.anchor.set((up > 0).then_some(total));
+    }
+}
+
 // ── the panel's view state ───────────────────────────────────────────
 
 /// Which view the panel shows. Every tab reads the agent directory, so
@@ -349,18 +450,9 @@ pub struct PanelView {
     /// Timeline tab loader: change check and background rebuild (finding 8).
     timeline: TimelineLoad,
     lines: Vec<CardLine>,
-    /// Content rows scrolled up from the bottom; 0 follows the tail.
-    up: std::cell::Cell<usize>,
-    /// Brief opens at its heading, even if it loads after the first draw.
-    at_top: std::cell::Cell<bool>,
-    /// The content rows of the last draw: the size of one scroll page.
-    /// 0 before the first draw (then a page scrolls a single row).
-    rows: std::cell::Cell<usize>,
-    /// The most rows there are above the tail, as of the last draw.
-    max_up: std::cell::Cell<usize>,
-    /// While scrolled up: the row count the view is anchored to, so new
-    /// output from the agent does not move it.
-    anchor: std::cell::Cell<Option<usize>>,
+    /// Brief and Workflow open at their heading, even if the content
+    /// loads after the first draw.
+    scroll: Scroll,
     pub state: AgentState,
     started: Instant,
     finished: Option<Instant>,
@@ -391,17 +483,14 @@ impl PanelView {
             request_detail: false,
             timeline: TimelineLoad::default(),
             lines: Vec::new(),
-            up: std::cell::Cell::new(0),
-            at_top: std::cell::Cell::new(true),
-            rows: std::cell::Cell::new(0),
-            max_up: std::cell::Cell::new(usize::MAX),
-            anchor: std::cell::Cell::new(None),
+            scroll: Scroll::default(),
             state: entry.state,
             started: entry.started,
             finished: entry.finished,
             watch_note: None,
             tool_expect: None,
         };
+        v.scroll.to_top();
         v.refresh(Some(entry));
         v
     }
@@ -548,7 +637,9 @@ impl PanelView {
         self.timeline.checked = None;
         self.timeline.built = None;
         self.scroll_to_bottom();
-        self.at_top.set(tab == Tab::Brief || tab == Tab::Workflow);
+        if tab == Tab::Brief || tab == Tab::Workflow {
+            self.scroll.to_top();
+        }
         let what = match self.tab {
             Tab::Brief => "brief",
             Tab::Workflow => "workflow",
@@ -630,51 +721,29 @@ impl PanelView {
         self.tab
     }
 
-    /// Scroll by whole pages (positive = up). A page is the content
-    /// height of the last draw (one row before the first draw).
+    /// Scroll by whole pages (positive = up).
     pub fn scroll(&mut self, pages: i32) {
-        let step = self.rows.get().max(1) as i64;
-        let rows = (pages as i64).saturating_mul(step);
-        let rows = rows.clamp(i32::MIN as i64, i32::MAX as i64) as i32;
-        self.scroll_rows(rows);
+        self.scroll.page(pages);
     }
 
     /// Scroll by single content rows (positive = up), never past the top.
     pub fn scroll_rows(&mut self, rows: i32) {
-        if self.at_top.get() {
-            if rows >= 0 {
-                return;
-            }
-            self.at_top.set(false);
-        }
-        let cur = self.up.get();
-        let next = if rows >= 0 {
-            cur.saturating_add(rows as usize)
-        } else {
-            cur.saturating_sub(rows.unsigned_abs() as usize)
-        };
-        self.up.set(next.min(self.max_up.get()));
-        if self.up.get() == 0 {
-            self.anchor.set(None);
-        }
+        self.scroll.by(rows);
     }
 
-    /// Jump to the top of what is shown (`Home`). Before the first draw
-    /// the page count is unknown; the draw clamps it.
+    /// Jump to the top of what is shown (`Home`).
     pub fn scroll_to_top(&mut self) {
-        self.at_top.set(true);
+        self.scroll.to_top();
     }
 
     /// Back to the live tail (`End`).
     pub fn scroll_to_bottom(&mut self) {
-        self.at_top.set(false);
-        self.up.set(0);
-        self.anchor.set(None);
+        self.scroll.to_bottom();
     }
 
     /// Content rows the view is scrolled up, as of the last draw.
     pub fn rows_up(&self) -> usize {
-        self.up.get()
+        self.scroll.rows_up()
     }
 
     /// Whether the clock in the title is still moving.
@@ -1337,11 +1406,12 @@ pub fn draw_panel(buf: &mut Buffer, area: Rect, v: &PanelView, now: Instant, ctx
     }
     let width = inner.width as usize;
     let height = inner.height as usize;
-    // The page size for `scroll`: the content rows of this draw.
-    v.rows.set(height);
     let mut rows: Vec<Line> = Vec::new();
     let mut top = 0usize;
     let mut bottom = 0usize;
+    if height == 0 || width == 0 {
+        v.scroll.window(0, height);
+    }
     if width > 0 && height > 0 {
         let mut push = |text: &str, kind| {
             for piece in wrap(text, width) {
@@ -1394,27 +1464,7 @@ pub fn draw_panel(buf: &mut Buffer, area: Rect, v: &PanelView, now: Instant, ctx
                 Style::default().fg(Color::DarkGray),
             )));
         }
-        let total = rows.len();
-        let anchored_total = v.anchor.get().unwrap_or(total).min(total);
-        let max_up = anchored_total.saturating_sub(height);
-        v.max_up.set(max_up);
-        let up = if v.at_top.get() {
-            max_up
-        } else {
-            v.up.get().min(max_up)
-        };
-        v.up.set(up);
-        let base = if up == 0 {
-            v.anchor.set(None);
-            total
-        } else {
-            // Anchor on first draw after scrolling up; later output is below.
-            let a = anchored_total;
-            v.anchor.set(Some(a));
-            a
-        };
-        bottom = base.saturating_sub(up).max(height.min(total));
-        top = bottom.saturating_sub(height);
+        (top, bottom) = v.scroll.window(rows.len(), height);
     }
     // The tab name lives here as well as in the tab bar: the title is
     // already tight at the narrowest supported width and "read-only" must
@@ -1456,6 +1506,36 @@ pub fn draw_panel(buf: &mut Buffer, area: Rect, v: &PanelView, now: Instant, ctx
             v.tab.label()
         )
     };
+    draw_frame(
+        buf,
+        area,
+        focused,
+        border,
+        &panel_title(v, now, ctx.pos),
+        hint,
+    );
+    if let Some(row) = tab_row {
+        Paragraph::new(Line::from(tab_spans(v, row.width as usize))).render(row, buf);
+    }
+    for (row, text, colour) in pinned {
+        Paragraph::new(Line::from(Span::styled(text, Style::default().fg(colour))))
+            .render(row, buf);
+    }
+    if width > 0 && height > 0 {
+        Paragraph::new(rows[top..bottom].to_vec()).render(inner, buf);
+    }
+}
+
+/// The right column's border, title, focus marker and bottom hint.
+/// Returns the inner area.
+pub fn draw_frame(
+    buf: &mut Buffer,
+    area: Rect,
+    focused: bool,
+    border: Color,
+    title: &str,
+    hint: String,
+) -> Rect {
     // Double border + `● focus` while focused; plain, dim border otherwise.
     let mark = if focused { FOCUS_MARK } else { "" };
     let title_w = (area.width.saturating_sub(2) as usize).saturating_sub(mark.chars().count());
@@ -1472,10 +1552,7 @@ pub fn draw_panel(buf: &mut Buffer, area: Rect, v: &PanelView, now: Instant, ctx
             BorderType::Plain
         })
         .border_style(Style::default().fg(border))
-        .title(Span::styled(
-            truncate_to_width(&panel_title(v, now, ctx.pos), title_w),
-            title_style,
-        ))
+        .title(Span::styled(truncate_to_width(title, title_w), title_style))
         .title_bottom(Span::styled(hint, Style::default().fg(Color::DarkGray)));
     if focused && title_w > 0 {
         block = block.title(
@@ -1488,17 +1565,9 @@ pub fn draw_panel(buf: &mut Buffer, area: Rect, v: &PanelView, now: Instant, ctx
             .right_aligned(),
         );
     }
+    let inner = block.inner(area);
     block.render(area, buf);
-    if let Some(row) = tab_row {
-        Paragraph::new(Line::from(tab_spans(v, row.width as usize))).render(row, buf);
-    }
-    for (row, text, colour) in pinned {
-        Paragraph::new(Line::from(Span::styled(text, Style::default().fg(colour))))
-            .render(row, buf);
-    }
-    if width > 0 && height > 0 {
-        Paragraph::new(rows[top..bottom].to_vec()).render(inner, buf);
-    }
+    inner
 }
 
 /// The resident tab bar: every view of the panel named on one row, the
@@ -1507,21 +1576,33 @@ pub fn draw_panel(buf: &mut Buffer, area: Rect, v: &PanelView, now: Instant, ctx
 /// then fall back to the current tab alone; the row never wraps (a
 /// `Paragraph` without a wrap config clips instead).
 fn tab_spans(v: &PanelView, width: usize) -> Vec<Span<'static>> {
+    let names: Vec<_> = Tab::ALL
+        .iter()
+        .map(|t| (t.label(), t.short_label()))
+        .collect();
+    let current = Tab::ALL.iter().position(|t| *t == v.tab).unwrap_or(0);
+    tab_bar(&names, current, width)
+}
+
+/// A tab bar over `(name, short name)` pairs.
+pub fn tab_bar(
+    names: &[(&'static str, &'static str)],
+    current: usize,
+    width: usize,
+) -> Vec<Span<'static>> {
+    let active = Style::default()
+        .fg(Color::Yellow)
+        .add_modifier(Modifier::BOLD);
     let build = |short: bool| {
         let mut spans: Vec<Span<'static>> = Vec::new();
         let mut sep = "";
-        for t in Tab::ALL {
+        for (i, (long, brief)) in names.iter().enumerate() {
             if !sep.is_empty() {
                 spans.push(Span::raw(sep));
             }
-            let name = if short { t.short_label() } else { t.label() };
-            if t == v.tab {
-                spans.push(Span::styled(
-                    format!("[{name}]"),
-                    Style::default()
-                        .fg(Color::Yellow)
-                        .add_modifier(Modifier::BOLD),
-                ));
+            let name = if short { brief } else { long };
+            if i == current {
+                spans.push(Span::styled(format!("[{name}]"), active));
             } else {
                 spans.push(Span::styled(
                     name.to_string(),
@@ -1546,12 +1627,7 @@ fn tab_spans(v: &PanelView, width: usize) -> Vec<Span<'static>> {
     if measure(&short) <= width {
         return short;
     }
-    vec![Span::styled(
-        format!("[{}]", v.tab.label()),
-        Style::default()
-            .fg(Color::Yellow)
-            .add_modifier(Modifier::BOLD),
-    )]
+    vec![Span::styled(format!("[{}]", names[current].0), active)]
 }
 
 /// Draw the recent conversation into `area`, bottom-aligned.

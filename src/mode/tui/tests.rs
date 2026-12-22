@@ -3572,10 +3572,10 @@ fn panes_show_think_above_tools_above_pending() {
         text.find(needle)
             .unwrap_or_else(|| panic!("{needle} missing:\n{text}"))
     };
-    assert!(at("▾ thinking · ctrl+t to collapse") < at("plan the change"));
+    assert!(at("── thinking") < at("plan the change"));
     assert!(at("plan the change") < at("想一想"));
-    assert!(at("想一想") < at("▾ tools · ctrl+l to collapse"));
-    assert!(at("▾ tools") < at("✓ bash  cargo test  1.2s"));
+    assert!(at("想一想") < at("── tools"));
+    assert!(at("── tools") < at("✓ bash  cargo test  1.2s"));
     assert!(at("✓ bash") < at("prog 100%"));
     assert!(at("prog 100%") < at("Pending"));
     assert!(!text.contains('\u{1b}') && !text.contains("[31m") && !text.contains("prog 1%"));
@@ -3608,28 +3608,15 @@ fn panes_keep_the_newest_rows_and_wrap_wide_text() {
 }
 
 #[test]
-fn panes_collapse_to_a_header_and_hide_without_content_or_turn() {
+fn panes_hide_without_content_or_turn() {
     let mut app = pane_app();
-    app.panes.think_collapsed = true;
-    let text = dock_screen(&mut app, 80, 40);
-    assert!(text.contains("▸ thinking · ctrl+t to expand"), "{text}");
-    assert!(!text.contains("plan the change"), "{text}");
-    assert!(text.contains("prog 100%"), "{text}");
-    app.panes.tools_collapsed = true;
-    let text = dock_screen(&mut app, 80, 40);
-    assert!(text.contains("▸ tools · ctrl+l to expand"), "{text}");
-    assert!(!text.contains("prog 100%"), "{text}");
-    assert_eq!(wanted_dock_height_at(&app, 80, 40), DOCK_HEIGHT + 2);
-
-    // The preference outlives the turn's content.
     app.panes.clear();
-    assert!(app.panes.think_collapsed && app.panes.tools_collapsed);
     assert_eq!(wanted_dock_height_at(&app, 80, 40), DOCK_HEIGHT);
 
     let mut app = pane_app();
     app.turn_started_at = None;
     assert_eq!(wanted_dock_height_at(&app, 80, 40), DOCK_HEIGHT);
-    assert!(!dock_screen(&mut app, 80, 40).contains("▾"));
+    assert!(!dock_screen(&mut app, 80, 40).contains("── "));
 }
 
 #[test]
@@ -3664,7 +3651,7 @@ fn panes_shrink_on_short_terminals_and_hide_under_an_overlay() {
         SlashCmd::Quit,
     )]));
     assert_eq!(wanted_dock_height_at(&app, 80, 40), DOCK_HEIGHT);
-    assert!(!dock_screen(&mut app, 80, 40).contains("▾"));
+    assert!(!dock_screen(&mut app, 80, 40).contains("── "));
 }
 
 #[test]
@@ -3673,28 +3660,6 @@ fn a_shrinking_pane_keeps_the_dock_top() {
     assert_eq!(dock_top(old, 40, 10, true), 18, "no blank block above");
     assert_eq!(dock_top(old, 40, 10, false), 30, "stays pinned");
     assert_eq!(dock_top(old, 40, 30, false), 18);
-}
-
-#[test]
-fn pane_keys_toggle_and_follow_rebinding() {
-    let mut app = mkapp();
-    let key = |c| KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL);
-    assert!(matches!(
-        interpret_key(&mut app, key('t')),
-        KeyAction::ToggleThinkPane
-    ));
-    assert!(matches!(
-        interpret_key(&mut app, key('l')),
-        KeyAction::ToggleToolsPane
-    ));
-    app.bindings.set(
-        crate::keys::ActionId::ToggleToolsPane,
-        "f5".parse().unwrap(),
-    );
-    app.turn_started_at = Some(std::time::Instant::now());
-    app.panes.call("c1", " read ", "x");
-    let text = dock_screen(&mut app, 80, 40);
-    assert!(text.contains("tools · f5 to collapse"), "{text}");
 }
 
 /// Regression: with `tool_exec_mode = "parallel"` (the default)
@@ -8000,7 +7965,7 @@ fn split_frame(
     view: &crate::mode::agent_panel::PanelView,
 ) -> (u16, Vec<String>) {
     let mut buf = Buffer::empty(area);
-    draw_split(&mut buf, area, app, view);
+    draw_split(&mut buf, area, app, Some(view));
     let (left, _) = crate::mode::agent_panel::split(area);
     let dock_h = app.dock_h;
     let rows = (left.height - dock_h..left.height)
@@ -10734,7 +10699,7 @@ fn panel_fixture(
     let view = crate::mode::agent_panel::PanelView::new(entry, None);
     app.agent_panel = Some(AgentPanel {
         term: Terminal::new(DockBackend::new()).unwrap(),
-        view,
+        view: Some(view),
         screen: AgentPanelScreen(false),
     });
     app.agent_panel_id = Some(shown.to_string());
@@ -10981,6 +10946,8 @@ fn t10_brackets_cycle_agents_and_keep_the_tab() {
         .as_mut()
         .unwrap()
         .view
+        .as_mut()
+        .unwrap()
         .show_tab(Tab::Workflow);
     let snap = reg.snapshot();
     let mut seen = Vec::new();
@@ -10988,8 +10955,8 @@ fn t10_brackets_cycle_agents_and_keep_the_tab() {
         cycle_agent_panel_in(&mut term, &mut app, &snap, 1).unwrap();
         seen.push(app.agent_panel_id.clone().unwrap());
         let p = app.agent_panel.as_ref().unwrap();
-        assert_eq!(p.view.id, *seen.last().unwrap());
-        assert_eq!(p.view.tab(), Tab::Workflow, "tab is kept");
+        assert_eq!(p.view.as_ref().unwrap().id, *seen.last().unwrap());
+        assert_eq!(p.view.as_ref().unwrap().tab(), Tab::Workflow, "tab is kept");
     }
     assert_eq!(
         seen,
@@ -11021,6 +10988,8 @@ fn t11_agents_id_with_an_open_panel_switches_in_place() {
         .as_mut()
         .unwrap()
         .view
+        .as_mut()
+        .unwrap()
         .show_tab(Tab::Workflow);
     // A marker on the open panel's terminal's backend: it survives only if
     // the panel was not torn down and rebuilt.
@@ -11038,8 +11007,8 @@ fn t11_agents_id_with_an_open_panel_switches_in_place() {
     open_agent_panel_in(&mut term, &mut app, &snap, "a2").unwrap();
     assert_eq!(app.agent_panel_id.as_deref(), Some("a2"));
     let p = app.agent_panel.as_ref().unwrap();
-    assert_eq!(p.view.id, "a2");
-    assert_eq!(p.view.tab(), Tab::Workflow);
+    assert_eq!(p.view.as_ref().unwrap().id, "a2");
+    assert_eq!(p.view.as_ref().unwrap().tab(), Tab::Workflow);
     assert!(p.screen.0 == false, "screen guard untouched");
     assert_eq!(
         p.term.backend().inline_size,
@@ -11065,10 +11034,10 @@ fn t12_agent_start_or_finish_does_not_change_the_shown_agent() {
     let snap = reg.snapshot();
     let mut app = app;
     if let Some(p) = app.agent_panel.as_mut() {
-        let entry = snap.iter().find(|e| e.id == p.view.id);
-        p.view.refresh(entry);
-        assert_eq!(p.view.id, "a1");
-        assert_eq!(p.view.state, Completed);
+        let entry = snap.iter().find(|e| e.id == p.view.as_ref().unwrap().id);
+        p.view.as_mut().unwrap().refresh(entry);
+        assert_eq!(p.view.as_ref().unwrap().id, "a1");
+        assert_eq!(p.view.as_ref().unwrap().state, Completed);
     }
     assert_eq!(app.agent_panel_id.as_deref(), Some("a1"));
     assert_eq!(
@@ -11770,4 +11739,228 @@ fn failure_reason_takes_a_report_headline_over_its_key_hint() {
     assert_eq!(failure_reason("boom"), "boom");
     let report = report_preview("[agent a1 finished: failed] x\n# Report\nwhy", 80, "ctrl+g");
     assert_eq!(failure_reason(&report), report.lines().next().unwrap());
+}
+
+// ── Trace panel ─────────────────────────────────────────────────────
+
+fn trace_press(app: &mut App, term: &mut Term, code: KeyCode, mods: KeyModifiers) {
+    match interpret_key(app, KeyEvent::new(code, mods)) {
+        KeyAction::ToggleTracePanel => toggle_trace_panel(term, app).unwrap(),
+        KeyAction::CloseAgentPanel => close_agent_panel(term, app).unwrap(),
+        KeyAction::ExpandTraceCall => app.trace_view.as_mut().unwrap().toggle_expand(&app.trace),
+        KeyAction::ScrollAgentPanelLines(n) => {
+            app.trace_view.as_mut().unwrap().lines(&app.trace, n)
+        }
+        KeyAction::ScrollAgentPanel(n) => app.trace_view.as_mut().unwrap().scroll_mut().page(n),
+        KeyAction::ScrollAgentPanelTop => app.trace_view.as_mut().unwrap().home(&app.trace),
+        KeyAction::ScrollAgentPanelBottom => app.trace_view.as_mut().unwrap().end(),
+        KeyAction::SwitchAgentPanelTab | KeyAction::CyclePanelTab(_) => {
+            app.trace_view.as_mut().unwrap().switch_tab()
+        }
+        _ => {}
+    }
+}
+
+fn trace_app(calls: usize) -> App {
+    let mut app = mkapp();
+    app.trace.new_turn();
+    app.trace.push_think("first thought\n想一想", true);
+    for i in 0..calls {
+        let id = format!("c{i}");
+        app.trace.call(&id, " $ ", &format!("cmd{i:02}"));
+        app.trace.result(
+            &id,
+            &format!("out{i:02}-a\n\u{1b}[31mout{i:02}-b"),
+            false,
+            12300,
+        );
+    }
+    app.trace.new_turn();
+    app.trace.push_think("second thought", true);
+    app
+}
+
+fn trace_screen(app: &mut App, width: u16, height: u16) -> String {
+    app.term_rows = height;
+    let area = Rect::new(0, 0, width, height);
+    let mut buf = Buffer::empty(area);
+    draw_split(&mut buf, area, app, None);
+    let mut out = String::new();
+    for y in 0..height {
+        let mut x = 0;
+        while x < width {
+            let sym = buf[(x, y)].symbol();
+            out.push_str(sym);
+            x += agents_strip::display_width(sym).max(1) as u16;
+        }
+        out.push('\n');
+    }
+    out
+}
+
+#[test]
+fn trace_panel_opens_and_closes_from_either_focus() {
+    use crate::mode::agent_panel::Focus;
+    let _g = crate::test_lock();
+    let mut app = trace_app(1);
+    let mut term = test_term();
+    let ctrl_t = (KeyCode::Char('t'), KeyModifiers::CONTROL);
+    let none = KeyModifiers::NONE;
+    for focus in [Focus::Panel, Focus::Console] {
+        trace_press(&mut app, &mut term, ctrl_t.0, ctrl_t.1);
+        assert!(app.trace_view.is_some() && app.agent_panel.is_some());
+        assert_eq!(app.agent_focus, Focus::Panel);
+        app.agent_focus = focus;
+        trace_press(&mut app, &mut term, ctrl_t.0, ctrl_t.1);
+        assert!(app.trace_view.is_none() && app.agent_panel.is_none());
+        assert_eq!(app.agent_focus, Focus::Console);
+    }
+    // F2 moves the focus; Esc closes only a focused panel.
+    trace_press(&mut app, &mut term, ctrl_t.0, ctrl_t.1);
+    trace_press(&mut app, &mut term, KeyCode::F(2), none);
+    assert_eq!(app.agent_focus, Focus::Console);
+    trace_press(&mut app, &mut term, KeyCode::Esc, none);
+    assert!(app.trace_view.is_some());
+    trace_press(&mut app, &mut term, KeyCode::F(2), none);
+    trace_press(&mut app, &mut term, KeyCode::Esc, none);
+    assert!(app.trace_view.is_none() && app.agent_panel.is_none());
+}
+
+#[test]
+fn trace_tools_select_expand_tabs_and_scroll() {
+    let mut app = trace_app(40);
+    app.trace_view = Some(TraceView::default());
+    app.agent_focus = crate::mode::agent_panel::Focus::Panel;
+    let mut term = test_term();
+    let none = KeyModifiers::NONE;
+    let text = trace_screen(&mut app, 120, 24);
+    assert!(text.contains("[Tools] · Think"), "{text}");
+    assert!(text.contains("✓ bash  cmd39  12.3s"), "{text}");
+    assert!(!text.contains("cmd00") && !text.contains("out39"), "{text}");
+
+    trace_press(&mut app, &mut term, KeyCode::Up, none);
+    trace_press(&mut app, &mut term, KeyCode::Enter, none);
+    let text = trace_screen(&mut app, 120, 24);
+    assert!(
+        text.contains("│ out38-a") && text.contains("│ out38-b"),
+        "{text}"
+    );
+    assert!(!text.contains("[31m") && !text.contains("out39"), "{text}");
+    trace_press(&mut app, &mut term, KeyCode::Enter, none);
+    assert!(!trace_screen(&mut app, 120, 24).contains("out38"));
+
+    trace_press(&mut app, &mut term, KeyCode::Home, none);
+    let text = trace_screen(&mut app, 120, 24);
+    assert!(text.contains("cmd00") && !text.contains("cmd39"), "{text}");
+    trace_press(&mut app, &mut term, KeyCode::PageDown, none);
+    assert!(!trace_screen(&mut app, 120, 24).contains("cmd00"));
+    trace_press(&mut app, &mut term, KeyCode::End, none);
+    assert!(trace_screen(&mut app, 120, 24).contains("cmd39"));
+
+    trace_press(&mut app, &mut term, KeyCode::Tab, none);
+    let text = trace_screen(&mut app, 120, 24);
+    assert!(text.contains("Tools · [Think]"), "{text}");
+    for part in [
+        "── turn 1 ──",
+        "first thought",
+        "想一想",
+        "── turn 2 ──",
+        "second thought",
+    ] {
+        assert!(text.contains(part), "{part}: {text}");
+    }
+    app.trace.push_think(&"\nmore".repeat(60), false);
+    trace_press(&mut app, &mut term, KeyCode::PageUp, none);
+    assert!(!trace_screen(&mut app, 120, 24).contains("first thought"));
+    trace_press(&mut app, &mut term, KeyCode::Home, none);
+    assert!(trace_screen(&mut app, 120, 24).contains("first thought"));
+    trace_press(&mut app, &mut term, KeyCode::Left, none);
+    assert!(trace_screen(&mut app, 120, 24).contains("[Tools]"));
+}
+
+#[test]
+fn trace_on_a_narrow_terminal_takes_the_whole_screen() {
+    use crate::mode::agent_panel::Focus;
+    let mut app = trace_app(2);
+    app.trace_view = Some(TraceView::default());
+    app.agent_focus = Focus::Panel;
+    let text = trace_screen(&mut app, 60, 20);
+    assert!(
+        text.starts_with('╔') && text.lines().next().unwrap().ends_with('╗'),
+        "{text}"
+    );
+    assert!(!text.contains("> "), "{text}");
+    app.agent_focus = Focus::Console;
+    let text = trace_screen(&mut app, 60, 20);
+    assert!(text.contains("> ") && !text.contains("[Tools]"), "{text}");
+    let text = trace_screen(&mut app, 120, 20);
+    assert!(text.contains("> ") && text.contains("[Tools]"), "{text}");
+}
+
+#[test]
+fn trace_and_agent_panel_share_the_right_column() {
+    use crate::agent_registry::AgentState::*;
+    let _g = crate::test_lock();
+    let (_d, reg, mut app, mut term) = panel_fixture(&[("one", Running)], "a1");
+    toggle_trace_panel(&mut term, &mut app).unwrap();
+    assert!(app.trace_view.is_some() && app.agent_panel_id.is_none());
+    assert!(app.agent_panel.as_ref().is_some_and(|p| p.view.is_none()));
+    open_agent_panel_in(&mut term, &mut app, &reg.snapshot(), "a1").unwrap();
+    assert!(app.trace_view.is_none());
+    assert_eq!(app.agent_panel_id.as_deref(), Some("a1"));
+    assert!(app.agent_panel.as_ref().is_some_and(|p| p.view.is_some()));
+    close_agent_panel(&mut term, &mut app).unwrap();
+    assert!(app.agent_panel.is_none() && app.trace_view.is_none());
+}
+
+#[test]
+fn trace_is_filled_by_replay_without_thinking() {
+    let _g = crate::test_lock();
+    let mut app = mkapp();
+    let mut term = test_term();
+    app.max_replay_entries = 0;
+    let entries = vec![
+        session::SessionEntry::ToolCall {
+            id: "c1".into(),
+            tool_name: "bash".into(),
+            arguments: serde_json::json!({"command": "echo hi"}),
+            timestamp: String::new(),
+        },
+        session::SessionEntry::ToolResult {
+            tool_call_id: "c1".into(),
+            content: "hi\n".into(),
+            images: Vec::new(),
+            is_error: true,
+            timestamp: String::new(),
+        },
+    ];
+    crate::mode::agent_panel::hold();
+    replay_history(&mut term, &mut app, &entries).unwrap();
+    crate::mode::agent_panel::release();
+    assert_eq!(app.trace.calls.len(), 1);
+    assert_eq!(app.trace.calls[0].output, ["hi"]);
+    assert_eq!(app.trace.calls[0].done, Some((true, 0)));
+    assert!(app.trace.thinks.is_empty());
+}
+
+#[test]
+fn trace_memory_is_bounded_and_drops_the_oldest() {
+    let mut t = Trace::default();
+    let big = "x".repeat(99) + "\n";
+    for i in 0..40 {
+        let id = format!("c{i}");
+        t.call(&id, " $ ", "big");
+        t.result(&id, &big.repeat(10_000), false, 1);
+    }
+    assert!(t.calls.back().unwrap().cut);
+    let kept: usize = t
+        .calls
+        .iter()
+        .flat_map(|c| &c.output)
+        .map(|l| l.len())
+        .sum();
+    assert!(kept <= TRACE_CAP && t.calls.len() < 40);
+    t.push_think(&"é".repeat(TRACE_CAP), true);
+    assert!(t.calls.is_empty());
+    assert!(t.thinks[0].text.len() <= TRACE_CAP);
 }

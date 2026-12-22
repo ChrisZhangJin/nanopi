@@ -191,8 +191,7 @@ fn action_toml_key(a: ActionId) -> &'static str {
         ActionId::OpenSettings => "open_settings",
         ActionId::FocusSwitch => "focus_switch",
         ActionId::ForceInsertQueued => "force_insert_queued",
-        ActionId::ToggleThinkPane => "toggle_think_pane",
-        ActionId::ToggleToolsPane => "toggle_tools_pane",
+        ActionId::ToggleTracePanel => "toggle_trace_panel",
     }
 }
 

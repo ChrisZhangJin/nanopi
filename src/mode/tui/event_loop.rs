@@ -385,10 +385,10 @@ pub(super) async fn run_app(
                     app.status_note = None;
                 }
                 // The live agent panel follows its agent's transcript.
-                if let Some(p) = app.agent_panel.as_mut() {
+                if let Some(view) = app.agent_panel.as_mut().and_then(|p| p.view.as_mut()) {
                     let snap = crate::agent_registry::global().map(|r| r.snapshot()).unwrap_or_default();
-                    let entry = snap.iter().find(|e| e.id == p.view.id);
-                    p.view.refresh(entry);
+                    let entry = snap.iter().find(|e| e.id == view.id);
+                    view.refresh(entry);
                 }
                 let compact_visible = crate::agent::compact_progress::snapshot(std::time::Instant::now()).is_some()
                     || crate::memory::dream_progress::snapshot().is_some();
@@ -492,6 +492,7 @@ pub(super) async fn run_app(
                             ))?;
                         }
                         app.panes.clear();
+                        app.trace.end_turn();
                         ag_rx = None;
                         cancel = None;
                         app.status = Status::Idle;

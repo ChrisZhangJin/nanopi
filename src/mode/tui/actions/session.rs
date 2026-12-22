@@ -88,6 +88,7 @@ pub(in crate::mode::tui) async fn session_actions(
             swap_agent_with_reason(agent_slot, new_agent, "new").await;
             app.model_probe = None;
             app.session_id = new_header.id.clone();
+            app.trace = Trace::default();
             app.usage = crate::event::Usage::default();
             app.endpoint_usage = crate::event::Usage::default();
             app.context_chars = 0;

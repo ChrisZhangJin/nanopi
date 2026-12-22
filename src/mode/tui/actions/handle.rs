@@ -249,43 +249,55 @@ pub(in crate::mode::tui) async fn handle_action(
         }
         KeyAction::CycleAgentPanel(delta) => cycle_agent_panel(term, app, delta)?,
         KeyAction::ScrollAgentPanel(pages) => {
-            if let Some(p) = app.agent_panel.as_mut() {
-                p.view.scroll(pages);
+            if let Some(v) = app.trace_view.as_mut() {
+                v.scroll_mut().page(pages);
+            } else if let Some(view) = app.agent_panel.as_mut().and_then(|p| p.view.as_mut()) {
+                view.scroll(pages);
             }
         }
         KeyAction::ScrollAgentPanelLines(rows) => {
-            if let Some(p) = app.agent_panel.as_mut() {
-                p.view.scroll_rows(rows);
+            if let Some(v) = app.trace_view.as_mut() {
+                v.lines(&app.trace, rows);
+            } else if let Some(view) = app.agent_panel.as_mut().and_then(|p| p.view.as_mut()) {
+                view.scroll_rows(rows);
             }
         }
         KeyAction::CyclePanelTab(delta) => {
-            if let Some(p) = app.agent_panel.as_mut() {
-                p.view.cycle_tab(delta);
+            if let Some(v) = app.trace_view.as_mut() {
+                v.switch_tab();
+            } else if let Some(view) = app.agent_panel.as_mut().and_then(|p| p.view.as_mut()) {
+                view.cycle_tab(delta);
             }
         }
         KeyAction::ScrollAgentPanelTop => {
-            if let Some(p) = app.agent_panel.as_mut() {
-                p.view.scroll_to_top();
+            if let Some(v) = app.trace_view.as_mut() {
+                v.home(&app.trace);
+            } else if let Some(view) = app.agent_panel.as_mut().and_then(|p| p.view.as_mut()) {
+                view.scroll_to_top();
             }
         }
         KeyAction::ScrollAgentPanelBottom => {
-            if let Some(p) = app.agent_panel.as_mut() {
-                p.view.scroll_to_bottom();
+            if let Some(v) = app.trace_view.as_mut() {
+                v.end();
+            } else if let Some(view) = app.agent_panel.as_mut().and_then(|p| p.view.as_mut()) {
+                view.scroll_to_bottom();
             }
         }
         KeyAction::ToggleAgentPanelDetail => {
-            if let Some(p) = app.agent_panel.as_mut() {
-                p.view.toggle_detail();
+            if let Some(view) = app.agent_panel.as_mut().and_then(|p| p.view.as_mut()) {
+                view.toggle_detail();
             }
         }
         KeyAction::SelectAgentPanelRequest(delta) => {
-            if let Some(p) = app.agent_panel.as_mut() {
-                p.view.select_request(delta);
+            if let Some(view) = app.agent_panel.as_mut().and_then(|p| p.view.as_mut()) {
+                view.select_request(delta);
             }
         }
         KeyAction::SwitchAgentPanelTab => {
-            if let Some(p) = app.agent_panel.as_mut() {
-                p.view.switch_tab();
+            if let Some(v) = app.trace_view.as_mut() {
+                v.switch_tab();
+            } else if let Some(view) = app.agent_panel.as_mut().and_then(|p| p.view.as_mut()) {
+                view.switch_tab();
             }
         }
         KeyAction::Effort(EffortCmd::Set(level)) => {
@@ -545,11 +557,11 @@ pub(in crate::mode::tui) async fn handle_action(
                 }
             }
         }
-        KeyAction::ToggleThinkPane => {
-            app.panes.think_collapsed = !app.panes.think_collapsed;
-        }
-        KeyAction::ToggleToolsPane => {
-            app.panes.tools_collapsed = !app.panes.tools_collapsed;
+        KeyAction::ToggleTracePanel => toggle_trace_panel(term, app)?,
+        KeyAction::ExpandTraceCall => {
+            if let Some(v) = app.trace_view.as_mut() {
+                v.toggle_expand(&app.trace);
+            }
         }
         KeyAction::CollapseAgentsStrip => {
             app.agents_strip_expanded = false;
@@ -1034,6 +1046,7 @@ pub(in crate::mode::tui) async fn handle_action(
             app.status = Status::Streaming;
             app.turn_started_at = Some(std::time::Instant::now());
             app.panes.clear();
+            app.trace.new_turn();
             reset_tips_for_turn(app);
             // Re-arm each plugin's per-turn notify allowance. Done from
             // the TUI's own turn-start path on purpose: the agent loop

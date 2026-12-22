@@ -120,6 +120,7 @@ pub(super) fn on_agent_event(term: &mut Term, app: &mut App, ev: AgentEvent) -> 
                 crate::agent_registry::global().is_some_and(|r| r.background_default());
             let wait = bar_wait(&call.name, &call.arguments, bg_default);
             app.panes.call(&call.id, &leading, &body);
+            app.trace.call(&call.id, &leading, &body);
             app.pending_tool_calls.push((
                 call.id.clone(),
                 PendingBar {
@@ -151,6 +152,7 @@ pub(super) fn on_agent_event(term: &mut Term, app: &mut App, ev: AgentEvent) -> 
                 slot.1.leading = format!(" ↻ {} ", tool_name.to_ascii_lowercase());
                 slot.1.body = body;
                 app.panes.rewrite(&call_id, &slot.1.leading, &slot.1.body);
+                app.trace.rewrite(&call_id, &slot.1.leading, &slot.1.body);
             }
         }
         AgentEvent::ToolResult {
@@ -163,6 +165,7 @@ pub(super) fn on_agent_event(term: &mut Term, app: &mut App, ev: AgentEvent) -> 
             flush_stream_buf(term, app)?;
             end_thinking(app);
             app.panes.result(&call_id, &content, is_error, elapsed_ms);
+            app.trace.result(&call_id, &content, is_error, elapsed_ms);
             let preview = if matches!(tool_name.as_str(), "agent" | "send_message")
                 && content.contains("# Report\n")
             {
@@ -317,6 +320,7 @@ pub(super) fn note_thinking_delta(app: &mut App, text: &str) {
         app.thinking_started_at = Some(std::time::Instant::now());
     }
     app.panes.push_think(text, new_run);
+    app.trace.push_think(text, new_run);
 }
 
 /// Thinking is over — first real content event, Esc, or turn end. The

@@ -658,8 +658,8 @@ pub(in crate::mode::tui) fn draw_dock_at(
         let mut spans: Vec<Span> = vec![Span::styled(marker, marker_style)];
         // With the keyboard on the agent panel the input box shows no cursor
         // and says how to get back (design §4.3).
-        let panel_focused = app.agent_panel_id.is_some()
-            && app.agent_focus == crate::mode::agent_panel::Focus::Panel;
+        let panel_focused =
+            side_panel_open(app) && app.agent_focus == crate::mode::agent_panel::Focus::Panel;
         if panel_focused {
             spans.push(Span::styled(
                 text.to_string(),

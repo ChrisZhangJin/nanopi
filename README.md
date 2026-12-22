@@ -227,17 +227,23 @@ rows, appears only when it has something to show, and is removed when the turn
 ends or is cancelled. They shrink on short terminals and hide while a menu or
 form is open.
 
-- <kbd>Ctrl+T</kbd> collapses / expands the thinking pane.
-- <kbd>Ctrl+L</kbd> collapses / expands the tools pane.
-
-A collapsed pane is one header line naming its key; the choice lasts until you
-change it or quit. Both keys can be rebound in `/settings` → Keybindings
-(`toggle_think_pane`, `toggle_tools_pane`).
-
 The conversation itself keeps one line per tool call, such as
 `✓ bash  cargo test --offline  12.3s` (a failure adds a short reason);
 <kbd>Ctrl+O</kbd> still prints the last call's full output. Thinking is never
 written to the conversation or the session file, and `/export` is unaffected.
+
+## Trace panel
+
+<kbd>Ctrl+T</kbd> opens and closes a right-hand column with two tabs.
+**Tools** lists every tool call of the session, one line each; <kbd>↑</kbd>/<kbd>↓</kbd>
+select a call and <kbd>Enter</kbd> expands its command and output. **Think**
+shows the reasoning by turn; it is kept in memory only, so a resumed session
+starts with none. <kbd>Tab</kbd> or <kbd>←</kbd>/<kbd>→</kbd> changes tab,
+<kbd>PgUp</kbd>/<kbd>PgDn</kbd>/<kbd>Home</kbd>/<kbd>End</kbd> scroll,
+<kbd>F2</kbd> moves the keyboard between console and panel, and <kbd>Esc</kbd>
+closes the focused panel. The column is shared with the agent panel (one at a
+time); under 80 columns the focused side takes the whole screen. The key can
+be rebound in `/settings` → Keybindings (`toggle_trace_panel`).
 
 ## Long pastes and images in the input box
 

@@ -4,7 +4,8 @@ use super::*;
 /// terminal on the alternate screen, and what it shows.
 pub(super) struct AgentPanel {
     pub(super) term: Term,
-    pub(super) view: crate::mode::agent_panel::PanelView,
+    /// `None` while the Trace panel has the right column.
+    pub(super) view: Option<crate::mode::agent_panel::PanelView>,
     pub(super) screen: AgentPanelScreen,
 }
 
@@ -291,7 +292,7 @@ pub(super) fn redraw_inner(term: &mut Term, app: &mut App) -> Result<()> {
             } = &mut p;
             full.draw(|f| {
                 let area = f.area();
-                draw_split(f.buffer_mut(), area, app, view);
+                draw_split(f.buffer_mut(), area, app, view.as_ref());
             })
             .map(|_| ())
         };
@@ -341,15 +342,28 @@ pub(super) fn split_dock_height(app: &mut App, left: Rect) -> u16 {
     app.dock_h
 }
 
-/// Left: the recent conversation above the usual dock. Right: the panel.
+/// Left: the recent conversation above the usual dock. Right: the agent
+/// panel (`view`), or the Trace panel when there is no agent view.
 pub(super) fn draw_split(
     buf: &mut Buffer,
     area: Rect,
     app: &mut App,
-    view: &crate::mode::agent_panel::PanelView,
+    view: Option<&crate::mode::agent_panel::PanelView>,
 ) {
     use crate::mode::agent_panel as ap;
-    let (left, right) = ap::split(area);
+    let focus = app.agent_focus;
+    // A narrow Trace panel shows one side at a time: the focused one,
+    // and always the console while a question waits for an answer.
+    let full = view.is_none() && area.width < TRACE_SPLIT_MIN;
+    if full && focus == ap::Focus::Panel && !dock_taken_over(app) && app.sudo_pending.is_none() {
+        draw_trace_panel(buf, area, app);
+        return;
+    }
+    let (left, right) = if full {
+        (area, Rect { width: 0, ..area })
+    } else {
+        ap::split(area)
+    };
     let dock_h = split_dock_height(app, left);
     let convo = Rect {
         height: left.height - dock_h,
@@ -362,9 +376,16 @@ pub(super) fn draw_split(
     };
     ap::draw_conversation(buf, convo);
     draw_dock(buf, dock, app);
-    let focus = app.agent_focus;
-    let ctx = ap::PanelCtx::new(focus, focus_key_label(app), panel_position(app, &view.id));
-    ap::draw_panel(buf, right, view, std::time::Instant::now(), &ctx);
+    if full {
+        return;
+    }
+    match view {
+        Some(view) => {
+            let ctx = ap::PanelCtx::new(focus, focus_key_label(app), panel_position(app, &view.id));
+            ap::draw_panel(buf, right, view, std::time::Instant::now(), &ctx);
+        }
+        None => draw_trace_panel(buf, right, app),
+    }
     // The side without the keyboard is dimmed (design §4.3); the double
     // border and `● focus` still tell the two apart without colour.
     let dimmed = if focus == ap::Focus::Panel {
@@ -443,9 +464,12 @@ fn show_agent_in_panel(
     let label = panel_label(snapshot, id);
     let mut view = crate::mode::agent_panel::PanelView::new(entry, label);
     if let Some(p) = app.agent_panel.as_mut() {
-        view.show_tab(p.view.tab());
-        p.view = view;
+        if let Some(old) = p.view.as_ref() {
+            view.show_tab(old.tab());
+        }
+        p.view = Some(view);
     }
+    app.trace_view = None;
     app.agent_panel_id = Some(id.to_string());
     redraw(term, app)
 }
@@ -463,6 +487,11 @@ pub(super) fn focus_key_label(app: &App) -> String {
     app.bindings
         .get(crate::keys::ActionId::FocusSwitch)
         .map_or_else(|| "(unbound)".to_string(), |s| s.to_string())
+}
+
+/// Whether the right column is open (agent or Trace panel).
+pub(super) fn side_panel_open(app: &App) -> bool {
+    app.agent_panel_id.is_some() || app.trace_view.is_some()
 }
 
 /// Show a transient panel hint in the dock's status note for `ttl`.
@@ -511,12 +540,41 @@ pub(super) fn open_agent_panel_in(
     }
     let label = panel_label(&snapshot, id);
     let view = crate::mode::agent_panel::PanelView::new(entry, label);
-    let screen = AgentPanelScreen(true);
-    crossterm::execute!(io::stdout(), crossterm::terminal::EnterAlternateScreen)?;
+    app.trace_view = None;
+    app.agent_panel_id = Some(id.to_string());
+    enter_split(term, app, Some(view))
+}
+
+/// Ctrl+T: open the Trace panel in the right column (taking it over from
+/// an open agent panel), or close it.
+pub(super) fn toggle_trace_panel(term: &mut Term, app: &mut App) -> Result<()> {
+    if app.trace_view.is_some() {
+        return close_agent_panel(term, app);
+    }
+    app.trace_view = Some(TraceView::default());
+    app.agent_panel_id = None;
+    app.agent_focus = crate::mode::agent_panel::Focus::Panel;
+    if let Some(p) = app.agent_panel.as_mut() {
+        p.view = None;
+        return redraw(term, app);
+    }
+    enter_split(term, app, None)
+}
+
+/// Enter the alternate screen with the split and start holding scrollback.
+fn enter_split(
+    term: &mut Term,
+    app: &mut App,
+    view: Option<crate::mode::agent_panel::PanelView>,
+) -> Result<()> {
+    // Unit tests must not switch the developer's real terminal.
+    let screen = AgentPanelScreen(!cfg!(test));
+    if !cfg!(test) {
+        crossterm::execute!(io::stdout(), crossterm::terminal::EnterAlternateScreen)?;
+    }
     let mut full = Terminal::new(DockBackend::new())?;
     full.clear()?;
     crate::mode::agent_panel::hold();
-    app.agent_panel_id = Some(id.to_string());
     // Opening always hands the keyboard to the panel (design §4.8).
     app.agent_focus = crate::mode::agent_panel::Focus::Panel;
     app.agent_panel = Some(AgentPanel {
@@ -539,6 +597,7 @@ pub(super) fn open_agent_panel_in(
 /// back meanwhile into the real scrollback.
 pub(super) fn close_agent_panel(term: &mut Term, app: &mut App) -> Result<()> {
     app.agent_panel_id = None;
+    app.trace_view = None;
     app.agent_focus = crate::mode::agent_panel::Focus::Console;
     let Some(mut panel) = app.agent_panel.take() else {
         return Ok(());

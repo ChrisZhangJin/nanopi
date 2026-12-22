@@ -411,6 +411,9 @@ pub(super) fn replay_history(
     app.pending_tool_calls.clear();
     app.collapsed_reports.clear();
 
+    // The replay below also feeds the trace; keep what it replaces aside.
+    let trace = Trace::from_entries(entries);
+
     // Only repaint the tail of long transcripts. The hidden prefix is
     // still in context; we just note how much was elided so the user
     // knows the screen isn't the whole story. `max_replay_entries` (from
@@ -564,5 +567,6 @@ pub(super) fn replay_history(
     flush_stream_buf(term, app)?;
     // Replayed calls are history, not the running turn's.
     app.panes.clear();
+    app.trace = trace;
     Ok(())
 }

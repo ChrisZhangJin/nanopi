@@ -71,8 +71,9 @@ pub(super) enum KeyAction {
     /// agents strip is empty — nothing to expand (D-05, display-only).
     ToggleAgentsStrip,
     /// Collapse or expand the think / tools pane.
-    ToggleThinkPane,
-    ToggleToolsPane,
+    ToggleTracePanel,
+    /// Show / hide the selected Trace tool call's output.
+    ExpandTraceCall,
     /// Esc, when the strip is expanded and no turn/tool is running
     /// (05-03-PLAN.md interfaces: must consume the Esc so it doesn't
     /// also arm the double-Esc fork-picker timer).
@@ -532,15 +533,9 @@ pub(super) fn interpret_key(app: &mut App, k: KeyEvent) -> KeyAction {
     }
     if app
         .bindings
-        .matches(crate::keys::ActionId::ToggleThinkPane, k)
+        .matches(crate::keys::ActionId::ToggleTracePanel, k)
     {
-        return KeyAction::ToggleThinkPane;
-    }
-    if app
-        .bindings
-        .matches(crate::keys::ActionId::ToggleToolsPane, k)
-    {
-        return KeyAction::ToggleToolsPane;
+        return KeyAction::ToggleTracePanel;
     }
 
     // ── Summary modal (highest priority once open) ──────────────────
@@ -603,14 +598,14 @@ pub(super) fn interpret_key(app: &mut App, k: KeyEvent) -> KeyAction {
             },
         );
     }
-    // ── Live agent panel (read-only) ───────────────────────────────
+    // ── Live agent / Trace panel (read-only) ───────────────────────────────
     // Two focuses (design §4.3). `Console`: the panel claims nothing except
     // the focus-switch key, so every key behaves as without a panel (Esc
     // still interrupts a streaming turn). `Panel`: the panel owns the
     // keyboard below, and Esc only closes it — never the turn, whatever the
     // streaming state or the input box holds. Ctrl+C and every other
     // Ctrl/Alt chord are not claimed in either focus.
-    if app.agent_panel_id.is_some()
+    if side_panel_open(app)
         && app.palette.is_none()
         && app.model_picker.is_none()
         && app.fork_picker.is_none()
@@ -630,7 +625,13 @@ pub(super) fn interpret_key(app: &mut App, k: KeyEvent) -> KeyAction {
             let plain = !k
                 .modifiers
                 .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
+            // The Trace panel has no agents to page through and no
+            // drill-down keys.
+            let agent = app.trace_view.is_none();
             match k.code {
+                KeyCode::Enter if !agent && k.modifiers.is_empty() => {
+                    return KeyAction::ExpandTraceCall
+                }
                 KeyCode::Esc if k.modifiers.is_empty() => return KeyAction::CloseAgentPanel,
                 KeyCode::PageUp => return KeyAction::ScrollAgentPanel(1),
                 KeyCode::PageDown => return KeyAction::ScrollAgentPanel(-1),
@@ -656,19 +657,21 @@ pub(super) fn interpret_key(app: &mut App, k: KeyEvent) -> KeyAction {
                 // "page" for ↑/↓, so Shift+←/→ is left alone.
                 KeyCode::Left if k.modifiers.is_empty() => return KeyAction::CyclePanelTab(-1),
                 KeyCode::Right if k.modifiers.is_empty() => return KeyAction::CyclePanelTab(1),
-                KeyCode::Char('[') if plain => return KeyAction::CycleAgentPanel(-1),
-                KeyCode::Char(']') if plain => return KeyAction::CycleAgentPanel(1),
+                KeyCode::Char('[') if plain && agent => return KeyAction::CycleAgentPanel(-1),
+                KeyCode::Char(']') if plain && agent => return KeyAction::CycleAgentPanel(1),
                 // `d`: show / hide the drill-down detail — the Timeline
                 // tab's spans (todo-0.19.1 #2), the Model Requests tab's
                 // selected row. Under Console focus `d` is typed.
-                KeyCode::Char('d') if plain => return KeyAction::ToggleAgentPanelDetail,
+                KeyCode::Char('d') if plain && agent => return KeyAction::ToggleAgentPanelDetail,
                 // `n` / `p`: the Model Requests tab's newer / older
                 // request selection (the row `d` expands). Claimed only
                 // on that tab; under Console focus they are typed.
                 KeyCode::Char('n') | KeyCode::Char('p')
                     if plain
                         && app.agent_panel.as_ref().is_some_and(|p| {
-                            p.view.tab() == crate::mode::agent_panel::Tab::ModelCalls
+                            p.view.as_ref().is_some_and(|v| {
+                                v.tab() == crate::mode::agent_panel::Tab::ModelCalls
+                            })
                         }) =>
                 {
                     return KeyAction::SelectAgentPanelRequest(if k.code == KeyCode::Char('n') {

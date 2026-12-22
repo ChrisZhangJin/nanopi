@@ -22,8 +22,10 @@ pub(in crate::mode::tui) async fn show_actions(
                 ("Ctrl+C", "same as Esc (interrupt / exit on empty)"),
                 ("Ctrl+D", "delete char forward, or exit when empty"),
                 ("Ctrl+O", "expand last tool output into scrollback"),
-                ("Ctrl+T", "collapse / expand the think pane"),
-                ("Ctrl+L", "collapse / expand the tools pane"),
+                (
+                    "Ctrl+T",
+                    "open / close the Trace panel (tools and thinking)",
+                ),
                 ("Ctrl+A / E", "cursor to line start / end"),
                 ("Ctrl+K / U", "kill to line end / start"),
                 ("Ctrl+W", "kill previous word"),
