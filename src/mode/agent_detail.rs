@@ -538,6 +538,8 @@ pub enum LineKind {
     RouteRow,
     /// Tab-separated cost and latency cells of one routing candidate.
     RouteCostRow,
+    /// Tab-separated score components of one routing candidate.
+    ScoreRow,
     Dim,
     Error,
 }

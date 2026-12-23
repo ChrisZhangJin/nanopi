@@ -848,10 +848,27 @@ fn routing_lines(dir: &Path, content: Option<&str>) -> Vec<CardLine> {
         .and_then(|n| n.parse::<u32>().ok())
         .is_some_and(|n| n > 1)
         || source.as_deref() == Some("fallback");
+    // Scored archives have their own renderer; the rest below explains the
+    // sampling and utility records of earlier versions.
+    let scored = meta.as_ref().filter(|m| score_view::is_scored(m));
     // The plain answer leads; the recorded numbers follow.
     let mut explained = false;
     let mut counted = false;
-    if let Some(decision) = meta.as_ref().and_then(|meta| {
+    if let Some(meta) = scored {
+        explained = !retried;
+        let lead = if retried {
+            "Why the first pick (a retry or fallback followed)"
+        } else {
+            "Why"
+        };
+        for (i, text) in score_view::decision(meta).into_iter().enumerate() {
+            out.push(body(if i == 0 {
+                format!("  {lead}: {text}")
+            } else {
+                format!("  {text}")
+            }));
+        }
+    } else if let Some(decision) = meta.as_ref().and_then(|meta| {
         let eligible = eligible.as_ref().and_then(|n| n.parse().ok());
         routing_decision(meta, policy.as_deref(), eligible)
     }) {
@@ -934,7 +951,9 @@ fn routing_lines(dir: &Path, content: Option<&str>) -> Vec<CardLine> {
             "  Candidate comparison: not recorded in this archive (nothing is inferred)",
         ));
     }
-    if let Some(meta) = &meta {
+    if let Some(meta) = scored {
+        out.extend(score_view::table(meta, retried));
+    } else if let Some(meta) = &meta {
         let mut lines = routing_evidence_lines(meta, retried, policy.as_deref());
         // "Selected model" above already names this pick.
         if let (false, Some(chosen), Some(model)) = (retried, meta["chosen"].as_str(), &model) {
@@ -1625,7 +1644,9 @@ fn style_of(kind: LineKind, state: AgentState) -> Style {
     match kind {
         LineKind::Header => Style::default().fg(Color::Cyan),
         LineKind::Section => Style::default().fg(SECTION),
-        LineKind::Body | LineKind::RouteRow | LineKind::RouteCostRow => Style::default(),
+        LineKind::Body | LineKind::RouteRow | LineKind::RouteCostRow | LineKind::ScoreRow => {
+            Style::default()
+        }
         LineKind::Dim => Style::default().fg(Color::DarkGray),
         LineKind::Error => Style::default().fg(match state {
             AgentState::Failed => Color::Red,
@@ -1831,6 +1852,12 @@ pub fn draw_panel(buf: &mut Buffer, area: Rect, v: &PanelView, now: Instant, ctx
             });
         for (i, l) in v.lines.iter().enumerate() {
             let text: &str = live.as_ref().map_or(&l.text, |v| &v[i]);
+            if l.kind == LineKind::ScoreRow {
+                for row in score_view::draw_row(text, width) {
+                    push(&row, l.kind);
+                }
+                continue;
+            }
             let Some(t) = tables.iter().position(|(kind, ..)| *kind == l.kind) else {
                 push(text, l.kind);
                 continue;
@@ -2064,6 +2091,8 @@ pub fn draw_conversation(buf: &mut Buffer, area: Rect) {
     };
     Paragraph::new(shown).render(area, buf);
 }
+
+mod score_view;
 
 #[cfg(test)]
 mod routing_tests;

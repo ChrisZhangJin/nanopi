@@ -200,22 +200,139 @@ fn partial_skipped_retried_and_other_policies() {
     assert!(out.contains("raw router wording"), "{out}");
 }
 
-/// Versioned rows have no gate or draw: the recorded router's note explains
-/// the pick instead of the legacy rules.
+fn scored_row(id: &str, rank: u64, total: f64) -> serde_json::Value {
+    serde_json::json!({"score_version": 2, "id": id, "rank": rank, "total": total,
+        "components": {"success": 0.86, "cost": 0.5, "speed": 0.5, "tag": 0.0, "health": 1.0},
+        "weights": {"success": 0.3, "cost": 0.1, "speed": 0.1, "tag": 0.25, "health": 0.25},
+        "health": {"severe": null, "yielded": false, "low_balance": 0.0},
+        "n": 20, "cost_known": false, "mean_ms": null, "idle_ms": null, "idle_known": true})
+}
+
+const LONG: &str = "office/tencent/deepseek-v4.1-flash-1214-with-a-very-long-suffix";
+
+fn scored(chosen: &str, rotation: serde_json::Value) -> serde_json::Value {
+    let mut second = scored_row(LONG, 2, 0.612);
+    second["idle_ms"] = 180_000_000u64.into();
+    serde_json::json!({"chosen": chosen, "score_leader": "office/lead", "scored_count": 2,
+        "candidates": [scored_row("office/lead", 1, 0.7415), second], "rotation": rotation})
+}
+
+fn draw(dir: &tempfile::TempDir, width: u16) -> String {
+    let entry = AgentEntry {
+        route: Default::default(),
+        id: "a1".into(),
+        pid: None,
+        transcript_start: None,
+        state: AgentState::Running,
+        started: Instant::now(),
+        finished: None,
+        dir: dir.path().to_path_buf(),
+    };
+    let mut view = PanelView::new(&entry, None);
+    view.show_tab(Tab::Brief);
+    let area = Rect::new(0, 0, width, 80);
+    let mut buf = Buffer::empty(area);
+    let ctx = PanelCtx::new(Focus::Panel, "f2", None);
+    draw_panel(&mut buf, area, &view, Instant::now(), &ctx);
+    (0..80)
+        .map(|y| {
+            let line: String = (0..width).map(|x| buf[(x, y)].symbol()).collect();
+            line.trim_end().to_string() + "\n"
+        })
+        .collect()
+}
+
 #[test]
-fn versioned_scores_are_not_explained_with_legacy_gates() {
-    let dir = archive(
-        "Auto",
-        serde_json::json!({"chosen": "office/anthropic/claude-opus-5-5", "scored_count": 1,
-            "candidates": [{"score_version": 2, "id": "office/anthropic/claude-opus-5-5",
-                "rank": 1, "selected": true, "total": 0.8, "mean": 0.86, "n": 20}]}),
-    );
-    let text = text(&dir);
-    assert!(
-        text.contains("Router's note (as recorded): raw router wording"),
-        "{text}"
-    );
-    for legacy in ["Why:", "Auto gate", "cutoff"] {
-        assert!(!text.contains(legacy), "{legacy}: {text}");
+fn normal_scored_pick_leads_with_the_score_and_reads_at_both_widths() {
+    let rotation = serde_json::json!({"outcome": "ordinary", "count": 3, "limit": 20});
+    let dir = archive("Auto", scored("office/lead", rotation));
+    let out = text(&dir);
+    for shown in [
+        "Why: lead had the highest score (score 0.742).",
+        "Ordinary pick; no rotation this time (counter 3/20).",
+        "Weights: success 30% · cost 10% · speed 10% · tag 25% · health 25%",
+        "1 ▶ office/lead [selected] · n=20",
+        "0.50?",
+        LONG,
+    ] {
+        assert!(out.contains(shown), "missing {shown}: {out}");
     }
+    for legacy in ["raw router wording", "Auto gate", "cutoff", "Thompson"] {
+        assert!(!out.contains(legacy), "{legacy}: {out}");
+    }
+    let wide = draw(&dir, 115);
+    assert!(
+        wide.contains(" total  succ  cost speed   tag  hlth  idle"),
+        "{wide}"
+    );
+    assert!(
+        wide.contains("  0.61  0.86 0.50? 0.50?  0.00  1.00    2d"),
+        "{wide}"
+    );
+    let pane = draw(&dir, 51);
+    assert!(
+        pane.contains("  0.74  0.86 0.50? 0.50?  0.00  1.00   new"),
+        "{pane}"
+    );
+    let narrow = draw(&dir, 30);
+    assert!(narrow.contains("total 0.74  succ 0.86"), "{narrow}");
+    assert!(narrow.contains("idle new"), "{narrow}");
+}
+
+#[test]
+fn rotation_and_health_explain_why_the_leader_lost() {
+    let rotation = serde_json::json!({"outcome": "overdue", "count": 20, "limit": 20,
+        "idle_hours": 24, "chosen_idle_ms": 180_000_000u64,
+        "excluded": [{"id": "office/busy", "reason": "busy"}]});
+    let out = text(&archive("Auto", scored(LONG, rotation.clone())));
+    for shown in [
+        "Why: Rotation picked deepseek-v4.1-flash-1214-with-a-very-long-suffix at dispatch 20/20: it was idle 2d (threshold 24h).",
+        "Score leader lead (score 0.742) did not win",
+        "Not open to rotation: busy (busy).",
+    ] {
+        assert!(out.contains(shown), "missing {shown}: {out}");
+    }
+    let mut new = rotation;
+    new["outcome"] = "new".into();
+    new["chosen_idle_ms"] = serde_json::Value::Null;
+    let out = text(&archive("Auto", scored(LONG, new)));
+    assert!(out.contains("it is new (never used)."), "{out}");
+
+    let mut meta = scored(LONG, serde_json::json!({"outcome": "not_counted"}));
+    meta["candidates"][0]["health"] = serde_json::json!({"severe": "network", "yielded": true});
+    meta["candidates"].as_array_mut().unwrap().swap(0, 1);
+    let out = text(&archive("Auto", meta));
+    assert!(
+        out.contains("ranked behind healthy workers: lead (score 0.742, severe network)."),
+        "{out}"
+    );
+    assert!(!out.contains("unavailable then"), "{out}");
+}
+
+#[test]
+fn scored_retry_missing_and_truncated_archives_claim_nothing_more() {
+    let meta = scored("office/lead", serde_json::Value::Null);
+    let dir = archive("Auto", meta.clone());
+    let brief = dir.path().join("brief.md");
+    let body = std::fs::read_to_string(&brief).unwrap();
+    std::fs::write(&brief, body.replacen("---\n", "---\nroute_attempt: 2\n", 1)).unwrap();
+    let out = text(&dir);
+    assert!(out.contains("Why the first pick"), "{out}");
+    assert!(out.contains("[first pick]"), "{out}");
+    assert!(out.contains("raw router wording"), "{out}");
+    assert!(out.contains("No rotation decision recorded"), "{out}");
+
+    let mut unknown = meta.clone();
+    unknown["chosen"] = "office/gone".into();
+    let out = text(&archive("Auto", unknown));
+    assert!(out.contains("gone has no score row"), "{out}");
+
+    let path = dir.path().join(crate::agent::brief::ROUTE_META_FILE);
+    std::fs::write(&path, &meta.to_string()[..40]).unwrap();
+    let out = text(&dir);
+    assert!(
+        out.contains("archived routing evidence unreadable"),
+        "{out}"
+    );
+    assert!(!out.contains("Weights"), "{out}");
 }

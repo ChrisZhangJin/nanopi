@@ -489,8 +489,22 @@ idle_hours = 48
 rotation_interval = 40
 ```
 
-`idle_rotation`、`idle_hours` 和 `rotation_interval` 目前只读取和校验，还不影响路由。
-旧的 `auto_explore`、`economy_explore`、`auto_strategy` 仍可加载，但会被忽略。
+开启 `idle_rotation` 时，每种偏好每接受 `rotation_interval` 次 dispatch，就可能把任务交给一个健康、空闲且从未用过或超过
+`idle_hours` 未用的 worker，而不是排名第一者。Auto 和 Economy 计 Easy 与 Medium 任务，High Quality 只计 Easy；
+Hard 任务、固定模型和 `supersedes` 重做不计数。Economy 只会轮换到预估成本已知、且不超过最便宜健康候选两倍的模型。
+决定记录在该 agent 的 `route.json` 的 `rotation` 字段中。旧的 `auto_explore`、`economy_explore`、`auto_strategy`
+仍可加载，但会被忽略。
+
+Agent 面板的 Brief 页先说明决定性原因（分数、健康或轮换），再列出归档的权重、各分量、总分和空闲时间（不重新计算）。
+旧版本的归档仍按其记录显示。
+
+只改某一偏好时只写需要的键即可，例如让 Auto 更看重成本并降低轮换频率：
+
+```toml
+[orchestrator.routing.auto]
+weights = [0.25, 0.25, 0.10, 0.20, 0.20]
+rotation_interval = 50
+```
 
 ```toml
 [orchestrator]

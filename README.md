@@ -656,6 +656,20 @@ estimated cost of at most twice the cheapest healthy candidate's. The decision
 is archived under `rotation` in the agent's `route.json`. The old `auto_explore`, `economy_explore` and
 `auto_strategy` keys still load and are ignored.
 
+The agent panel's Brief tab leads with what decided the pick (score, health or
+rotation), then lists the archived weights, components, total and idle age;
+nothing is recalculated. Archives from earlier versions still show what they
+recorded.
+
+To change one preference, set only its keys; for example, to let cost count for
+more in Auto and rotate less often:
+
+```toml
+[orchestrator.routing.auto]
+weights = [0.25, 0.25, 0.10, 0.20, 0.20]
+rotation_interval = 50
+```
+
 A preference never selects the Orchestrator. The orchestrator model never picks
 worker models either: the agent tool has no `model` field while worker routing
 is active, and passing one is refused. Worker pins (profile
