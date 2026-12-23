@@ -47,7 +47,7 @@ impl CompactionMetrics {
         Self {
             id: crate::util::uuid::v7().to_string(),
             trigger: match trigger {
-                "manual" | "threshold" | "resume" | "model-switch" | "idle" => trigger,
+                "manual" | "threshold" | "resume" | "model-switch" | "idle" | "quit" => trigger,
                 _ => "other",
             }
             .into(),

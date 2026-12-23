@@ -303,6 +303,12 @@ pub(super) fn interpret_key(app: &mut App, k: KeyEvent) -> KeyAction {
     if app.quit_confirm.is_some() {
         return quit_confirm_key(app, k);
     }
+    // A profile switch waits for the outgoing model's compaction: skip
+    // the compaction, not the switch.
+    if let Some(switch) = app.pending_switch.as_ref().filter(|_| is_skip_key(&k)) {
+        switch.skip.cancel();
+        return KeyAction::Nothing;
+    }
     if app.jobs_confirm.is_some() {
         return match sudo_key_decision(k) {
             Some(true) => KeyAction::JobsCancelConfirmed(app.jobs_confirm.take().unwrap()),

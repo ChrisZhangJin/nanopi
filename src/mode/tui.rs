@@ -745,6 +745,10 @@ fn grants_section(grants: &[crate::plugin_grants::PluginGrants]) -> Vec<Line<'st
 /// Past it the exit happens anyway (see `run_tui_mode`).
 const SHUTDOWN_BUDGET: std::time::Duration = std::time::Duration::from_secs(7);
 
+/// Longest wait for the compaction before a quit or a profile switch.
+/// Esc ends it sooner; past it the full history is kept.
+const LEAVE_COMPACT_LIMIT: std::time::Duration = std::time::Duration::from_secs(90);
+
 const FOOTER_ROWS: u16 = 2;
 const DOCK_HEIGHT: u16 = 4 + 1 + 3 + FOOTER_ROWS; // palette + status + input + footer
 
@@ -1302,6 +1306,24 @@ pub async fn run_tui_mode(
     }
     // TUI quit: stop every live agent child before anything else.
     crate::agent_registry::kill_all_global();
+    quit::stop_compact_task(&mut app).await;
+    // A confirmed quit compacts a large conversation while its prompt
+    // cache is warm. After the agents are stopped, before the terminal is
+    // restored: it shows progress and reads the skip key.
+    if matches!(result, Ok(0)) {
+        let signal = quit::compact_on_quit(
+            &mut terminal,
+            &mut app,
+            &agent_slot,
+            EventStream::new(),
+            exit_signals.recv(),
+            LEAVE_COMPACT_LIMIT,
+        )
+        .await;
+        if let Some(code) = signal {
+            result = Ok(code);
+        }
+    }
     let _ = teardown_terminal(&mut terminal);
 
     // The rest is what can block: an MCP server that ignores stdin EOF,
@@ -1862,6 +1884,12 @@ struct App {
     /// Yield token of the idle pass running in `compact_task`, if that
     /// task is one. A user submit cancels it (user input wins).
     idle_compact: Option<CancellationToken>,
+    /// A confirmed `/quit` (not a signal, base move or background hand-off)
+    /// asked for the exit, so [`compact_on_quit`] may run.
+    quit_compact: bool,
+    /// The profile switch waiting for the outgoing model's compaction in
+    /// `compact_task`.
+    pending_switch: Option<PendingSwitch>,
     /// The compaction panel was on screen at the last tick (one more
     /// redraw clears it when it goes).
     compact_shown: bool,
@@ -2071,6 +2099,8 @@ impl App {
             idle_compact_after: None,
             last_activity: std::time::Instant::now(),
             idle_compact: None,
+            quit_compact: false,
+            pending_switch: None,
             compact_shown: false,
             collapsed_reports: Default::default(),
             dock_h: DOCK_HEIGHT,
@@ -2312,5 +2342,7 @@ struct CollapsedSkill {
 
 #[cfg(test)]
 mod jobs_tests;
+#[cfg(test)]
+mod leave_compact_tests;
 #[cfg(test)]
 mod tests;

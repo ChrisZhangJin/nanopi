@@ -171,8 +171,10 @@ pub(super) async fn run_app(
                 if let Some(result) = poll_finished_task(&mut app.compact_task).await {
                     // ISSUE #5: an idle pass that did nothing stays silent.
                     let idle_pass = app.idle_compact.take().is_some();
+                    let switch = app.pending_switch.take();
+                    let ran = result.as_ref().is_ok_and(|out| out.ran);
                     match result {
-                        Ok(out) if idle_pass && !out.ran => {}
+                        Ok(out) if (idle_pass || switch.is_some()) && !out.ran => {}
                         Ok(out) => {
                             handle_action(
                                 KeyAction::CompactFinished(out),
@@ -187,6 +189,11 @@ pub(super) async fn run_app(
                                 Style::default().fg(Color::Red),
                             )))?;
                         }
+                    }
+                    // Before queued input is released below, so the next
+                    // turn already runs on the new profile.
+                    if let Some(switch) = switch {
+                        finish_profile_switch(term, app, &agent_slot, switch, ran).await?;
                     }
                 }
                 // Release buffered prompts as ordinary follow-ups. Do not

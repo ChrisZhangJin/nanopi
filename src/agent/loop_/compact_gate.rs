@@ -32,12 +32,15 @@ pub struct CompactGate {
     /// Local metadata only; never part of a provider request.
     last_activity: Option<String>,
     previous: Option<PreviousEndpoint>,
+    /// History version the outgoing endpoint already tried to summarize
+    /// before a switch: it is not asked again for the same version.
+    left_version: Option<u64>,
     /// Per-gate override of `[compaction] auto_compact` (tests); `None`
     /// follows the process-wide [`compact::auto_compact_enabled`].
     pub(super) auto_compact: Option<bool>,
     /// Per-gate override of `[compaction] resume_min_tokens` (tests);
     /// `None` follows the process-wide [`compact::resume_min_tokens`].
-    pub(super) resume_min_tokens: Option<u64>,
+    pub(crate) resume_min_tokens: Option<u64>,
     pub(super) continuation: Option<PendingContinuation>,
     #[cfg(test)]
     pub(super) metrics_path: Option<std::path::PathBuf>,
@@ -110,6 +113,9 @@ impl CompactGate {
             return;
         }
         self.pending.get_or_insert("model-switch");
+        if self.left_version == Some(fingerprint(old_base)) {
+            return;
+        }
         // Several switches before a turn should keep the endpoint that
         // actually saw this conversation, not an intermediate selection.
         self.previous.get_or_insert_with(|| PreviousEndpoint {
@@ -124,52 +130,73 @@ impl CompactGate {
         self.pending.is_some()
     }
 
+    /// Request-free eligibility, shared by every trigger of this gate:
+    /// `Ok(safety)` when a pass should run, else the skip reason. `window`
+    /// belongs to the model that will receive the next ordinary request.
+    fn eligibility(
+        &self,
+        ctx: &Context,
+        prompt: &str,
+        window: Option<u32>,
+    ) -> Result<bool, &'static str> {
+        if self.checked_history == Some(fingerprint(ctx)) {
+            return Err("already-checked");
+        }
+        let chars = ctx.estimate_chars().saturating_add(prompt.len());
+        let safety = compact::should_auto_compact(chars, window);
+        let tokens = chars / CHARS_PER_TOKEN_ESTIMATE;
+        let below_size = !safety && (tokens as u64) < self.resume_min_tokens();
+        match compact::find_compact_boundary(&ctx.messages, KEEP_RECENT_TOKENS) {
+            None if !safety => Err("short"),
+            None => Err("no-boundary"),
+            // Too small to be worth a summary request on its own; the
+            // in-turn safety threshold still covers growth later.
+            Some(_) if below_size => Err("below-size"),
+            // A cut that only replaces the prior checkpoint does not
+            // summarize any new history. This survives process restarts.
+            Some(1) if !safety && has_prior_summary(ctx) => Err("no-growth"),
+            // Already compacted and too few new user turns since: a
+            // resume / model switch alone does not justify another
+            // pass. Counted from the replayed context, so it survives
+            // restarts. The safety threshold is never gated.
+            Some(_) if !safety && recent_compact(ctx) => Err("recent-compact"),
+            _ => Ok(safety),
+        }
+    }
+
     pub(super) async fn check(
         &mut self,
         agent: &mut Agent,
         prompt: &str,
         tx: Option<&mpsc::Sender<AgentEvent>>,
     ) -> Result<Eligibility, AgentError> {
+        let window = crate::models::context_window(&agent.model);
+        self.check_for_window(agent, prompt, window, tx).await
+    }
+
+    /// [`CompactGate::check`] against the `window` of the model that gets
+    /// the next ordinary request. Before a switch that is not yet the
+    /// agent's own model, which still writes the summary.
+    async fn check_for_window(
+        &mut self,
+        agent: &mut Agent,
+        prompt: &str,
+        window: Option<u32>,
+        tx: Option<&mpsc::Sender<AgentEvent>>,
+    ) -> Result<Eligibility, AgentError> {
         let started = Instant::now();
         let trigger = self.pending.expect("only check an armed gate");
         let mut metric = CompactionMetrics::new(trigger, &agent.model);
-        let window = crate::models::context_window(&agent.model);
         let request_chars = |ctx: &Context| ctx.estimate_chars().saturating_add(prompt.len());
-        let safety = compact::should_auto_compact(request_chars(&agent.context), window);
-        let version = fingerprint(&agent.context);
-        let outcome = if self.checked_history == Some(version) {
-            Eligibility::Skipped {
-                reason: "already-checked",
-            }
-        } else {
-            self.checked_history = Some(version);
-            let boundary =
-                compact::find_compact_boundary(&agent.context.messages, KEEP_RECENT_TOKENS);
-            let tokens = request_chars(&agent.context) / CHARS_PER_TOKEN_ESTIMATE;
-            let below_size = !safety && (tokens as u64) < self.resume_min_tokens();
-            let reason = match boundary {
-                None if !safety => Some("short"),
-                None => Some("no-boundary"),
-                // Too small to be worth a summary request on its own; the
-                // in-turn safety threshold still covers growth later.
-                Some(_) if below_size => Some("below-size"),
-                // A cut that only replaces the prior checkpoint does not
-                // summarize any new history. This survives process restarts.
-                Some(1) if !safety && has_prior_summary(&agent.context) => Some("no-growth"),
-                // Already compacted and too few new user turns since: a
-                // resume / model switch alone does not justify another
-                // pass. Counted from the replayed context, so it survives
-                // restarts. The safety threshold is never gated.
-                Some(_) if !safety && recent_compact(&agent.context) => Some("recent-compact"),
-                _ => None,
-            };
-            if let Some(reason) = reason {
-                Eligibility::Skipped { reason }
-            } else {
+        let eligible = self.eligibility(&agent.context, prompt, window);
+        self.checked_history = Some(fingerprint(&agent.context));
+        let outcome = match eligible {
+            Err(reason) => Eligibility::Skipped { reason },
+            Ok(safety) => {
                 let reason = if safety { "safety" } else { trigger };
                 let provider = WindowedSummary {
                     previous: self.previous.take(),
-                    target_window: window,
+                    target_window: crate::models::context_window(&agent.model),
                 };
                 if agent
                     .compact_for_gate(tx, reason, &provider, &mut metric)
@@ -226,6 +253,22 @@ impl CompactGate {
     }
 }
 
+/// How a pass that ran before leaving a session or endpoint ended. Only
+/// `Committed` changed anything; every other end keeps the full history.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LeaveOutcome {
+    NotDue,
+    Committed,
+    Failed,
+    Skipped,
+    TimedOut,
+}
+
+/// Metrics trigger of a pass that runs before a normal interactive exit.
+pub(crate) const QUIT_TRIGGER: &str = "quit";
+/// Metrics trigger of a pass around a model change.
+pub(crate) const SWITCH_TRIGGER: &str = "model-switch";
+
 /// Metrics trigger of an idle-triggered pass (ISSUE #5).
 pub(crate) const IDLE_TRIGGER: &str = "idle";
 
@@ -250,6 +293,77 @@ impl Agent {
         self.compact_gate = gate;
         Some(matches!(result, Ok(Eligibility::Committed { .. })))
     }
+
+    /// Whether [`Agent::compact_before_leaving`] would send a request now.
+    /// `next_model` gets the next ordinary request (this agent's own model
+    /// at exit). Request-free, changes nothing.
+    pub(crate) fn leaving_compact_due(&self, next_model: &str) -> bool {
+        let window = crate::models::context_window(next_model);
+        self.compact_gate.auto_compact()
+            // This history was already offered to an endpoint being left.
+            && self.compact_gate.left_version != Some(fingerprint(&self.context))
+            && self
+                .compact_gate
+                .eligibility(&self.context, "", window)
+                .is_ok()
+    }
+
+    /// Run the gate while this endpoint's prompt cache is still warm: at
+    /// exit, or before switching to `next_model`. The current endpoint
+    /// writes the summary. Ends early on `skip` or after `limit` by dropping
+    /// the pass, so nothing is left running. The checkpoint commit has no
+    /// await point and is therefore never interrupted.
+    pub(crate) async fn compact_before_leaving(
+        &mut self,
+        trigger: &'static str,
+        next_model: &str,
+        limit: std::time::Duration,
+        skip: tokio_util::sync::CancellationToken,
+    ) -> LeaveOutcome {
+        if !self.leaving_compact_due(next_model) {
+            return LeaveOutcome::NotDue;
+        }
+        let started = Instant::now();
+        let window = crate::models::context_window(next_model);
+        let before = fingerprint(&self.context);
+        // Held here, not in the pass, so dropping the pass keeps the gate.
+        let mut gate = std::mem::take(&mut self.compact_gate);
+        let armed = gate.pending.replace(trigger);
+        let cut_short = tokio::select! {
+            biased;
+            _ = skip.cancelled() => Some(LeaveOutcome::Skipped),
+            _ = tokio::time::sleep(limit) => Some(LeaveOutcome::TimedOut),
+            _ = gate.check_for_window(self, "", window, None) => None,
+        };
+        let version = fingerprint(&self.context);
+        // Cut short after the commit (only its hooks were still running):
+        // the pass did happen.
+        let committed = version != before;
+        let outcome = match cut_short {
+            _ if committed => LeaveOutcome::Committed,
+            Some(end) => end,
+            None => LeaveOutcome::Failed,
+        };
+        if let Some(end) = cut_short {
+            let mut metric = CompactionMetrics::new(trigger, &self.model);
+            (metric.outcome, metric.reason) = match (committed, end) {
+                (true, _) => (Outcome::Committed, trigger.into()),
+                (_, LeaveOutcome::TimedOut) => (Outcome::Failed, "timeout".into()),
+                _ => (Outcome::Skipped, "user-skip".into()),
+            };
+            metric.compact_elapsed_ms = metrics::elapsed_ms(started);
+            metrics::record_pass(gate.metrics_path().as_deref(), metric);
+        }
+        gate.left_version = Some(version);
+        // One attempt per version. The exception is a history the next
+        // model cannot take as it is: that model may still try itself.
+        let safety = compact::should_auto_compact(self.context.estimate_chars(), window);
+        gate.checked_history = (committed || !safety).then_some(version);
+        gate.pending = if committed { None } else { armed };
+        self.compact_gate = gate;
+        outcome
+    }
+
     /// Request-free eligibility of an idle compaction (ISSUE #5): the same
     /// size threshold as the in-turn trigger, an available budget, no gate
     /// already armed for the next turn, a legal boundary that summarizes new

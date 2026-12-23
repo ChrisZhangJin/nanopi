@@ -423,7 +423,9 @@ which also creates the profile if it does not exist yet.
 an API key) and changes nothing if it does not. Then it swaps the model,
 `base_url`, API key, `api_kind` and `provider` on the live session — the
 conversation continues — and reloads hooks, skills and extensions from the new
-profile. Agents started afterwards use the new profile too. Switching works
+profile. Agents started afterwards use the new profile too. A large conversation
+is first compacted by the outgoing model (see
+[When nanopi compacts](#when-nanopi-compacts)). Switching works
 with delegation off and does not toggle it. Use `/orchestrator on` or `off`
 to change the live mode (bare `/orchestrator` shows it); `[experimental] orchestrator` sets the startup default.
 
@@ -768,6 +770,36 @@ released after your build shows `?/128.0k` and auto-compaction falls back to a
 cruder char-count heuristic. The former footer suffix `(auto)` referred to
 automatic context compaction, not thinking effort. Compaction still runs
 automatically; the footer now shows only the context bar (when it fits) and ratio.
+
+### When nanopi compacts
+
+Besides the near-window safety pass and `/compact`, a large conversation is
+compacted when the model that has it in its prompt cache is about to be left:
+
+- **On a normal quit** (`/quit`, Ctrl+C, Ctrl+D), after any "work is still
+  running" question. nanopi waits and shows the progress. A signal, a base move
+  or a hand-off to the background never triggers it.
+- **Before a profile switch** to another account or model. The outgoing model
+  writes the summary with its own account; then the new profile is applied and
+  continues from the summary and the recent messages.
+
+The summary request extends the cached prefix only when nanopi can prove it is
+unchanged and fits. Otherwise (for example Claude with rolling cache markers, or
+OpenAI-style requests without an output cap) it is a separate summary prompt.
+
+Esc skips the wait, and it ends by itself after 90 seconds. If the pass is
+skipped, times out or fails, the full history is kept and the quit or switch
+goes on. Resuming a session and switching with `/model` still check as before.
+
+These passes only run above `resume_min_tokens`, or when the conversation is
+close to the window of the model that continues it. A conversation compacted
+recently or already checked is not summarized again:
+
+```toml
+[compaction]
+auto_compact = true         # false: only the near-window pass and /compact
+resume_min_tokens = 128000  # estimated tokens
+```
 
 On first interactive run nanopi writes `~/.nanopi/models.json`. Add anything it
 doesn't know to `custom`:
@@ -1326,7 +1358,7 @@ In addition to the Claude Code-protocol trio above, nanopi exposes four lifecycl
 
 For all four, the `matcher` runs against the turn number string (so `^1$` fires only on the first turn), and stdin carries `{ "turn_count": N, ... }` plus event-specific fields. Full enumeration in [`config.toml.example`](https://github.com/ChrisZhangJin/nanopi/blob/main/config.toml.example).
 
-Two more fire around context compaction: `session_before_compact` and `session_compact`. Both are advisory, and their `matcher` runs against the reason string (`threshold` or `manual`).
+Two more fire around context compaction: `session_before_compact` and `session_compact`. Both are advisory, and their `matcher` runs against the reason string (`threshold`, `manual`, `resume`, `model-switch`, `quit`, `idle` or `safety`).
 
 ## Watch sidecar (`[[watch]]`, `/watch`)
 

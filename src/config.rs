@@ -802,17 +802,17 @@ impl SessionSection {
 /// ```toml
 /// [compaction]
 /// auto_compact = false   # only threshold safety compaction and /compact
-/// resume_min_tokens = 128000  # resume / model-switch pass only above this
+/// resume_min_tokens = 128000  # quit / resume / switch pass only above this
 /// ```
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(default)]
 pub struct CompactionSection {
-    /// Default on: resume / model-switch eligibility checks (and idle
+    /// Default on: quit / resume / model-switch eligibility checks (and idle
     /// compaction when `[experimental] idle_compact_after_secs` is set).
     /// Off: the original behavior — near-window safety compaction and
     /// manual `/compact` only.
     pub auto_compact: Option<bool>,
-    /// Estimated context tokens below which a resume / model-switch pass
+    /// Estimated context tokens below which a quit / resume / switch pass
     /// is skipped (`below-size`). Near-window safety compaction ignores
     /// it. Default [`DEFAULT_RESUME_MIN_TOKENS`].
     pub resume_min_tokens: Option<u64>,

@@ -266,8 +266,115 @@ pub(in crate::mode::tui) fn exit_now(term: &mut Term, app: &mut App) -> Result<(
     // Watch never outlives the quit, whichever choice was made.
     app.shutdown_watch();
     close_agent_panel(term, app)?;
+    app.quit_compact = true;
     app.should_exit = true;
     Ok(())
+}
+
+/// Esc, Ctrl+C or Ctrl+D ends a compaction that a quit or a profile
+/// switch is waiting for.
+pub(in crate::mode::tui) fn is_skip_key(k: &KeyEvent) -> bool {
+    k.code == KeyCode::Esc
+        || (k.modifiers.contains(KeyModifiers::CONTROL)
+            && matches!(k.code, KeyCode::Char('c') | KeyCode::Char('d')))
+}
+
+/// Whether the outgoing account can still pay for a summary: the local
+/// balance view, never the network.
+pub(in crate::mode::tui) fn summary_budget_ok(app: &App) -> bool {
+    crate::paths::nanopi_home()
+        .as_deref()
+        .is_none_or(|home| !crate::provider::balance::exhausted_for_routing(home, &app.account_id))
+}
+
+/// Every exit: end a compaction still running in `compact_task`, so it
+/// cannot write behind the teardown. Aborting takes effect at an await
+/// point, never inside the checkpoint commit. A profile switch that was
+/// waiting for it is still remembered for the next start.
+pub(in crate::mode::tui) async fn stop_compact_task(app: &mut App) {
+    if let Some(switch) = app.pending_switch.take() {
+        app.status_note = None;
+        switch.remember();
+    }
+    if let Some(task) = app.compact_task.take().filter(|t| !t.is_finished()) {
+        app.quit_compact = false;
+        task.abort();
+        let _ = task.await;
+    }
+}
+
+/// After a confirmed quit: compact an eligible conversation with the model
+/// that has it cached, so the next resume starts small. Waits with the
+/// progress panel, at most `limit`; a skip key or an exit signal ends it.
+/// Returns the signal's exit code, if one arrived. Nothing happens for any
+/// other exit, or while a turn or a compaction still owns the agent. The
+/// pass runs inside this call, so nothing writes once it returns.
+pub(in crate::mode::tui) async fn compact_on_quit(
+    term: &mut Term,
+    app: &mut App,
+    agent_slot: &Arc<Mutex<Option<Agent>>>,
+    mut keys: impl futures_util::Stream<Item = io::Result<Event>> + Unpin,
+    signal: impl std::future::Future<Output = i32>,
+    limit: std::time::Duration,
+) -> Option<i32> {
+    use crate::agent::loop_::compact_gate::{LeaveOutcome, QUIT_TRIGGER};
+    if !std::mem::take(&mut app.quit_compact)
+        || app.status == Status::Streaming
+        || app.compact_task.is_some()
+    {
+        return None;
+    }
+    let mut slot = agent_slot.try_lock().ok()?;
+    let agent = slot.as_mut()?;
+    let model = agent.model.clone();
+    if !agent.leaving_compact_due(&model) || !summary_budget_ok(app) {
+        return None;
+    }
+    app.input.clear();
+    app.palette = None;
+    app.status_note = Some("compacting before exit · Esc skips".into());
+    let skip = CancellationToken::new();
+    let mut code = None;
+    let mut keys_open = true;
+    let mut tick = tokio::time::interval(std::time::Duration::from_millis(120));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let outcome = {
+        let pass = agent.compact_before_leaving(QUIT_TRIGGER, &model, limit, skip.clone());
+        tokio::pin!(pass, signal);
+        loop {
+            tokio::select! {
+                biased;
+                outcome = &mut pass => break outcome,
+                c = &mut signal, if code.is_none() => {
+                    code = Some(c);
+                    skip.cancel();
+                }
+                key = keys.next(), if keys_open => match key {
+                    Some(Ok(Event::Key(k))) if k.kind == KeyEventKind::Press && is_skip_key(&k) => {
+                        skip.cancel();
+                    }
+                    Some(Ok(_)) => {}
+                    Some(Err(_)) | None => keys_open = false,
+                },
+                _ = tick.tick() => {
+                    // A terminal that cannot be drawn has nobody waiting.
+                    if redraw(term, app).is_err() {
+                        skip.cancel();
+                    }
+                }
+            }
+        }
+    };
+    app.status_note = None;
+    let note = match outcome {
+        LeaveOutcome::NotDue => return code,
+        LeaveOutcome::Committed => "[compacted before exit]",
+        LeaveOutcome::Failed => "[compaction before exit failed; full history kept]",
+        LeaveOutcome::Skipped => "[compaction skipped; full history kept]",
+        LeaveOutcome::TimedOut => "[compaction before exit timed out; full history kept]",
+    };
+    let _ = dim_line(term, note);
+    code
 }
 
 /// Quit after the user chose to stop the in-flight work (or the setting

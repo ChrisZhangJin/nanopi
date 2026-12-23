@@ -1008,3 +1008,202 @@ async fn load_time_check_commits_before_the_first_turn() {
         "the first turn does not compact again"
     );
 }
+
+// ── Compaction before leaving: normal exit and profile switch ──
+
+const LIMIT: std::time::Duration = std::time::Duration::from_secs(60);
+
+async fn leave(agent: &mut Agent, trigger: &'static str, next: &str) -> LeaveOutcome {
+    agent
+        .compact_before_leaving(trigger, next, LIMIT, Default::default())
+        .await
+}
+
+fn last_row(dir: &std::path::Path) -> (String, Outcome, String) {
+    let row = metrics::read_rows(dir, None).pop_back().unwrap().0;
+    (row.trigger, row.outcome, row.reason)
+}
+
+#[tokio::test]
+async fn quit_pass_is_replayed_and_the_restart_does_not_compact_again() {
+    let calls = Calls::default();
+    let (mut agent, dir) = session_fixture(4000, tail(), &calls, false);
+    let raw = snapshot(&agent).0;
+    assert_eq!(
+        leave(&mut agent, QUIT_TRIGGER, WIDE).await,
+        LeaveOutcome::Committed
+    );
+    assert_eq!(checkpoints(&agent), 1);
+    assert_eq!(
+        last_row(&dir),
+        ("quit".into(), Outcome::Committed, "quit".into())
+    );
+    // The original entries stay; the checkpoint is only appended.
+    assert!(std::fs::read(&agent.session_path)
+        .unwrap()
+        .starts_with(&raw));
+
+    // `--continue` replays the same context and sends no summary, and
+    // neither does quitting again without a new message.
+    let mut resumed = resume(&agent, &calls, &dir);
+    assert_eq!(
+        serde_json::to_vec(&resumed.context.messages).unwrap(),
+        serde_json::to_vec(&agent.context.messages).unwrap()
+    );
+    assert!(resumed
+        .context
+        .flatten_range(0, 1)
+        .contains("fixture-only sentinel"));
+    assert_eq!(resumed.check_compact_gate_now().await, Some(false));
+    assert!(!resumed.leaving_compact_due(WIDE));
+    assert_eq!(
+        leave(&mut resumed, QUIT_TRIGGER, WIDE).await,
+        LeaveOutcome::NotDue
+    );
+    assert_eq!(*calls.lock().unwrap(), ["summary"]);
+}
+
+#[tokio::test]
+async fn leaving_is_request_free_when_small_disabled_or_already_checked() {
+    let calls = Calls::default();
+    // Below resume_min_tokens.
+    let (mut agent, dir) = session_fixture(4000, tail(), &calls, false);
+    agent.compact_gate.resume_min_tokens = Some(1_000_000);
+    let before = snapshot(&agent);
+    for trigger in [QUIT_TRIGGER, SWITCH_TRIGGER] {
+        assert_eq!(leave(&mut agent, trigger, WIDE).await, LeaveOutcome::NotDue);
+    }
+    // auto_compact = false.
+    agent.compact_gate.resume_min_tokens = Some(0);
+    agent.compact_gate.auto_compact = Some(false);
+    assert_eq!(
+        leave(&mut agent, QUIT_TRIGGER, WIDE).await,
+        LeaveOutcome::NotDue
+    );
+    assert_eq!(snapshot(&agent), before);
+    assert!(metrics::read_rows(&dir, None).is_empty());
+    // Short conversation.
+    let (mut short, _d) = session_fixture(12, 16, &calls, false);
+    assert_eq!(
+        leave(&mut short, QUIT_TRIGGER, WIDE).await,
+        LeaveOutcome::NotDue
+    );
+    // The resume check already tried this history and failed.
+    let (mut failed, _d) = session_fixture(4000, tail(), &calls, true);
+    failed.provider = Box::new(Fake {
+        fail_summary: true,
+        ..Fake::new(&calls, WIDE)
+    });
+    assert_eq!(failed.check_compact_gate_now().await, Some(false));
+    assert_eq!(*calls.lock().unwrap(), ["summary"]);
+    assert_eq!(
+        leave(&mut failed, QUIT_TRIGGER, WIDE).await,
+        LeaveOutcome::NotDue
+    );
+    assert_eq!(*calls.lock().unwrap(), ["summary"]);
+}
+
+#[tokio::test]
+async fn skipped_timed_out_or_failed_leave_keeps_history_and_the_resume_check() {
+    for (end, reason) in [
+        (LeaveOutcome::Skipped, "user-skip"),
+        (LeaveOutcome::TimedOut, "timeout"),
+        (LeaveOutcome::Failed, "attempt-failed"),
+    ] {
+        let calls = Calls::default();
+        let (mut agent, dir) = session_fixture(4000, tail(), &calls, false);
+        let failed = end == LeaveOutcome::Failed;
+        agent.provider = Box::new(Fake {
+            fail_summary: failed,
+            hold: (!failed).then(Default::default),
+            ..Fake::new(&calls, WIDE)
+        });
+        let before = snapshot(&agent);
+        let skip = tokio_util::sync::CancellationToken::new();
+        let limit = if end == LeaveOutcome::TimedOut {
+            std::time::Duration::from_millis(100)
+        } else {
+            LIMIT
+        };
+        let (seen, stop) = (calls.clone(), skip.clone());
+        let (outcome, ()) = tokio::join!(
+            agent.compact_before_leaving(QUIT_TRIGGER, WIDE, limit, skip),
+            async move {
+                while seen.lock().unwrap().is_empty() {
+                    tokio::task::yield_now().await;
+                }
+                if end == LeaveOutcome::Skipped {
+                    stop.cancel();
+                }
+            }
+        );
+        assert_eq!(outcome, end);
+        assert_eq!(snapshot(&agent), before, "{reason}");
+        assert_eq!(last_row(&dir).2, reason);
+        assert_eq!(*calls.lock().unwrap(), ["summary"]);
+        // The next start still has its own check.
+        let mut resumed = resume(&agent, &calls, &dir);
+        assert_eq!(resumed.check_compact_gate_now().await, Some(true));
+    }
+}
+
+#[tokio::test]
+async fn switch_after_the_outgoing_pass_sends_only_the_ordinary_request() {
+    for succeed in [true, false] {
+        let calls = Calls::default();
+        let (mut agent, _dir) = session_fixture(4000, tail(), &calls, false);
+        agent.set_system_base("old system".into());
+        agent.context.system = Some("old system".into());
+        agent.provider = Box::new(Fake {
+            append: Some(succeed),
+            ..Fake::new(&calls, WIDE)
+        });
+        let before = snapshot(&agent);
+        let outcome = leave(&mut agent, SWITCH_TRIGGER, MILLION).await;
+        if succeed {
+            assert_eq!(outcome, LeaveOutcome::Committed);
+        } else {
+            assert_eq!(outcome, LeaveOutcome::Failed);
+            assert_eq!(snapshot(&agent), before);
+        }
+        switch(&mut agent, MILLION, Fake::new(&calls, MILLION));
+        assert_eq!(turn(&mut agent).await.unwrap(), "answer");
+        assert_eq!(*calls.lock().unwrap(), ["old-append", "ordinary"]);
+        assert_eq!(checkpoints(&agent), usize::from(succeed));
+    }
+}
+
+#[tokio::test]
+async fn small_target_window_makes_the_pass_due_and_still_refuses_an_oversized_turn() {
+    for fail_summary in [false, true] {
+        let calls = Calls::default();
+        let (mut agent, _dir) = session_fixture(4000, tail(), &calls, false);
+        // The size floor does not matter when the next model is too small.
+        agent.compact_gate.resume_min_tokens = Some(u64::MAX);
+        agent.provider = Box::new(Fake {
+            fail_summary,
+            ..Fake::new(&calls, WIDE)
+        });
+        assert!(!agent.leaving_compact_due(WIDE));
+        assert!(agent.leaving_compact_due(SMALL));
+        let outcome = leave(&mut agent, SWITCH_TRIGGER, SMALL).await;
+        assert_eq!(outcome == LeaveOutcome::Committed, !fail_summary);
+        // Not asked twice for the same history.
+        assert!(!agent.leaving_compact_due(SMALL));
+        let small = Calls::default();
+        switch(&mut agent, SMALL, Fake::new(&small, SMALL));
+        assert!(matches!(
+            turn(&mut agent).await,
+            Err(AgentError::OverWindow {
+                window: Some(4096),
+                ..
+            })
+        ));
+        assert_eq!(*calls.lock().unwrap(), ["summary"]);
+        // Only when the old endpoint failed does the too-small model try
+        // itself; the oversized ordinary request is never sent.
+        let own: &[&str] = if fail_summary { &["summary"] } else { &[] };
+        assert_eq!(*small.lock().unwrap(), own);
+        assert_eq!(checkpoints(&agent), 1);
+    }
+}

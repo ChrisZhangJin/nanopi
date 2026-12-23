@@ -586,6 +586,27 @@ pub(super) async fn handle_profile_use(
     name: &str,
     activate: bool,
 ) -> Result<()> {
+    if compacting(app) {
+        return goal_line(
+            term,
+            "profile: compaction is running — try again once it finishes",
+            Color::Yellow,
+        );
+    }
+    switch_profile(term, app, agent, home, name, activate, true).await
+}
+
+/// The body of [`handle_profile_use`]. `compact_first`: let the outgoing
+/// model compact before anything changes (false once it has).
+async fn switch_profile(
+    term: &mut Term,
+    app: &mut App,
+    agent: &Arc<Mutex<Option<Agent>>>,
+    home: &std::path::Path,
+    name: &str,
+    activate: bool,
+    compact_first: bool,
+) -> Result<()> {
     fn warn(term: &mut Term, msg: String) -> Result<()> {
         insert_line(
             term,
@@ -599,7 +620,7 @@ pub(super) async fn handle_profile_use(
     }
     // The Agent is moved out of the slot while a turn runs; switching
     // the provider under it is not possible, so say so.
-    if agent.lock().await.is_none() || app.status == Status::Streaming || compacting(app) {
+    if agent.lock().await.is_none() || app.status == Status::Streaming {
         return warn(
             term,
             "profile: a turn is in flight — try again once it finishes".to_string(),
@@ -634,6 +655,11 @@ pub(super) async fn handle_profile_use(
             )
         }
     };
+    // The target is valid. If the outgoing model should compact first, the
+    // switch continues in `finish_profile_switch`.
+    if compact_first && start_switch_compact(app, agent, &ep, home, name, activate) {
+        return redraw(term, app);
+    }
     {
         let mut g = agent.lock().await;
         let Some(a) = g.as_mut() else {
@@ -660,6 +686,111 @@ pub(super) async fn handle_profile_use(
     // profile (load_config now reads it).
     handle_reload(term, app, agent).await?;
     Ok(())
+}
+
+/// A validated profile switch waiting for the outgoing model's compaction.
+pub(super) struct PendingSwitch {
+    home: PathBuf,
+    name: String,
+    activate: bool,
+    pub(super) skip: CancellationToken,
+}
+
+impl PendingSwitch {
+    /// The session ends before the switch could be applied: save the
+    /// selection for the next start, as `/profile use` promises.
+    pub(super) fn remember(&self) {
+        if self.activate {
+            if let Err(e) = crate::profile::switch(&self.name) {
+                crate::note!("profile: {e}");
+            }
+        }
+    }
+}
+
+/// Let the outgoing endpoint, whose prompt cache holds this conversation,
+/// compact it before a switch to `ep`. Runs in `compact_task` like
+/// `/compact`: the UI stays live and new input waits. Returns false when
+/// there is nothing to do (same endpoint, not eligible, no budget).
+fn start_switch_compact(
+    app: &mut App,
+    agent_slot: &Arc<Mutex<Option<Agent>>>,
+    ep: &crate::account::ResolvedEndpoint,
+    home: &std::path::Path,
+    name: &str,
+    activate: bool,
+) -> bool {
+    use crate::agent::loop_::compact_gate::{LeaveOutcome, SWITCH_TRIGGER};
+    let Ok(mut g) = agent_slot.try_lock() else {
+        return false;
+    };
+    let due = g.as_ref().is_some_and(|a| {
+        (&app.account_id, &a.model) != (&ep.account_id, &ep.model)
+            && a.leaving_compact_due(&ep.model)
+    });
+    if !due || !summary_budget_ok(app) {
+        return false;
+    }
+    let Some(mut a) = g.take() else {
+        return false;
+    };
+    drop(g);
+    let skip = CancellationToken::new();
+    app.status_note = Some(format!(
+        "compacting on {} before switching · Esc skips",
+        agents_strip::sanitize(&a.model)
+    ));
+    app.pending_switch = Some(PendingSwitch {
+        home: home.to_path_buf(),
+        name: name.to_string(),
+        activate,
+        skip: skip.clone(),
+    });
+    let slot = agent_slot.clone();
+    let next_model = ep.model.clone();
+    app.compact_task = Some(tokio::spawn(async move {
+        let before = a.context.estimate_chars();
+        let ran = a
+            .compact_before_leaving(SWITCH_TRIGGER, &next_model, LEAVE_COMPACT_LIMIT, skip)
+            .await
+            == LeaveOutcome::Committed;
+        let out = CompactOutcome {
+            ran,
+            before,
+            after: a.context.estimate_chars(),
+            usage: a.usage_total.clone(),
+            endpoint_usage: a.main_usage.current().clone(),
+            turn_count: a.turn_count,
+        };
+        *slot.lock().await = Some(a);
+        out
+    }));
+    true
+}
+
+/// Continue the switch once the outgoing model's pass ended, however it
+/// ended. The target is validated again: it may have changed meanwhile.
+pub(super) async fn finish_profile_switch(
+    term: &mut Term,
+    app: &mut App,
+    agent: &Arc<Mutex<Option<Agent>>>,
+    switch: PendingSwitch,
+    ran: bool,
+) -> Result<()> {
+    app.status_note = None;
+    if !ran {
+        dim_line(term, "[not compacted before the switch; full history kept]")?;
+    }
+    switch_profile(
+        term,
+        app,
+        agent,
+        &switch.home,
+        &switch.name,
+        switch.activate,
+        false,
+    )
+    .await
 }
 
 /// Apply the profile connection and routes without changing the live mode
