@@ -647,8 +647,13 @@ idle_hours = 48
 rotation_interval = 40
 ```
 
-`idle_rotation`, `idle_hours` and `rotation_interval` are read and validated but
-do not affect routing yet. The old `auto_explore`, `economy_explore` and
+With `idle_rotation` on, every `rotation_interval`-th accepted dispatch of a
+preference may go to a healthy, idle worker that was never used or not used for
+`idle_hours`, instead of the best ranked one. Auto and Economy count Easy and
+Medium tasks, High Quality only Easy ones; Hard tasks, pinned models and
+`supersedes` redos never count. Economy rotates only to a model with a known
+estimated cost of at most twice the cheapest healthy candidate's. The decision
+is archived under `rotation` in the agent's `route.json`. The old `auto_explore`, `economy_explore` and
 `auto_strategy` keys still load and are ignored.
 
 A preference never selects the Orchestrator. The orchestrator model never picks

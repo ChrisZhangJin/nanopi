@@ -56,6 +56,7 @@ mod continue_;
 mod dispatch;
 mod parse;
 mod process;
+mod rotate;
 mod routing;
 mod run;
 mod worktree;
@@ -69,6 +70,7 @@ pub(crate) use self::child_env::{cap_report, configure_child_env, worker_target_
 pub(crate) use self::continue_::{prepare_continue, spawn_continue_background};
 pub(crate) use self::parse::CONTROL_TOOLS;
 pub use self::process::ChildProgram;
+pub(crate) use self::rotate::RotationPool;
 #[cfg(test)]
 pub(crate) use self::routing::retry_in_secs_for_test;
 pub(crate) use self::routing::{block_replay, replay_read_only, PreparedRun};

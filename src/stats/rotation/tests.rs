@@ -81,6 +81,8 @@ fn go_as(
             now_ms,
         },
     )
+    // The counter is asserted end to end by the dispatch tests.
+    .map(|p| RotationPick { counter: None, ..p })
     .unwrap()
 }
 
@@ -89,7 +91,11 @@ fn go(path: &Path, p: &RoutingPolicy, id: &str, c: &[RotationCandidate], now: i6
 }
 
 fn pick(index: usize, kind: PickKind) -> RotationPick {
-    RotationPick { index, kind }
+    RotationPick {
+        index,
+        kind,
+        counter: None,
+    }
 }
 
 #[test]

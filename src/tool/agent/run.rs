@@ -11,6 +11,9 @@ pub(super) fn prepare_routed_run(
     isolation: Option<&str>,
     role: Option<&str>,
     dispatch_plan: Option<&crate::agent::brief::DispatchPlan>,
+    // Whether this dispatch may take part in idle rotation: a new, planned
+    // task, not an internal one or a redo.
+    rotate: bool,
 ) -> Result<PreparedRun, ToolOutput> {
     let reg = &*l.registry;
     let tools = agent.tools.clone().unwrap_or_default();
@@ -21,7 +24,8 @@ pub(super) fn prepare_routed_run(
         policy: Some("inherited"),
         ..Default::default()
     };
-    let (endpoint, route) = if let (Some(routing), Some(parent)) = (&l.spec.routing, &l.spec.parent)
+    let (mut endpoint, mut route) = if let (Some(routing), Some(parent)) =
+        (&l.spec.routing, &l.spec.parent)
     {
         let additional = crate::config::project_worker_pool(cwd).map_err(soft_error)?;
         let needs = BriefNeeds::new(
@@ -189,6 +193,46 @@ pub(super) fn prepare_routed_run(
             lease
         })
     });
+    let role = if agent.system_prompt.trim().is_empty() {
+        (!agent.description.trim().is_empty()).then(|| agent.description.clone())
+    } else {
+        Some(agent.system_prompt.clone())
+    };
+
+    // The worktree path uses only the registry run id and reserved agent id.
+    let worktree = match isolation_root {
+        Some(root) => {
+            match crate::worktree::create(&root, reg.run_id(), &id) {
+                Ok(wt) => Some(wt),
+                Err(e) => {
+                    let reason = format!("Worktree isolation requested but creation failed; agent not dispatched: {e}");
+                    ensure_report(&dir, &id, AgentState::Failed, &reason);
+                    reg.record_route(&id, route, l.spec.routing.is_some());
+                    reg.set_state(&id, AgentState::Failed);
+                    return Err(soft_error(reason));
+                }
+            }
+        }
+        None => None,
+    };
+    // Accepted: nothing left can refuse this dispatch, so take its rotation
+    // decision now and record whichever route it settles on.
+    if let (true, Some(pool), Some(ep), Some(worker)) = (
+        rotate,
+        diagnostics.rotation.take(),
+        endpoint.as_mut(),
+        plan.as_mut(),
+    ) {
+        pool.commit(
+            l,
+            &dir.to_string_lossy(),
+            difficulty,
+            ep,
+            &mut route,
+            &mut worker.fallbacks,
+            &mut diagnostics,
+        );
+    }
     let console_note = route_note
         .as_deref()
         .zip(endpoint.as_ref())
@@ -205,27 +249,6 @@ pub(super) fn prepare_routed_run(
         l.spec.routing.is_some(),
         console_note.as_deref(),
     );
-    let role = if agent.system_prompt.trim().is_empty() {
-        (!agent.description.trim().is_empty()).then(|| agent.description.clone())
-    } else {
-        Some(agent.system_prompt.clone())
-    };
-
-    // The worktree path uses only the registry run id and reserved agent id.
-    let worktree = match isolation_root {
-        Some(root) => {
-            match crate::worktree::create(&root, reg.run_id(), &id) {
-                Ok(wt) => Some(wt),
-                Err(e) => {
-                    let reason = format!("Worktree isolation requested but creation failed; agent not dispatched: {e}");
-                    ensure_report(&dir, &id, AgentState::Failed, &reason);
-                    reg.set_state(&id, AgentState::Failed);
-                    return Err(soft_error(reason));
-                }
-            }
-        }
-        None => None,
-    };
     let child_cwd = worktree.as_ref().map_or(cwd, |wt| wt.path.as_path());
 
     let started = chrono::Local::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, false);

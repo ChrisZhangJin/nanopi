@@ -113,10 +113,27 @@ pub struct RotationPick {
     /// Index into [`RotationRequest::candidates`].
     pub index: usize,
     pub kind: PickKind,
+    /// Set when this dispatch was counted.
+    pub counter: Option<RotationCounter>,
+}
+
+/// Where a counted dispatch stood against its preference's interval.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RotationCounter {
+    /// Counted dispatches since the last opportunity, this one included.
+    pub count: u32,
+    /// An opportunity arises when `count` reaches this.
+    pub interval: u32,
+    /// Idle age of an overdue pick.
+    pub idle_ms: Option<u64>,
 }
 
 fn ordinary(kind: PickKind) -> RotationPick {
-    RotationPick { index: 0, kind }
+    RotationPick {
+        index: 0,
+        kind,
+        counter: None,
+    }
 }
 
 fn policy_key(preference: WorkPreference) -> &'static str {
@@ -188,6 +205,7 @@ impl Store {
             return Ok(RotationPick {
                 index,
                 kind: PickKind::Replayed,
+                counter: None,
             });
         }
         let pick = if counts(request.preference, request.difficulty) {
@@ -244,10 +262,13 @@ impl Store {
             .unwrap_or((0, true));
         let mut since = since.saturating_add(1);
         let mut pick = ordinary(PickKind::Ordinary);
+        let count = u32::try_from(since).unwrap_or(u32::MAX);
+        let mut idle = None;
         if since >= i64::from(mode.rotation_interval) {
             since = 0;
             let idle_ms = mode.idle_hours.saturating_mul(HOUR_MS);
-            if let Some(rotated) = self.rotation_choice(tx, request, idle_ms, prefer_new)? {
+            if let Some((rotated, age)) = self.rotation_choice(tx, request, idle_ms, prefer_new)? {
+                idle = age;
                 prefer_new = rotated.kind != PickKind::New;
                 pick = rotated;
             }
@@ -261,6 +282,11 @@ impl Store {
             params![key, since, prefer_new],
         )
         .map_err(sql_err)?;
+        pick.counter = Some(RotationCounter {
+            count,
+            interval: mode.rotation_interval,
+            idle_ms: idle,
+        });
         Ok(pick)
     }
 
@@ -272,7 +298,7 @@ impl Store {
         request: &RotationRequest<'_>,
         idle_ms: u64,
         prefer_new: bool,
-    ) -> Result<Option<RotationPick>, String> {
+    ) -> Result<Option<(RotationPick, Option<u64>)>, String> {
         let completed = self.query_worker_last_used().map_err(sql_err)?;
         let mut stamp = tx
             .prepare(
@@ -314,13 +340,18 @@ impl Store {
         } else {
             overdue.or(new)
         };
-        Ok(chosen.map(|&(index, age)| RotationPick {
-            index,
-            kind: if age.is_none() {
+        Ok(chosen.map(|&(index, age)| {
+            let kind = if age.is_none() {
                 PickKind::New
             } else {
                 PickKind::Overdue
-            },
+            };
+            let pick = RotationPick {
+                index,
+                kind,
+                counter: None,
+            };
+            (pick, age)
         }))
     }
 }

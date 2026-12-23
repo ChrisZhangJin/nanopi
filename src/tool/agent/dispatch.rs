@@ -28,6 +28,7 @@ pub(super) async fn run_item(
         item.isolation.as_deref(),
         item.role.as_deref(),
         Some(&item.plan),
+        item.supersedes.is_none(),
     );
     if let Ok(p) = &prepared {
         note_supersedes(&l.registry, item, p);
@@ -77,6 +78,7 @@ pub(super) async fn prepare_item(
         item.isolation.as_deref(),
         item.role.as_deref(),
         Some(&item.plan),
+        item.supersedes.is_none(),
     )?;
     note_supersedes(&l.registry, item, &prepared);
     Ok(prepared)

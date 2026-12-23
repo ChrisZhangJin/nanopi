@@ -496,6 +496,7 @@ pub(crate) fn resolve_agent_conflict(reg: &Arc<AgentRegistry>, id: &str) -> Resu
         None,
         Some("conflict resolver"),
         None,
+        false,
     )
     .map_err(|o| o.content)?;
     prepared.command.current_dir(&wt.path);

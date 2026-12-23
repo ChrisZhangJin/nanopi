@@ -239,6 +239,7 @@ fn dispatch_plan_is_written_and_survives_continuation() {
         None,
         None,
         Some(&plan),
+        false,
     )
     .unwrap();
     let brief = std::fs::read_to_string(p.dir.join("brief.md")).unwrap();
@@ -276,6 +277,7 @@ fn dispatch_plan_is_written_and_survives_continuation() {
         None,
         None,
         None,
+        false,
     )
     .unwrap();
     assert!(!q.dir.join(crate::agent::brief::PLAN_FILE).exists());
@@ -321,6 +323,7 @@ fn unrouted_dispatch_checks_the_parent_or_pinned_model() {
             None,
             None,
             Some(&contract(n)),
+            false,
         )
     };
     let plain = launcher("plain-model");
@@ -2017,6 +2020,7 @@ pool = ['alpha/gpt-5.4', 'beta/org/fallback', 'alpha/gpt-5.4-mini']
         None,
         None,
         None,
+        false,
     )
     .unwrap();
     let id = prepared.id.clone();
@@ -5947,6 +5951,7 @@ fn dispatch_pins_personality_and_evidence_into_the_brief() {
             None,
             None,
             None,
+            false,
         )
         .unwrap();
         let brief = std::fs::read_to_string(p.dir.join("brief.md")).unwrap();
@@ -6009,4 +6014,219 @@ fn dispatch_pins_personality_and_evidence_into_the_brief() {
     assert_eq!(tools_line(&unset), tools_line(&eff_brief));
     assert_eq!(tools_line(&unset), tools_line(&cau_brief));
     assert!(l.spec.routing.is_none());
+}
+
+/// `auto_launcher`'s roster under `preference` and its routing table, with a
+/// stats store already in place (rotation never creates one).
+#[cfg(unix)]
+fn rotation_launcher(home: &Path, preference: &str, routing: &str, script: &str) -> Launcher {
+    let cfg: crate::config::Config = toml::from_str(&format!(
+        r#"
+[orchestrator]
+model = 'alpha/gpt-5.4'
+preference = '{preference}'
+{routing}
+[workers]
+pool = ['alpha/gpt-5.4', 'alpha/gpt-5.4-mini', 'beta/org/third', 'gamma/locked']
+"#
+    ))
+    .unwrap();
+    let store = crate::account::AccountStore::load_in(home).unwrap();
+    let parent = store
+        .resolve_profile("default", &cfg, |_| None, Default::default())
+        .unwrap();
+    let mut l = launcher(script, 32, 4);
+    l.spec.configure(home, store, &cfg, parent);
+    tools_known(&mut l);
+    drop(crate::stats::tool_durations::Store::open(&crate::stats::db_path().unwrap()).unwrap());
+    l
+}
+
+fn rotation_rows() -> i64 {
+    rusqlite::Connection::open(crate::stats::db_path().unwrap())
+        .unwrap()
+        .query_row("SELECT COUNT(*) FROM rotation_dispatches", [], |r| r.get(0))
+        .unwrap()
+}
+
+/// Run one Auto-style dispatch and return its archived route, checked
+/// against the route the child was launched on.
+#[cfg(unix)]
+async fn rotated_dispatch(l: &Launcher, cwd: &Path, item: &AgentItem) -> Value {
+    let out = run_item(l, item, &item.task, AgentScope::User, cwd).await;
+    assert!(!out.is_error, "{}", out.content);
+    let meta = out.metadata.unwrap();
+    let dir = PathBuf::from(meta["agent_dir"].as_str().unwrap());
+    let route: Value =
+        serde_json::from_slice(&std::fs::read(dir.join("route.json")).unwrap()).unwrap();
+    assert_eq!(meta["route"], route);
+    let brief = std::fs::read_to_string(dir.join("brief.md")).unwrap();
+    let fm = |key| crate::agent::brief::front_matter_get(&brief, key).unwrap_or_default();
+    let launched = format!("{}/{}", fm("account"), meta["model"].as_str().unwrap());
+    assert_eq!(route["chosen"].as_str(), Some(launched.as_str()), "{brief}");
+    route
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn rotation_takes_the_due_dispatch_and_survives_a_restart() {
+    let _stats_home = crate::TempNanopiHome::new();
+    let (cwd, _) = auto_launcher();
+    let routing = "[orchestrator.routing.auto]\nrotation_interval = 3";
+    let script = format!("echo '{OK_ENV}'");
+    let item = auto_item();
+    let mut rotated = Vec::new();
+    for _restart in 0..2 {
+        let l = rotation_launcher(cwd.path(), "auto", routing, &script);
+        for n in 1..=3 {
+            let route = rotated_dispatch(&l, cwd.path(), &item).await;
+            let r = &route["rotation"];
+            assert_eq!(
+                (r["count"].as_u64(), r["limit"].as_u64()),
+                (Some(n), Some(3))
+            );
+            assert_eq!(r["idle_hours"], 24);
+            if n < 3 {
+                assert_eq!(r["outcome"], "ordinary", "{route}");
+                assert_eq!(route["chosen"], route["score_leader"]);
+            } else {
+                assert_eq!(r["outcome"], "new", "{route}");
+                assert_ne!(route["chosen"], route["score_leader"]);
+                assert!(route["chosen_rank"].as_u64().unwrap() > 1);
+                assert!(route["reason"].as_str().unwrap().contains("rotation (new)"));
+                rotated.push(route["chosen"].as_str().unwrap().to_string());
+            }
+        }
+    }
+    rotated.sort();
+    assert_eq!(rotated, ["alpha/gpt-5.4-mini", "beta/org/third"]);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn rotation_ignores_previews_refusals_redos_pins_and_hard_tasks() {
+    let _stats_home = crate::TempNanopiHome::new();
+    let (cwd, _) = auto_launcher();
+    let routing = "[orchestrator.routing.auto]\nrotation_interval = 1";
+    let l = rotation_launcher(cwd.path(), "auto", routing, &format!("echo '{OK_ENV}'"));
+    let r = l.spec.routing.clone().unwrap();
+    let mut diagnostics = crate::agent::brief::RouteDiagnostics::default();
+    select_profile_worker(
+        &l,
+        &r,
+        l.spec.parent.as_ref().unwrap(),
+        BriefNeeds::new("", ""),
+        None,
+        Difficulty::Easy,
+        0,
+        None,
+        &mut diagnostics,
+    )
+    .unwrap();
+    // Refused after selection: no Git tree to isolate in.
+    let mut item = auto_item();
+    item.isolation = Some("worktree".into());
+    assert!(prepare_item(&l, &item, "t", AgentScope::User, cwd.path())
+        .await
+        .is_err());
+    let mut item = auto_item();
+    item.supersedes = Some("a0".into());
+    let route = rotated_dispatch(&l, cwd.path(), &item).await;
+    assert_eq!(route["rotation"], Value::Null);
+    let pinned = AgentConfig {
+        model: Some("alpha/gpt-5.4".into()),
+        ..agent_fixture()
+    };
+    let p = prepare_routed_run(
+        &l,
+        &pinned,
+        "t",
+        cwd.path(),
+        None,
+        None,
+        None,
+        None,
+        None,
+        true,
+    )
+    .unwrap();
+    assert_eq!(p.route_meta, None);
+    assert_eq!(rotation_rows(), 0);
+    let mut item = auto_item();
+    item.plan = crate::agent::brief::plan_from_value(
+        &json!({"goals": [{"goal": "g", "acceptance": "a"}],
+            "plan": {"steps": (0..12).map(|i| json!({"text": format!("s{i}"), "goal": 1}))
+                .collect::<Vec<_>>()}}),
+        "",
+    )
+    .unwrap();
+    assert_eq!(item.plan.difficulty(), Difficulty::Hard);
+    let route = rotated_dispatch(&l, cwd.path(), &item).await;
+    assert_eq!(route["rotation"]["outcome"], "not_counted", "{route}");
+    assert_eq!(route["chosen"], route["score_leader"]);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn rotation_respects_the_economy_ceiling_and_the_off_switch() {
+    let _stats_home = crate::TempNanopiHome::new();
+    let (cwd, _) = auto_launcher();
+    let script = format!("echo '{OK_ENV}'");
+    let routing = "[orchestrator.routing.economy]\nrotation_interval = 1";
+    let l = rotation_launcher(cwd.path(), "economy", routing, &script);
+    let route = rotated_dispatch(&l, cwd.path(), &auto_item()).await;
+    assert_eq!(route["score_leader"], "alpha/gpt-5.4-mini", "{route}");
+    assert_eq!(route["chosen"], route["score_leader"]);
+    let excluded = route["rotation"]["excluded"].to_string();
+    assert!(excluded.contains("cost unknown"), "{excluded}");
+    assert!(
+        excluded.contains("above economy cost ceiling"),
+        "{excluded}"
+    );
+    assert!(route["rotation"]["cost_ceiling"].as_f64().is_some());
+
+    let routing = "[orchestrator.routing]\nidle_rotation = false";
+    let l = rotation_launcher(cwd.path(), "auto", routing, &script);
+    let before = rotation_rows();
+    let route = rotated_dispatch(&l, cwd.path(), &auto_item()).await;
+    assert_eq!(route["rotation"]["outcome"], "disabled", "{route}");
+    assert_eq!(rotation_rows(), before);
+}
+
+/// Concurrent dispatches are counted once each, and a dispatch whose model
+/// fails over keeps its original decision without being counted again.
+#[cfg(unix)]
+#[tokio::test]
+async fn rotation_counts_parallel_dispatches_and_failovers_once() {
+    let _stats_home = crate::TempNanopiHome::new();
+    let (cwd, _) = auto_launcher();
+    let routing = "[orchestrator.routing.auto]\nrotation_interval = 3";
+    let l = rotation_launcher(cwd.path(), "auto", routing, &format!("echo '{OK_ENV}'"));
+    let items = (0..6).map(|_| auto_item()).collect();
+    let out = run_parallel(&l, items, AgentScope::User, cwd.path()).await;
+    assert!(!out.is_error, "{}", out.content);
+    assert_eq!(rotation_rows(), 6);
+
+    let failure = json!({"session_id":"s","model":"m","finish_reason":"error","duration_ms":1,
+        "usage":{},"messages":[],"status":"failed","error_kind":"rate_limit","error":"fixture"});
+    // A session header alone makes the replay on another model safe.
+    let header = json!({"type":"session", "version":2, "id":"s", "timestamp":"now",
+        "cwd":"unused", "model":"gpt-5.4", "base_url":"http://127.0.0.1:11/v1"});
+    let script = format!(
+        "if [ ! -e failed ]; then : > failed; printf '{header}\\n' > \"$6\"; \
+         echo '{failure}'; exit 1; fi; echo '{OK_ENV}'"
+    );
+    let l = rotation_launcher(cwd.path(), "auto", routing, &script);
+    let item = auto_item();
+    let out = run_item(&l, &item, &item.task, AgentScope::User, cwd.path()).await;
+    assert!(!out.is_error, "{}", out.content);
+    let meta = out.metadata.unwrap();
+    let dir = PathBuf::from(meta["agent_dir"].as_str().unwrap());
+    let brief = std::fs::read_to_string(dir.join("brief.md")).unwrap();
+    assert_eq!(
+        crate::agent::brief::front_matter_get(&brief, "route_previous").as_deref(),
+        meta["route"]["chosen"].as_str(),
+        "{brief}"
+    );
+    assert_eq!(rotation_rows(), 7);
 }

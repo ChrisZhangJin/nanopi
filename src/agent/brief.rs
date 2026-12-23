@@ -891,6 +891,9 @@ pub(crate) struct RouteDiagnostics {
     pub route_meta: Option<serde_json::Value>,
     /// Routing stats could not be read after retries; priors were used.
     pub stats_unavailable: bool,
+    /// The ranking still to be offered to idle rotation, taken once the
+    /// dispatch is accepted.
+    pub rotation: Option<crate::tool::agent::RotationPool>,
 }
 
 /// Initial scored dispatch decision. Fallbacks update the brief's active

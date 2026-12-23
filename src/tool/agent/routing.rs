@@ -807,7 +807,9 @@ pub(super) fn prepare_run(
     name: Option<&str>,
     isolation: Option<&str>,
 ) -> Result<PreparedRun, ToolOutput> {
-    prepare_routed_run(l, agent, task, cwd, label, name, isolation, None, None)
+    prepare_routed_run(
+        l, agent, task, cwd, label, name, isolation, None, None, false,
+    )
 }
 
 /// Pick the best-scored usable route from the effective roster and return
@@ -978,10 +980,18 @@ pub(super) fn select_profile_worker(
                     source: Some(source.into()),
                     reason: Some(reason),
                 };
-                let fallbacks = remaining
+                let rest: Vec<&WorkerModel> = remaining.collect();
+                let fallbacks = rest
+                    .iter()
                     .filter(|next| routing.may_fallback(m, next))
-                    .cloned()
+                    .map(|&next| next.clone())
                     .collect();
+                diagnostics.rotation = Some(crate::tool::agent::RotationPool {
+                    ranked: std::iter::once(m).chain(rest).cloned().collect(),
+                    scored,
+                    latency,
+                    excluded,
+                });
                 return Ok((ep, route, fallbacks));
             }
             Err(e) => {
