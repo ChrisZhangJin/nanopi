@@ -1971,6 +1971,8 @@ async fn profile_preferences_route_only_eligible_workers_and_fail_over() {
 [orchestrator]
 model = 'alpha/gpt-5.4'
 preference = 'fast'
+[orchestrator.routing.economy]
+weights = [0.6, 0.0, 0.4, 0.0, 0.0]
 [workers]
 pool = ['alpha/gpt-5.4', 'beta/org/fallback', 'alpha/gpt-5.4-mini']
 [workers.tiers]
@@ -1985,42 +1987,17 @@ pool = ['alpha/gpt-5.4', 'beta/org/fallback', 'alpha/gpt-5.4-mini']
         tools_known(l);
     };
     configure(&mut l, &cfg);
-    // Fixture models carry no catalogue metadata, so under the
-    // unknown-cost rule org/fallback would pay no cost at all and win
-    // Economy on price alone. Give it a catalogue cost score so this
-    // test keeps exercising a priced pick and the failover below.
-    let mut r = (**l.spec.routing.as_ref().unwrap()).clone();
-    r.models
-        .iter_mut()
-        .find(|m| m.id == "beta/org/fallback")
-        .unwrap()
-        .tags
-        .cost = Some(5);
-    l.spec.routing = Some(Arc::new(r));
     let routing = l.spec.routing.as_ref().unwrap();
-    assert_eq!(routing.ranked(None)[0].id, "alpha/gpt-5.4");
     let record = |id, ms| {
         crate::provider::latency::record(home.path(), id, None, Duration::from_millis(ms)).unwrap()
     };
     record("beta/org/fallback", 50);
     record("alpha/gpt-5.4", 7);
     record("alpha/gpt-5.4", 13);
-    assert_eq!(
-        routing
-            .ranked(None)
-            .iter()
-            .map(|m| m.id.as_str())
-            .collect::<Vec<_>>(),
-        ["alpha/gpt-5.4", "beta/org/fallback", "alpha/gpt-5.4-mini"]
-    );
-    // Economy (design §12.4): qualified = success ≥ 0.6. The mini
-    // (small-tier prior 0.55) is not qualified; the qualified ones rank
-    // by total score — gpt-5.4 first (no latency samples cost it nothing),
-    // then org/fallback (5× slower ⇒ speed penalty 2.0, capped at 1.5...
-    // actually (50/10−1)×0.5 = 2.0 capped to SPEED_MULTIPLE_CAP−1 = 3 → 2.0
-    // is within cap), so reliability alone no longer decides.
+    // Success and speed only: gpt-5.4 is fastest, org/fallback is five
+    // times slower but frontier, the mini has no latency samples.
     let scored = routing.score(
-        &routing.ranked(None),
+        &routing.eligible(None, Difficulty::Easy),
         Difficulty::Easy,
         &routing.latency(),
         &[],
@@ -2030,7 +2007,6 @@ pool = ['alpha/gpt-5.4', 'beta/org/fallback', 'alpha/gpt-5.4-mini']
         scored.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(),
         ["alpha/gpt-5.4", "beta/org/fallback", "alpha/gpt-5.4-mini"]
     );
-    assert!(scored[2].p < 0.6, "mini unqualified: {}", scored[2].p);
     let prepared = prepare_routed_run(
         &l,
         &agent_fixture(),
@@ -2049,10 +2025,10 @@ pool = ['alpha/gpt-5.4', 'beta/org/fallback', 'alpha/gpt-5.4-mini']
     assert_eq!(fm("route_policy").as_deref(), Some("Economy"));
     assert_eq!(fm("route_eligible").as_deref(), Some("3"));
     assert_eq!(fm("route_reason").as_deref(),
-        Some("Economy: gpt-5.4 — prior 0.70 · beats org/fallback prior 0.85 (slower), gpt-5.4-mini prior 0.55"));
+        Some("Economy: gpt-5.4 — score 0.82, prior 0.70 · over org/fallback 0.59 (slower), gpt-5.4-mini 0.53 (speed unknown)"));
     assert_eq!(fm("route_success").as_deref(), Some("0.70"));
     assert_eq!(fm("route_samples").as_deref(), Some("0"));
-    assert_eq!(fm("route_explore").as_deref(), Some("false"));
+    assert_eq!(fm("route_explore"), None);
     assert_eq!(fm("route_runner_up").as_deref(), Some("beta/org/fallback"));
     assert_eq!(fm("route_completion_ms").as_deref(), Some("10"));
     assert_eq!(fm("route_completion_samples").as_deref(), Some("2"));
@@ -2062,6 +2038,8 @@ pool = ['alpha/gpt-5.4', 'beta/org/fallback', 'alpha/gpt-5.4-mini']
     .unwrap();
     assert_eq!(archived["chosen"], "alpha/gpt-5.4");
     assert_eq!(archived["candidates"][0]["selected"], true);
+    assert_eq!(archived["candidates"][0]["score_version"], 2);
+    assert_eq!(archived["candidates"][0]["weights"]["success"], 0.6);
     let out = run_body(&l.registry, prepared).await.metadata.unwrap();
     assert_eq!(out["route"], archived);
     let entry = l
@@ -2097,13 +2075,18 @@ pool = ['alpha/gpt-5.4', 'beta/org/fallback', 'alpha/gpt-5.4-mini']
         .push("beta/gpt-5.6".parse().unwrap());
     configure(&mut l, &cfg);
     let r = l.spec.routing.as_ref().unwrap();
-    assert_eq!(r.ranked(None)[0].id, "beta/gpt-5.6");
+    assert!(r
+        .eligible(None, Difficulty::Easy)
+        .iter()
+        .any(|m| m.id == "beta/gpt-5.6"));
     cfg.workers.as_mut().unwrap().pool.as_mut().unwrap().pop();
     let project = crate::config::WorkersSection {
         pool: Some(vec!["alpha/gpt-5.4-mini".parse().unwrap()]),
         ..Default::default()
     };
-    assert_eq!(r.ranked(Some(&project))[0].id, "alpha/gpt-5.4-mini");
+    let narrowed = r.eligible(Some(&project), Difficulty::Easy);
+    assert_eq!(narrowed.len(), 1);
+    assert_eq!(narrowed[0].id, "alpha/gpt-5.4-mini");
 
     cfg.orchestrator.as_mut().unwrap().preference = Some(WorkPreference::Auto);
     configure(&mut l, &cfg);
@@ -2137,8 +2120,6 @@ pool = ['alpha/gpt-5.4', 'beta/org/fallback', 'alpha/gpt-5.4-mini']
     let _ = std::fs::remove_file(&stats);
     std::fs::create_dir_all(&stats).unwrap();
     cfg.orchestrator.as_mut().unwrap().preference = Some(WorkPreference::Economy);
-    // Real rng: keep Economy deterministic.
-    cfg.orchestrator.as_mut().unwrap().economy_explore = Some(0.0);
     configure(&mut l, &cfg);
     let r = l.spec.routing.as_ref().unwrap();
     let mut diagnostics = crate::agent::brief::RouteDiagnostics::default();
@@ -2199,7 +2180,7 @@ fn fake_provider(kind: &str, extra: &str) -> String {
 /// An Auto profile over three workers on two accounts plus `gamma`,
 /// whose key variable is never set (its endpoint cannot resolve).
 #[cfg(unix)]
-fn auto_launcher(pick: fn(usize) -> usize) -> (tempfile::TempDir, Launcher) {
+fn auto_launcher() -> (tempfile::TempDir, Launcher) {
     let home = tempfile::tempdir().unwrap();
     std::fs::write(
         home.path().join("accounts.toml"),
@@ -2233,9 +2214,6 @@ pool = ['alpha/gpt-5.4', 'alpha/gpt-5.4-mini', 'beta/org/third', 'gamma/locked']
     let mut l = launcher(&format!("echo '{OK_ENV}'"), 8, 4);
     l.spec.configure(home.path(), store, &cfg, parent);
     tools_known(&mut l);
-    let mut r = (**l.spec.routing.as_ref().unwrap()).clone();
-    r.pick = pick;
-    l.spec.routing = Some(Arc::new(r));
     (home, l)
 }
 
@@ -2262,16 +2240,7 @@ fn auto_item() -> AgentItem {
 #[cfg(unix)]
 #[tokio::test]
 async fn auto_dispatch_records_a_scored_route_and_skips_unavailable_endpoints() {
-    let (cwd, mut l) = auto_launcher(crate::worker_routing::random_index);
-    // Both test hooks are deterministic here: `pick` always takes the
-    // first ranked worker and `uniform` is a constant 0.9 — above the
-    // 0.05 explore rate, so no exploration, and a constant source the
-    // Marsaglia–Tsang sampler evaluates the same way for every prior,
-    // giving gpt-5.4 (prior 0.85) a sample well clear of the others.
-    let mut r = (**l.spec.routing.as_ref().unwrap()).clone();
-    r.pick = |_| 0;
-    r.uniform = || 0.9;
-    l.spec.routing = Some(Arc::new(r));
+    let (cwd, l) = auto_launcher();
     let item = auto_item();
     let out = run_item(&l, &item, &item.task, AgentScope::User, cwd.path()).await;
     assert!(!out.is_error, "{}", out.content);
@@ -2279,25 +2248,22 @@ async fn auto_dispatch_records_a_scored_route_and_skips_unavailable_endpoints() 
     assert_eq!(e.route.source.as_deref(), Some("auto"));
     let brief = std::fs::read_to_string(e.dir.join("brief.md")).unwrap();
     assert!(
-        brief.contains("Auto: gpt-5.4") && !brief.contains("random pick"),
+        brief.contains("route_reason: ") && brief.contains("Auto: gpt-5.4"),
         "{brief}"
     );
 }
 
-/// Auto (Thompson only) spreads picks by sampling, skips the
-/// unresolvable endpoint, and explores at rate 1.
+/// Auto repeats its pick for the same inputs, never offers the
+/// unresolvable endpoint, and yields once the pick's model is overloaded.
 #[cfg(unix)]
 #[tokio::test]
-async fn auto_thompson_samples_eligible_workers_and_skips_unavailable() {
-    let (_cwd, l) = auto_launcher(crate::worker_routing::random_index);
-    let mut r = (**l.spec.routing.as_ref().unwrap()).clone();
-    assert_eq!(
-        r.preference_route().1,
-        "Auto: scored by measured success, cost and speed"
-    );
+async fn auto_is_deterministic_and_yields_when_overloaded() {
+    let _stats_home = crate::TempNanopiHome::new();
+    let (cwd, l) = auto_launcher();
+    let r = l.spec.routing.clone().unwrap();
     let parent = l.spec.parent.clone().unwrap();
-    let mut seen = std::collections::BTreeMap::<String, usize>::new();
-    for _ in 0..400 {
+    let pick = || {
+        let mut diagnostics = crate::agent::brief::RouteDiagnostics::default();
         let (ep, route, fallbacks) = select_profile_worker(
             &l,
             &r,
@@ -2307,48 +2273,46 @@ async fn auto_thompson_samples_eligible_workers_and_skips_unavailable() {
             Difficulty::Easy,
             0,
             None,
-            &mut Default::default(),
+            &mut diagnostics,
         )
         .unwrap();
-        let reason = route.reason.as_deref().unwrap();
-        // #11/#12 prefix the scored reason with the stats-unavailable note
-        // when the store has no usable tables, so assert the scored part.
-        let scored = reason
-            .split(" · ")
-            .find(|t| t.starts_with("Auto"))
-            .unwrap_or(reason);
-        assert!(
-            scored.starts_with("Auto") && scored.contains(&format!("{}", &ep.model)),
-            "{reason}"
-        );
-        assert!(fallbacks.iter().all(|m| m.model != ep.model));
-        *seen
-            .entry(format!("{}/{}", ep.account_id, ep.model))
-            .or_default() += 1;
+        let rest: Vec<String> = fallbacks.into_iter().map(|m| m.id).collect();
+        (
+            format!("{}/{}", ep.account_id, ep.model),
+            route.reason.unwrap(),
+            rest,
+            diagnostics.route_meta.unwrap(),
+        )
+    };
+    let first = pick();
+    for _ in 0..20 {
+        assert_eq!(pick(), first);
     }
-    assert_eq!(
-        seen.keys().map(String::as_str).collect::<Vec<_>>(),
-        ["alpha/gpt-5.4", "alpha/gpt-5.4-mini", "beta/org/third"]
-    );
-    // Pure exploration with a constant draw ties p, so the cheapest wins.
-    r.auto_explore = 1.0;
-    r.uniform = || 0.0;
-    let (ep, ..) = select_profile_worker(
-        &l,
-        &r,
-        &parent,
-        BriefNeeds::new("", ""),
-        None,
-        Difficulty::Easy,
-        0,
-        None,
-        &mut Default::default(),
-    )
-    .unwrap();
-    assert_eq!(
-        (ep.account_id.as_str(), ep.model.as_str()),
-        ("alpha", "gpt-5.4-mini")
-    );
+    assert_eq!(first.2.len(), 2);
+    assert!(!first.2.iter().any(|id| id.starts_with("gamma/")));
+    let ranked: Vec<&str> = first.3["candidates"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ranked[0], first.0);
+    assert_eq!(ranked[1..], first.2);
+
+    // Fill the default account concurrency (4) with the picked model.
+    let (account, model) = first.0.split_once('/').unwrap();
+    for _ in 0..4 {
+        let (id, _) = l.registry.reserve(cwd.path()).unwrap();
+        let route = RouteRecord {
+            account: Some(account.into()),
+            model: Some(model.into()),
+            ..Default::default()
+        };
+        l.registry.record_route(&id, route, true);
+    }
+    let busy = pick();
+    assert_eq!(busy.0, first.2[0], "{}", busy.1);
+    assert_eq!(busy.2.last(), Some(&first.0));
 }
 
 #[cfg(unix)]

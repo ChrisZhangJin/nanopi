@@ -885,8 +885,6 @@ pub(crate) struct RouteDiagnostics {
     /// Smoothed success of the chosen worker (prior alone with no samples).
     pub success: Option<f64>,
     pub samples: Option<u32>,
-    /// Auto picked this worker by exploration, not by its score.
-    pub explore: Option<bool>,
     /// The best-scored other candidate.
     pub runner_up: Option<String>,
     /// Structured decision shared by tool metadata and the dispatch archive.
@@ -915,7 +913,6 @@ impl RouteDiagnostics {
             ),
             ("route_success", self.success.map(|p| format!("{p:.2}"))),
             ("route_samples", self.samples.map(|n| n.to_string())),
-            ("route_explore", self.explore.map(|b| b.to_string())),
             ("route_runner_up", self.runner_up.clone()),
             (
                 "route_stats",

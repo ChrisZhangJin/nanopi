@@ -696,14 +696,25 @@ base_url = "https://api.openai.com/v1"
 # model = "anthropic/claude-opus-4-7"
 # preference = "auto"                    # high_quality | economy | auto  ("fast" is still read as economy)
 # thinking = "high"                      # reserved for a later release
-# economy_explore = 0.15                 # Economy exploration; 0 disables
 #
-# High Quality puts the curated Frontier models first. Fast puts measured models
-# first by mean complete response latency, then qualified ID (also cold-start
-# order). ~/.nanopi/model-latency.json stores timing totals/counts only.
-# Auto picks uniformly at random among workers that pass every guard, with no
-# model call. If the pick's endpoint cannot be resolved, it picks again among
-# the rest. The orchestrator model never chooses worker models.
+# Workers that pass every guard are scored locally and deterministically.
+# weights = [success, cost, speed, tag, health]: not negative, sum 1.
+# Every key is optional; these are the defaults. The rotation keys are read
+# and validated but do not affect routing yet.
+# [orchestrator.routing]
+# idle_rotation = true
+# [orchestrator.routing.auto]
+# weights = [0.30, 0.10, 0.10, 0.25, 0.25]
+# idle_hours = 24
+# rotation_interval = 20
+# [orchestrator.routing.economy]
+# weights = [0.20, 0.40, 0.10, 0.10, 0.20]
+# idle_hours = 24
+# rotation_interval = 20
+# [orchestrator.routing.high_quality]
+# weights = [0.50, 0.05, 0.05, 0.20, 0.20]
+# idle_hours = 48
+# rotation_interval = 40
 #
 # Optional, Auto only: one Jev-compatible SystemOne choice request per
 # dispatch. State holds only a clipped task summary, description and role;

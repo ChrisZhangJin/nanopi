@@ -439,18 +439,23 @@ Space 勾选，Ctrl+A 全选、Ctrl+R 清除当前过滤结果；Workers 为空�
 
 | 工作偏好 | Worker 选择方式 |
 |---|---|
-| Auto | 平衡（默认）。综合成功率、成本和速度打分；成功率从各候选的 Beta 后验中抽样（Thompson 抽样），另有 5% 的概率均匀探索（`auto_explore`）。 |
-| High Quality | 能力优先：以 tier 和实测成功率为主，成本和耗时几乎不计。 |
-| Economy | 成本优先：为了最便宜的 worker，最多让出 0.4 的预期成功率。取代 Fast；旧 profile 里的 `preference = "fast"` 按 `economy` 处理。 |
+| Auto | 平衡（默认）。以成功率、标签匹配和健康度为主，成本和速度占比较小。 |
+| High Quality | 能力优先：成功率占一半，成本和速度几乎不计。 |
+| Economy | 成本优先：成本占比最大。取代 Fast；旧 profile 里的 `preference = "fast"` 按 `economy` 处理。 |
 
 三种偏好都只给通过全部检查（模型池、项目限制、能力、禁用规则、健康状态、账号熔断、预算、余额耗尽）的
-worker 打分。打分在本地完成，不调用模型或外部服务，公式为 `utility = p − λc·cost − λt·time − penalty`：
+worker 打分。打分在本地完成，不调用模型或外部服务，结果是确定的：输入相同，选择就相同。
+总分是五个分量的加权和，每个分量在 0 到 1 之间，越高越好：
 
-- `p` 是该模型的平滑成功率：按 tier 取 Beta 先验（frontier 0.85、mid 0.70、small 0.60、未知 0.65，强度 4），
-  再叠加已记录的 dispatch 结果，每条按 30 天半衰期加权。High Quality 和 Economy 用后验均值，Auto 抽样。
-- `cost` 是模型目录的成本标签 × 每次 dispatch 的平均 token，`time` 是 dispatch 平均耗时，二者都在候选间归一化。
-- `(λc, λt)`：High Quality `(0.05, 0.05)`，Auto `(0.20, 0.10)`，Economy `(0.40, 0.10)`。
-- `penalty` 为 `0.10 × 负载`（运行和排队中的 worker ÷ 账号并发）加 `0.20 × 余额偏低程度`。
+- `success`：该模型的平滑成功率。按 tier 取先验（frontier 0.85、mid 0.70、small 0.55、未知 0.65，强度 4），
+  再叠加已记录的 dispatch 结果，每条按 30 天半衰期加权。
+- `cost`：最低预估成本 ÷ 本模型成本（目录价 × 平均 token，缓存命中的输入按缓存价）。成本未知时取中性值 0.5。
+- `speed`：最短平均耗时 ÷ 本模型耗时；没有样本时取 0.5。
+- `tag`：模型带有任务的偏好标签为 1，否则为 0。
+- `health`：负载、网络变慢、余额偏低三项各自扣减后相乘。
+
+运行和排队中的 worker 占满账号并发，或最近一小时网络严重变差的模型，不论总分多高都排在健康候选之后。
+同分时先比成功率，再按模型 id 排序。
 
 单次 dispatch 的得分：全部完成 1.0，部分完成 `0.5 × k/n`，验证失败或合并冲突 0.2，失败 0；
 被后续 dispatch 用 `supersedes` 重做的记录得分乘 0.3。用户手动停止、中断以及账号级故障（计费、鉴权、连接）不计入。
@@ -459,16 +464,33 @@ worker 打分。打分在本地完成，不调用模型或外部服务，公式�
 `nanopi stats outcomes [过滤]`（或 `/stats outcomes`）按账号/模型 × 难度显示平滑后的成功率。
 
 每次选择都会在 `brief.md` 和滚动区记录一行理由，例如
-`Auto: org/coder — success 0.91 (n=14) · beats org/big 0.93 (n=9) (costlier)`；
-`(explore)` 表示探索，`(low balance)` 表示余额偏低。`/profile edit` 和路由名单会显示各模型的成功率。
+`Auto: org/coder — score 0.82, success 0.91 (n=14, account/model) · over org/big 0.74 (costlier)`；
+`(severe load)`、`(severe network)` 和 `(low balance)` 标出健康问题。`/profile edit` 和路由名单会显示各模型的成功率。
+
+权重顺序为 `[success, cost, speed, tag, health]`：五个非负数，总和为 1。所有键都可省略，默认值如下：
 
 ```toml
-[orchestrator]
-auto_explore = 0.05         # 0 关闭探索；取值 0..=1
+[orchestrator.routing]
+idle_rotation = true
+
+[orchestrator.routing.auto]
+weights = [0.30, 0.10, 0.10, 0.25, 0.25]
+idle_hours = 24
+rotation_interval = 20
+
+[orchestrator.routing.economy]
+weights = [0.20, 0.40, 0.10, 0.10, 0.20]
+idle_hours = 24
+rotation_interval = 20
+
+[orchestrator.routing.high_quality]
+weights = [0.50, 0.05, 0.05, 0.20, 0.20]
+idle_hours = 48
+rotation_interval = 40
 ```
 
-Economy 在估计成功率 ≥ 0.6 的合格候选（逐层回退的估计值）中按总分排序：
-成本、速度、网络惩罚与负载/余额，命中偏好 tag 再 +1；没有合格者时取成功率最高的。
+`idle_rotation`、`idle_hours` 和 `rotation_interval` 目前只读取和校验，还不影响路由。
+旧的 `auto_explore`、`economy_explore`、`auto_strategy` 仍可加载，但会被忽略。
 
 ```toml
 [orchestrator]

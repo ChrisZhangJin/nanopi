@@ -586,25 +586,28 @@ use `/profile show` for the full roster and availability details.
 
 | Work preference | Worker selection |
 |---|---|
-| **Auto** | Balanced (default). Scores success, cost and speed; draws each candidate's success from its Beta posterior (Thompson sampling) and explores uniformly 5% of the time (`auto_explore`). |
-| **High Quality** | Capability first: tier and measured success dominate, cost and time barely count. |
-| **Economy** | Cost first: trades up to 0.4 expected success for the cheapest worker. Explores 15% of the time (`economy_explore`): a random qualified worker within 1.5 utility points of the best, weighted toward models with fewer than 5 samples. Replaces Fast; `preference = "fast"` in an old profile is read as `economy`. |
+| **Auto** | Balanced (default). Success, tag match and health lead; cost and speed count less. |
+| **High Quality** | Capability first: success is half the score, cost and speed barely count. |
+| **Economy** | Cost first: cost is the largest part of the score. Replaces Fast; `preference = "fast"` in an old profile is read as `economy`. |
 
 Every preference scores only workers that pass every guard (pool, project
 restriction, capabilities, disabled rules, health, account circuit, budget,
-exhausted balance). The score is local — no model call or service — and is
-`utility = p − λc·cost − λt·time − penalty`:
+exhausted balance). The score is local — no model call or service — and
+deterministic: the same inputs always give the same pick. It is the weighted
+sum of five components, each from 0 to 1 (higher is better):
 
-- `p` is the smoothed success for the model: a Beta prior from its tier
-  (frontier 0.85, mid 0.70, small 0.60, unknown 0.65; strength 4) updated with
-  recorded dispatch outcomes, each weighted by a 30-day half-life. High Quality
-  and Economy use the posterior mean; Auto samples it.
-- `cost` is the catalogue cost tag × mean tokens per dispatch, and `time` the
-  mean dispatch duration, both normalised across the candidates.
-- `(λc, λt)` is `(0.05, 0.05)` for High Quality, `(0.20, 0.10)` for Auto and
-  `(0.40, 0.10)` for Economy.
-- `penalty` is `0.10 × load` (running and queued workers ÷ account
-  concurrency) plus `0.20 × low balance`.
+- `success`: the smoothed success for the model, a prior from its tier
+  (frontier 0.85, mid 0.70, small 0.55, unknown 0.65; strength 4) updated with
+  recorded dispatch outcomes, each weighted by a 30-day half-life.
+- `cost`: cheapest estimated cost ÷ this one (list price × mean tokens, cached
+  input at the cache price). An unknown cost scores a neutral 0.5.
+- `speed`: fastest mean time ÷ this one; 0.5 without samples.
+- `tag`: 1 if the model has the task's preference tag, else 0.
+- `health`: 1 minus load, network slowdown and low balance, multiplied together.
+
+A model whose running and queued workers fill the account's concurrency, or
+whose network is badly degraded in the last hour, ranks behind every healthy
+candidate whatever its score. Ties go to higher success, then the model id.
 
 A dispatch outcome scores 1.0 for a fully completed run, `0.5 × k/n` for a
 partial one, 0.2 for a failed verify or merge conflict and 0 for a failure;
@@ -617,20 +620,36 @@ are not counted. Outcomes and daily usage per account are stored in
 shows the smoothed success per account/model × difficulty.
 
 Each pick records a one-line reason in `brief.md` and the scrollback, for
-example `Auto: org/coder — success 0.91 (n=14) · beats org/big 0.93 (n=9) (costlier)`;
-`(explore)` and `(low balance)` mark exploration and balance pressure.
+example `Auto: org/coder — score 0.82, success 0.91 (n=14, account/model) · over org/big 0.74 (costlier)`;
+`(severe load)`, `(severe network)` and `(low balance)` mark health problems.
 `/profile edit` and the roster show each model's success rate.
 
+The weights are `[success, cost, speed, tag, health]`: five numbers that are not
+negative and sum to 1. Every key is optional; these are the defaults:
+
 ```toml
-[orchestrator]
-auto_explore = 0.05         # 0 disables exploration; 0..=1
-economy_explore = 0.15      # Economy exploration; 0 disables
+[orchestrator.routing]
+idle_rotation = true
+
+[orchestrator.routing.auto]
+weights = [0.30, 0.10, 0.10, 0.25, 0.25]
+idle_hours = 24
+rotation_interval = 20
+
+[orchestrator.routing.economy]
+weights = [0.20, 0.40, 0.10, 0.10, 0.20]
+idle_hours = 24
+rotation_interval = 20
+
+[orchestrator.routing.high_quality]
+weights = [0.50, 0.05, 0.05, 0.20, 0.20]
+idle_hours = 48
+rotation_interval = 40
 ```
 
-Economy ranks candidates that are estimated to succeed at least 0.6 of
-the time (the outcome layer's fallback estimate) by total score —
-cost, speed, network penalty and load/balance, plus 1 for a matching
-preference tag — and with none qualified it takes the most reliable.
+`idle_rotation`, `idle_hours` and `rotation_interval` are read and validated but
+do not affect routing yet. The old `auto_explore`, `economy_explore` and
+`auto_strategy` keys still load and are ignored.
 
 A preference never selects the Orchestrator. The orchestrator model never picks
 worker models either: the agent tool has no `model` field while worker routing

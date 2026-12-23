@@ -511,20 +511,24 @@ pub struct OrchestratorSection {
     pub model: Option<ModelRef>,
     pub preference: Option<WorkPreference>,
     pub thinking: Option<String>,
-    /// Auto's uniform exploration rate in [0,1]; unset means 0.05, 0 disables.
-    pub auto_explore: Option<f64>,
-    /// Economy's exploration rate in [0,1]; unset means 0.15, 0 disables.
-    pub economy_explore: Option<f64>,
-    /// Deprecated and ignored (was `"scored"` or `"random"`): Auto only
-    /// ever uses Thompson sampling (design §12.5). Kept so old configs
-    /// still load; [`warn_deprecated_once`] says so at startup.
+    /// `[orchestrator.routing]`: scoring weights and idle rotation per
+    /// preference. Read it resolved through [`Config::routing_policy`].
+    #[serde(deserialize_with = "routing_section")]
+    pub routing: RoutingSection,
+    /// Deprecated and ignored, whatever the value: selection is
+    /// deterministic. Only the key's presence is kept, for
+    /// [`warn_deprecated_once`].
+    #[serde(deserialize_with = "present")]
+    pub auto_explore: bool,
+    /// Deprecated and ignored, like `auto_explore`.
+    #[serde(deserialize_with = "present")]
+    pub economy_explore: bool,
+    /// Deprecated and ignored (was `"scored"` or `"random"`). Kept so old
+    /// configs still load; [`warn_deprecated_once`] says so at startup.
     pub auto_strategy: Option<String>,
     /// Migration marker: keep the original top-level inputs live.
     pub legacy_compat: bool,
     // Removed settings fail the load instead of being silently ignored.
-    #[serde(rename = "routing", deserialize_with = "removed_routing")]
-    #[doc(hidden)]
-    pub removed_routing: (),
     #[serde(rename = "triage_model", deserialize_with = "removed_triage")]
     #[doc(hidden)]
     pub removed_triage_model: (),
@@ -536,9 +540,176 @@ pub struct OrchestratorSection {
     pub removed_judger_model: (),
 }
 
-fn removed_routing<'de, D: serde::Deserializer<'de>>(d: D) -> Result<(), D::Error> {
+/// Component weights of a worker's routing score. In TOML an array in
+/// this order: `[success, cost, speed, tag, health]`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RoutingWeights {
+    pub success: f64,
+    pub cost: f64,
+    pub speed: f64,
+    pub tag: f64,
+    pub health: f64,
+}
+
+impl RoutingWeights {
+    /// Allowed distance of the weights' sum from 1.
+    const SUM_TOLERANCE: f64 = 1e-6;
+
+    pub const fn from_array([success, cost, speed, tag, health]: [f64; 5]) -> Self {
+        Self {
+            success,
+            cost,
+            speed,
+            tag,
+            health,
+        }
+    }
+}
+
+/// Resolved routing settings of one preference.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RoutingMode {
+    pub weights: RoutingWeights,
+    /// Hours without a completed run before a model counts as idle.
+    pub idle_hours: u64,
+    /// Dispatches between two idle rotations.
+    pub rotation_interval: u32,
+}
+
+/// Resolved `[orchestrator.routing]` (see [`Config::routing_policy`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RoutingPolicy {
+    pub idle_rotation: bool,
+    pub auto: RoutingMode,
+    pub economy: RoutingMode,
+    pub high_quality: RoutingMode,
+}
+
+impl Default for RoutingPolicy {
+    fn default() -> Self {
+        let mode = |weights, idle_hours, rotation_interval| RoutingMode {
+            weights: RoutingWeights::from_array(weights),
+            idle_hours,
+            rotation_interval,
+        };
+        Self {
+            idle_rotation: true,
+            auto: mode([0.30, 0.10, 0.10, 0.25, 0.25], 24, 20),
+            economy: mode([0.20, 0.40, 0.10, 0.10, 0.20], 24, 20),
+            high_quality: mode([0.50, 0.05, 0.05, 0.20, 0.20], 48, 40),
+        }
+    }
+}
+
+impl RoutingPolicy {
+    pub fn mode(&self, preference: WorkPreference) -> &RoutingMode {
+        match preference {
+            WorkPreference::Auto => &self.auto,
+            WorkPreference::Economy => &self.economy,
+            WorkPreference::HighQuality => &self.high_quality,
+        }
+    }
+}
+
+/// `[orchestrator.routing]` as written; an absent key keeps its default.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct RoutingSection {
+    pub idle_rotation: Option<bool>,
+    pub auto: RoutingModeSection,
+    pub economy: RoutingModeSection,
+    pub high_quality: RoutingModeSection,
+}
+
+/// One `[orchestrator.routing.<preference>]` table as written.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct RoutingModeSection {
+    /// `[success, cost, speed, tag, health]`: all five, summing to 1.
+    pub weights: Option<[f64; 5]>,
+    pub idle_hours: Option<u64>,
+    pub rotation_interval: Option<u32>,
+}
+
+impl RoutingModeSection {
+    /// One year; also keeps the hours far from overflowing as milliseconds.
+    const MAX_IDLE_HOURS: u64 = 8_760;
+
+    fn validate(&self) -> Result<(), String> {
+        if let Some(w) = &self.weights {
+            if w.iter().any(|v| !v.is_finite() || *v < 0.0) {
+                return Err("weights must be finite and not negative".into());
+            }
+            let sum: f64 = w.iter().sum();
+            if (sum - 1.0).abs() > RoutingWeights::SUM_TOLERANCE {
+                return Err(format!(
+                    "weights [success, cost, speed, tag, health] must sum to 1 (got {sum})"
+                ));
+            }
+        }
+        if self
+            .idle_hours
+            .is_some_and(|h| !(1..=Self::MAX_IDLE_HOURS).contains(&h))
+        {
+            return Err(format!(
+                "idle_hours must be between 1 and {}",
+                Self::MAX_IDLE_HOURS
+            ));
+        }
+        if self.rotation_interval == Some(0) {
+            return Err("rotation_interval must be at least 1".into());
+        }
+        Ok(())
+    }
+
+    /// Fill absent keys from `d`; a table that fails validation (only
+    /// possible for a config that skipped the loader) is `d` entirely.
+    fn resolve(&self, d: RoutingMode) -> RoutingMode {
+        if self.validate().is_err() {
+            return d;
+        }
+        RoutingMode {
+            weights: self.weights.map_or(d.weights, RoutingWeights::from_array),
+            idle_hours: self.idle_hours.unwrap_or(d.idle_hours),
+            rotation_interval: self.rotation_interval.unwrap_or(d.rotation_interval),
+        }
+    }
+}
+
+impl RoutingSection {
+    fn validate(&self) -> Result<(), String> {
+        for (name, mode) in [
+            ("auto", &self.auto),
+            ("economy", &self.economy),
+            ("high_quality", &self.high_quality),
+        ] {
+            mode.validate()
+                .map_err(|e| format!("[orchestrator.routing.{name}] {e}"))?;
+        }
+        Ok(())
+    }
+
+    pub fn resolve(&self) -> RoutingPolicy {
+        let d = RoutingPolicy::default();
+        RoutingPolicy {
+            idle_rotation: self.idle_rotation.unwrap_or(d.idle_rotation),
+            auto: self.auto.resolve(d.auto),
+            economy: self.economy.resolve(d.economy),
+            high_quality: self.high_quality.resolve(d.high_quality),
+        }
+    }
+}
+
+/// The `[orchestrator.routing]` table. The key once held a string; that
+/// form still fails with its replacement instead of a type error.
+fn routing_section<'de, D: serde::Deserializer<'de>>(d: D) -> Result<RoutingSection, D::Error> {
     // Quote the stale line back so the fix is a copy-paste deletion.
     let line = match toml::Value::deserialize(d) {
+        Ok(table @ toml::Value::Table(_)) => {
+            return table
+                .try_into()
+                .map_err(|e| serde::de::Error::custom(format!("[orchestrator.routing] {e}")))
+        }
         Ok(toml::Value::String(v))
             if v.len() <= 40 && v.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') =>
         {
@@ -547,13 +718,13 @@ fn removed_routing<'de, D: serde::Deserializer<'de>>(d: D) -> Result<(), D::Erro
         _ => "routing = ...".into(),
     };
     Err(serde::de::Error::custom(format!(
-        "[orchestrator] routing was removed: delete the line `{line}` from [orchestrator]. Without a preference, workers already use the fixed [workers] default; for automatic selection set [orchestrator] preference = \"auto\", \"fast\" or \"high_quality\""
+        "[orchestrator] routing was removed as a setting (it is now the [orchestrator.routing] table): delete the line `{line}` from [orchestrator]. Without a preference, workers already use the fixed [workers] default; for automatic selection set [orchestrator] preference = \"auto\", \"fast\" or \"high_quality\""
     )))
 }
 
 fn removed_triage<'de, D: serde::Deserializer<'de>>(_: D) -> Result<(), D::Error> {
     Err(serde::de::Error::custom(
-        "[orchestrator] triage_model/judge_model was removed; delete the line. Auto now picks uniformly at random among the eligible worker models",
+        "[orchestrator] triage_model/judge_model was removed; delete the line. Auto now scores the eligible worker models locally",
     ))
 }
 
@@ -1262,22 +1433,12 @@ impl Config {
         self.orchestrator.as_ref().and_then(|o| o.preference)
     }
 
-    /// `[orchestrator] auto_explore`, default 0.05 (validated at load).
-    pub fn auto_explore(&self) -> f64 {
+    /// `[orchestrator.routing]` with defaults filled in (validated at load).
+    pub fn routing_policy(&self) -> RoutingPolicy {
         self.orchestrator
             .as_ref()
-            .and_then(|o| o.auto_explore)
-            .filter(|v| (0.0..=1.0).contains(v))
-            .unwrap_or(crate::worker_routing::DEFAULT_AUTO_EXPLORE)
-    }
-
-    /// `[orchestrator] economy_explore`, default 0.15 (validated at load).
-    pub fn economy_explore(&self) -> f64 {
-        self.orchestrator
-            .as_ref()
-            .and_then(|o| o.economy_explore)
-            .filter(|v| (0.0..=1.0).contains(v))
-            .unwrap_or(crate::worker_routing::DEFAULT_ECONOMY_EXPLORE)
+            .map(|o| o.routing.resolve())
+            .unwrap_or_default()
     }
 
     /// Effective global tool execution mode: the merged value, or
@@ -1346,20 +1507,26 @@ pub(crate) fn load_profile_config(path: &Path) -> Result<Config, ConfigError> {
 }
 
 /// Warnings for keys that still parse but are ignored (design §12.5).
-/// Only `[orchestrator] auto_strategy` today: Auto always uses Thompson
-/// sampling, so any old value loads fine and is dropped with a note.
+/// Worker selection is deterministic, so the old random-selection keys
+/// load with any value and are dropped with a note.
 pub fn deprecation_warnings(cfg: &Config) -> Vec<String> {
-    cfg.orchestrator
-        .as_ref()
-        .and_then(|o| o.auto_strategy.as_deref())
-        .map(|v| {
-            format!(
-                "[orchestrator] auto_strategy = \"{v}\" is deprecated and ignored; \
-                 Auto always uses Thompson sampling"
-            )
-        })
-        .into_iter()
-        .collect()
+    let Some(o) = cfg.orchestrator.as_ref() else {
+        return Vec::new();
+    };
+    [
+        ("auto_strategy", o.auto_strategy.is_some()),
+        ("auto_explore", o.auto_explore),
+        ("economy_explore", o.economy_explore),
+    ]
+    .into_iter()
+    .filter(|(_, set)| *set)
+    .map(|(key, _)| {
+        format!(
+            "[orchestrator] {key} is deprecated and ignored; worker selection is \
+             deterministic (weights: [orchestrator.routing])"
+        )
+    })
+    .collect()
 }
 
 /// Print [`deprecation_warnings`] at most once per process — a startup
@@ -1448,23 +1615,18 @@ pub(crate) fn project_worker_pool(cwd: &Path) -> Result<Option<WorkersSection>, 
 }
 
 fn check_account_placement(cfg: &Config, path: &Path, project: bool) -> Result<(), ConfigError> {
-    let orchestrator = cfg.orchestrator.as_ref();
+    if let Some(Err(e)) = cfg.orchestrator.as_ref().map(|o| o.routing.validate()) {
+        return Err(ConfigError::Toml {
+            path: path.to_owned(),
+            source: toml::de::Error::custom(e),
+        });
+    }
     let error = if cfg
         .budget
         .as_ref()
         .is_some_and(|b| b.max_frontier_parallel == Some(0))
     {
         Some("budget.max_frontier_parallel must be positive")
-    } else if orchestrator
-        .and_then(|o| o.auto_explore)
-        .is_some_and(|v| !(0.0..=1.0).contains(&v))
-    {
-        Some("[orchestrator] auto_explore must be between 0 and 1")
-    } else if orchestrator
-        .and_then(|o| o.economy_explore)
-        .is_some_and(|v| !(0.0..=1.0).contains(&v))
-    {
-        Some("[orchestrator] economy_explore must be between 0 and 1")
     } else if cfg.misplaced_accounts {
         Some("account definitions belong in the global accounts.toml, not config.toml")
     } else if project && !cfg.disabled_models.is_empty() {

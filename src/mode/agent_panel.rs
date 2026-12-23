@@ -991,6 +991,11 @@ fn routing_decision(
         return None;
     }
     let rows = meta["candidates"].as_array()?;
+    // The gates below only exist in legacy archives; versioned rows leave
+    // the recorded router's note to explain the pick.
+    if rows.iter().any(|s| !s["score_version"].is_null()) {
+        return None;
+    }
     let chosen = meta["chosen"].as_str()?;
     let name = |s: &Value| {
         let id = super::agents_strip::sanitize(s["id"].as_str().unwrap_or("—"));
@@ -1231,6 +1236,9 @@ fn routing_rule(policy: Option<&str>, candidates: &[serde_json::Value]) -> Optio
     use crate::config::WorkPreference as P;
     use crate::worker_routing::{QUALIFIED_MIN_SUCCESS, RELIABILITY_GROUP_MARGIN as MARGIN};
     let policy = policy?;
+    if candidates.iter().any(|c| !c["score_version"].is_null()) {
+        return None;
+    }
     if policy == P::Auto.label() {
         if !candidates.iter().any(|c| c["sample_kind"].is_string()) {
             return Some("  Auto gate: no sample recorded; threshold unknown".into());

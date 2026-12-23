@@ -810,9 +810,8 @@ pub(super) fn prepare_run(
     prepare_routed_run(l, agent, task, cwd, label, name, isolation, None, None)
 }
 
-/// Pick the first usable route from the preference order: the effective
-/// roster in preference order, uniformly shuffled first under Auto.
-/// Return the remaining roster for failover.
+/// Pick the best-scored usable route from the effective roster and return
+/// the rest, in score order, for failover.
 pub(super) fn select_profile_worker(
     l: &Launcher,
     routing: &WorkerRouting,
@@ -824,7 +823,8 @@ pub(super) fn select_profile_worker(
     task_tag: Option<&str>,
     diagnostics: &mut crate::agent::brief::RouteDiagnostics,
 ) -> Result<(ResolvedEndpoint, RouteRecord, Vec<WorkerModel>), ToolOutput> {
-    let (ranked, latency) = routing.rank_with_latency(additional, difficulty);
+    let ranked = routing.eligible(additional, difficulty);
+    let latency = routing.latency();
     // Pool baseline and hard gates (design §4–§5) before any ranking; each
     // exclusion is kept for the route reason or the error.
     let mut excluded = Vec::new();
@@ -939,10 +939,14 @@ pub(super) fn select_profile_worker(
                         diagnostics.completion_ms.map(|_| stats.complete_count());
                 }
                 // The scored path explains the actual pick against the rest.
-                let pref = routing
-                    .preference
-                    .unwrap_or(crate::config::WorkPreference::Auto);
-                let reason = crate::worker_routing::route_reason(pref, &scored, &m.id, &excluded);
+                let weights = routing.weights();
+                let reason = crate::worker_routing::route_reason(
+                    routing.scoring_preference(),
+                    weights,
+                    &scored,
+                    &m.id,
+                    &excluded,
+                );
                 let reason = if stats_unavailable.is_empty() {
                     reason
                 } else {
@@ -953,9 +957,8 @@ pub(super) fn select_profile_worker(
                     ))
                 };
                 if let Some(c) = scored.iter().find(|s| s.id == m.id) {
-                    diagnostics.success = Some(c.mean);
+                    diagnostics.success = Some(c.components.success);
                     diagnostics.samples = Some(c.n);
-                    diagnostics.explore = Some(c.explored);
                 }
                 diagnostics.runner_up = scored.iter().find(|s| s.id != m.id).map(|s| s.id.clone());
                 diagnostics.route_meta = Some(json!({
@@ -967,7 +970,7 @@ pub(super) fn select_profile_worker(
                         .map(|m| json!({"id": m.id, "max_difficulty": m.max_difficulty.as_str()}))
                         .collect::<Vec<_>>(),
                     "stats_unavailable": (!stats_unavailable.is_empty()).then_some(&stats_unavailable),
-                    "candidates": crate::worker_routing::route_candidates_json(&scored, &m.id, pref),
+                    "candidates": crate::worker_routing::route_candidates_json(&scored, &m.id, weights),
                 }));
                 let route = RouteRecord {
                     account: Some(m.account.clone()),

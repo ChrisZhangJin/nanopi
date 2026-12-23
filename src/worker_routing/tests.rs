@@ -101,7 +101,7 @@ fn precedence_is_override_then_agent_file_then_fixed_default() {
 }
 
 #[test]
-fn auto_without_pin_picks_uniformly_among_allowed() {
+fn auto_without_pin_repeats_its_pick_and_pins_win() {
     let (home, store, mut cfg, ep) = fixture();
     cfg.orchestrator.as_mut().unwrap().preference = Some(WorkPreference::Auto);
     let r = WorkerRouting::new(home.path(), store, &cfg, &ep).unwrap();
@@ -110,19 +110,15 @@ fn auto_without_pin_picks_uniformly_among_allowed() {
         r.ids(),
         ["alpha/gpt-5.4", "beta/claude-sonnet-4-5", "beta/org/custom"]
     );
-    let mut seen = std::collections::BTreeMap::<String, usize>::new();
-    for _ in 0..600 {
+    let pick = || {
         let (_, route) = r
             .resolve(&ep, Difficulty::Easy, "agent", None, None, None, key)
             .unwrap();
         assert_eq!(route.source.as_deref(), Some("auto"));
-        *seen.entry(route.model.unwrap()).or_default() += 1;
-    }
-    assert_eq!(
-        seen.keys().map(String::as_str).collect::<Vec<_>>(),
-        ["claude-sonnet-4-5", "gpt-5.4", "org/custom"]
-    );
-    assert!(seen.values().all(|n| *n > 100), "not uniform: {seen:?}");
+        route.model.unwrap()
+    };
+    let first = pick();
+    assert!((0..50).all(|_| pick() == first));
     // Pins still win under Auto.
     let (e, route) = r
         .resolve(&ep, Difficulty::Easy, "verifier", None, None, None, key)
@@ -130,44 +126,6 @@ fn auto_without_pin_picks_uniformly_among_allowed() {
     assert_eq!(
         (e.model.as_str(), route.source.as_deref()),
         ("claude-sonnet-4-5", Some("override"))
-    );
-}
-
-/// Economy mode ranks by measured mean completion time: ordering is by
-/// milliseconds, unmeasured models last, ties by id.
-#[test]
-fn fast_ranking_orders_by_millisecond_samples() {
-    let (home, store, mut cfg, ep) = fixture();
-    cfg.orchestrator.as_mut().unwrap().preference = Some(WorkPreference::Economy);
-    std::fs::write(
-        home.path().join("model-latency.json"),
-        r#"{
-                "beta/org/custom": {"complete_count": 4, "complete_total_ms": 800},
-                "alpha/gpt-5.4": {"complete_count": 2, "complete_total_ms": 600}
-            }"#,
-    )
-    .unwrap();
-    let r = WorkerRouting::new(home.path(), store, &cfg, &ep).unwrap();
-    let (ranked, stats) = r.rank_with_latency(None, Difficulty::Easy);
-    assert_eq!(
-        ranked.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
-        ["beta/org/custom", "alpha/gpt-5.4", "beta/claude-sonnet-4-5"]
-    );
-    assert_eq!(stats["beta/org/custom"].mean_complete_ms(), Some(200.));
-    assert_eq!(stats["alpha/gpt-5.4"].mean_complete_ms(), Some(300.));
-}
-
-#[test]
-fn random_index_stays_in_range() {
-    let (home, store, cfg, ep) = fixture();
-    let r = WorkerRouting::new(home.path(), store, &cfg, &ep).unwrap();
-    assert!((0..1000).all(|_| random_index(3) < 3));
-    assert_eq!(random_index(1), 0);
-    let pick: fn(usize) -> usize = r.pick;
-    let uniform: fn(usize) -> usize = random_index;
-    assert_eq!(
-        pick as usize, uniform as usize,
-        "Auto's fallback pick stays uniform"
     );
 }
 
@@ -338,8 +296,7 @@ fn ceiling_caps_cannot_loosen_account_setting() {
         .unwrap();
     assert_eq!(model.max_difficulty, Difficulty::Easy);
     assert!(!routing
-        .rank_with_latency(None, Difficulty::Medium)
-        .0
+        .eligible(None, Difficulty::Medium)
         .iter()
         .any(|m| m.id == model.id));
     assert!(routing
@@ -361,17 +318,17 @@ fn difficulty_filter_precedes_scoring_normalization() {
         .unwrap();
     let store = AccountStore::load_in(home.path()).unwrap();
     let r = WorkerRouting::new(home.path(), store, &cfg, &ep).unwrap();
-    let (ranked, latency) = r.rank_with_latency(None, Difficulty::Medium);
+    let (ranked, latency) = (r.eligible(None, Difficulty::Medium), r.latency());
     assert!(!ranked.iter().any(|m| m.id == "alpha/gpt-5.4"));
     assert_eq!(r.difficulty_excluded(None, Difficulty::Medium).len(), 1);
     let scored = r.score(&ranked, Difficulty::Medium, &latency, &[], |_| 0.0);
-    let cost = |id: &str| scored.iter().find(|s| s.id == id).unwrap().cost;
+    let cost = |id: &str| find(&scored, id).components.cost;
     assert_eq!(
         cost("beta/claude-sonnet-4-5"),
-        0.0,
+        1.0,
         "cheapest eligible is the base"
     );
-    assert!((cost("beta/org/custom") - 1.0).abs() < 1e-9);
+    assert!((cost("beta/org/custom") - 0.5).abs() < 1e-9);
 }
 
 /// Default and pinned (override) paths use the same effective ceiling.
@@ -405,26 +362,24 @@ fn account_ceiling_applies_to_default_and_override_paths() {
         .is_ok());
 }
 
-/// Idle input is built from an injected clock: running = 0, a readable
-/// history without the model = max, unreadable history = neutral, a
-/// future timestamp = age 0, a recorded age scales linearly.
+/// The idle age comes from an injected clock and is recorded, not scored:
+/// running = 0, future timestamp = 0, never used = known without an age,
+/// unreadable history = unknown.
 #[test]
-fn idle_inputs_from_injected_clock_history_and_live_load() {
+fn idle_age_is_recorded_but_never_scored() {
     let (home, store, cfg, ep) = fixture();
     let r = WorkerRouting::new(home.path(), store, &cfg, &ep).unwrap();
-    let ranked = r.ranked(None);
+    let candidates = r.eligible(None, Difficulty::Easy);
     let now = 1_800_000_000_000i64;
-    let hist: BTreeMap<(String, String), i64> = [
-        (("alpha".to_string(), "gpt-5.4".to_string()), now + 5_000),
-        (
-            ("beta".to_string(), "org/custom".to_string()),
-            now - 12 * 3_600_000,
-        ),
+    let key = |a: &str, m: &str| (a.to_string(), m.to_string());
+    let hist: BTreeMap<_, _> = [
+        (key("alpha", "gpt-5.4"), now + 5_000),
+        (key("beta", "org/custom"), now - 12 * 3_600_000),
     ]
     .into();
-    let bonus = |last: Option<&BTreeMap<(String, String), i64>>, busy: &str| {
+    let score = |last: Option<&BTreeMap<(String, String), i64>>, busy: &str| {
         r.score_tagged_with_idle(
-            &ranked,
+            &candidates,
             Difficulty::Easy,
             &BTreeMap::new(),
             &[],
@@ -432,43 +387,25 @@ fn idle_inputs_from_injected_clock_history_and_live_load() {
             &BTreeMap::new(),
             last,
             now,
-            |m| if m.id == busy { 1.0 } else { 0.0 },
+            |m| if m.id == busy { 0.5 } else { 0.0 },
         )
-        .into_iter()
-        .map(|s| (s.id, (s.idle_ms, s.idle_bonus)))
-        .collect::<BTreeMap<_, _>>()
     };
-    let with = bonus(Some(&hist), "beta/claude-sonnet-4-5");
-    assert_eq!(with["alpha/gpt-5.4"], (Some(0), 0.0), "future = age 0");
-    assert_eq!(with["beta/org/custom"].0, Some(12 * 3_600_000));
-    assert!((with["beta/org/custom"].1 - 0.125).abs() < 1e-9);
-    assert_eq!(
-        with["beta/claude-sonnet-4-5"],
-        (Some(0), 0.0),
-        "running = just used"
-    );
-    let empty = BTreeMap::new();
-    let none = bonus(Some(&empty), "");
-    assert!(none.values().all(|(ms, b)| ms.is_none() && *b == 0.25));
-    let unavailable = bonus(None, "");
-    assert!(unavailable
-        .values()
-        .all(|(ms, b)| ms.is_none() && *b == 0.0));
-}
-
-#[test]
-fn idle_bonus_is_bounded_and_deterministic() {
-    assert_eq!(idle_bonus(None), 0.0);
-    assert_eq!(idle_bonus(Some(0)), 0.0);
-    assert_eq!(idle_bonus(Some(IDLE_WINDOW_MS / 2)), 0.125);
-    assert_eq!(idle_bonus(Some(IDLE_WINDOW_MS * 2)), 0.25);
-    let mut a = cand("a", 0.8, 0.0, 0.0, 1.0);
-    let mut b = cand("b", 0.8, 0.0, 0.0, 1.0);
-    a.idle_bonus = 0.0;
-    b.idle_bonus = 0.25;
-    let scored = score_candidates(WorkPreference::HighQuality, &[a, b], 0.0, &mut || 0.5);
-    assert_eq!(scored[0].id, "b");
-    assert_eq!(scored[0].idle_bonus, 0.25);
+    let idle = |s: &[Scored], id: &str| (find(s, id).idle_ms, find(s, id).idle_known);
+    let with = score(Some(&hist), "beta/claude-sonnet-4-5");
+    assert_eq!(idle(&with, "alpha/gpt-5.4"), (Some(0), true), "future");
+    assert_eq!(idle(&with, "beta/org/custom"), (Some(12 * 3_600_000), true));
+    assert_eq!(idle(&with, "beta/claude-sonnet-4-5"), (Some(0), true));
+    let never = score(Some(&BTreeMap::new()), "");
+    assert_eq!(idle(&never, "beta/org/custom"), (None, true));
+    let unknown = score(None, "");
+    assert_eq!(idle(&unknown, "beta/org/custom"), (None, false));
+    let totals = |s: &[Scored]| {
+        s.iter()
+            .map(|s| (s.id.clone(), s.total))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(totals(&never), totals(&unknown));
+    assert_eq!(totals(&score(Some(&hist), "")), totals(&unknown));
 }
 
 /// The model ceiling: frontier `hard`, others `medium`, profile
@@ -512,8 +449,7 @@ fn routing_filters_by_difficulty_hard_medium_and_none() {
         .push("beta/claude-opus-5-5".parse().unwrap());
     let r = WorkerRouting::new(home.path(), store.clone(), &cfg, &ep).unwrap();
     let ids = |d| {
-        r.rank_with_latency(None, d)
-            .0
+        r.eligible(None, d)
             .iter()
             .map(|m| m.id.clone())
             .collect::<Vec<_>>()
@@ -545,7 +481,7 @@ fn routing_filters_by_difficulty_hard_medium_and_none() {
     // No frontier model: hard has no candidate; the error says medium = 8 steps.
     cfg.workers.as_mut().unwrap().pool.as_mut().unwrap().pop();
     let r = WorkerRouting::new(home.path(), store, &cfg, &ep).unwrap();
-    assert!(r.rank_with_latency(None, Difficulty::Hard).0.is_empty());
+    assert!(r.eligible(None, Difficulty::Hard).is_empty());
     assert_eq!(
         r.highest_difficulty(None, |_| true),
         Some(Difficulty::Medium)
@@ -608,7 +544,6 @@ fn wildcard_pool_excludes_non_chat_but_explicit_pin_wins() {
 fn cand(id: &str, prior: f64, s: f64, f: f64, cost: f64) -> CandidateInput {
     CandidateInput {
         id: id.into(),
-        model: id.into(),
         tier_prior: prior,
         w_succ: s,
         w_fail: f,
@@ -621,7 +556,7 @@ fn cand(id: &str, prior: f64, s: f64, f: f64, cost: f64) -> CandidateInput {
         mean_ms: None,
         load: 0.0,
         idle_ms: None,
-        idle_bonus: 0.0,
+        idle_known: true,
         low_balance: 0.0,
         layer: "account/model/difficulty",
         network: NetworkStats::default(),
@@ -629,197 +564,260 @@ fn cand(id: &str, prior: f64, s: f64, f: f64, cost: f64) -> CandidateInput {
     }
 }
 
-/// A deterministic xorshift64* uniform source in [0,1).
-fn seeded(seed: u64) -> impl FnMut() -> f64 {
-    let mut x = seed.max(1);
-    move || {
-        x ^= x >> 12;
-        x ^= x << 25;
-        x ^= x >> 27;
-        (x.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 11) as f64 / (1u64 << 53) as f64
-    }
-}
-
 fn order(s: &[Scored]) -> Vec<&str> {
     s.iter().map(|s| s.id.as_str()).collect()
 }
 
-#[test]
-fn scoring_cold_start_high_quality_puts_frontier_first() {
-    let inputs = [
-        cand("small", 0.55, 0.0, 0.0, 1.0),
-        cand("frontier", 0.85, 0.0, 0.0, 5.0),
-    ];
-    let s = score_candidates(WorkPreference::HighQuality, &inputs, 0.05, &mut seeded(1));
-    assert_eq!(order(&s), ["frontier", "small"]);
-    assert!(s.iter().all(|s| !s.explored && s.n == 0));
-    assert_eq!((s[0].cost, s[1].cost), (COST_PENALTY_CAP, 0.0));
-    assert_eq!(s[0].time, 0.0, "no latency samples, no speed penalty");
+fn weights(pref: WorkPreference) -> RoutingWeights {
+    RoutingPolicy::default().mode(pref).weights
 }
 
-#[test]
-fn scoring_economy_prefers_cheap_at_equal_success_but_not_a_failing_one() {
-    let even = [
-        cand("dear", 0.7, 6.0, 2.0, 5.0),
-        cand("cheap", 0.7, 6.0, 2.0, 1.0),
-    ];
-    assert_eq!(
-        order(&score_candidates(
-            WorkPreference::Economy,
-            &even,
-            0.0,
-            &mut seeded(2)
-        )),
-        ["cheap", "dear"]
-    );
-    // 2/10 successes on the cheap model: posterior ≈ 0.30 < 0.85 − 0.40.
-    let failing = [
-        cand("cheap", 0.55, 2.0, 8.0, 1.0),
-        cand("frontier", 0.85, 0.0, 0.0, 5.0),
-    ];
-    let s = score_candidates(WorkPreference::Economy, &failing, 0.0, &mut seeded(3));
-    assert_eq!(order(&s), ["frontier", "cheap"]);
-    assert_eq!(s[1].n, 10);
+fn score(pref: WorkPreference, inputs: &[CandidateInput]) -> Vec<Scored> {
+    score_candidates(&weights(pref), inputs)
 }
 
+fn find<'a>(s: &'a [Scored], id: &str) -> &'a Scored {
+    s.iter().find(|x| x.id == id).unwrap()
+}
+
+const PREFERENCES: [WorkPreference; 3] = [
+    WorkPreference::Auto,
+    WorkPreference::Economy,
+    WorkPreference::HighQuality,
+];
+
+/// Exact totals under the default weights: `a` succeeds more, `b` is four
+/// times cheaper, twice as fast, tagged, and half loaded.
 #[test]
-fn scoring_high_quality_and_economy_ignore_the_rng() {
-    let mut inputs = vec![
-        cand("a", 0.7, 3.0, 1.0, 2.0),
-        cand("b", 0.85, 1.0, 1.0, 5.0),
-        cand("c", 0.55, 9.0, 1.0, 1.0),
-    ];
-    inputs[0].mean_ms = Some(1000.0);
-    inputs[2].mean_ms = Some(4000.0);
-    for pref in [WorkPreference::HighQuality, WorkPreference::Economy] {
-        let x = score_candidates(pref, &inputs, 0.5, &mut seeded(7));
-        let y = score_candidates(pref, &inputs, 0.5, &mut || 0.0);
-        assert_eq!(x, y, "{pref:?}");
+fn default_weights_give_exact_totals_per_preference() {
+    let mut a = cand("a", 0.8, 0.0, 0.0, 4.0);
+    a.mean_ms = Some(2_000.0);
+    let mut b = cand("b", 0.6, 0.0, 0.0, 1.0);
+    b.mean_ms = Some(1_000.0);
+    b.preferred = true;
+    b.load = 0.5;
+    for (pref, total_a, total_b) in [
+        // .8·s + .25·c + .5·v + 1·h  and  .6·s + c + v + t + .5·h
+        (WorkPreference::Auto, 0.565, 0.755),
+        (WorkPreference::Economy, 0.51, 0.82),
+        (WorkPreference::HighQuality, 0.6375, 0.7),
+    ] {
+        let s = score(pref, &[a.clone(), b.clone()]);
+        assert_eq!(order(&s), ["b", "a"], "{pref:?}");
+        assert!((find(&s, "a").total - total_a).abs() < 1e-12, "{s:?}");
+        assert!((find(&s, "b").total - total_b).abs() < 1e-12, "{s:?}");
     }
 }
 
 #[test]
-fn scoring_auto_explores_with_probability_one() {
-    let inputs = [
-        cand("a", 0.7, 3.0, 1.0, 2.0),
-        cand("b", 0.85, 0.0, 0.0, 5.0),
-    ];
-    let s = score_candidates(WorkPreference::Auto, &inputs, 1.0, &mut seeded(11));
-    assert!(s.iter().all(|s| s.explored), "{s:?}");
-    let s = score_candidates(WorkPreference::Auto, &inputs, 0.0, &mut seeded(11));
-    assert!(
-        s.iter().all(|s| !s.explored && (0.0..=1.0).contains(&s.p)),
-        "{s:?}"
-    );
-}
-
-#[test]
-fn scoring_load_pushes_a_slightly_better_candidate_back() {
-    let mut inputs = vec![
-        cand("better", 0.75, 0.0, 0.0, 3.0),
-        cand("other", 0.70, 0.0, 0.0, 3.0),
-    ];
-    assert_eq!(
-        order(&score_candidates(
-            WorkPreference::Economy,
-            &inputs,
-            0.0,
-            &mut seeded(5)
-        )),
-        ["better", "other"]
-    );
-    inputs[0].load = 1.0;
-    let s = score_candidates(WorkPreference::Economy, &inputs, 0.0, &mut seeded(5));
-    assert_eq!(order(&s), ["other", "better"]);
-    assert!((s[1].penalty - 0.5).abs() < 1e-12);
-}
-
-#[test]
-fn scoring_ties_break_by_id() {
+fn ties_break_by_success_then_id_whatever_the_input_order() {
     let inputs = [cand("b", 0.7, 0.0, 0.0, 3.0), cand("a", 0.7, 0.0, 0.0, 3.0)];
-    assert_eq!(
-        order(&score_candidates(
-            WorkPreference::Economy,
-            &inputs,
-            0.0,
-            &mut seeded(1)
-        )),
-        ["a", "b"]
-    );
+    let reversed = [inputs[1].clone(), inputs[0].clone()];
+    for pref in PREFERENCES {
+        assert_eq!(order(&score(pref, &inputs)), ["a", "b"]);
+        assert_eq!(score(pref, &inputs), score(pref, &reversed));
+    }
+    // Equal totals from tag alone vs success alone: success decides.
+    let even = RoutingWeights::from_array([0.5, 0.0, 0.0, 0.5, 0.0]);
+    let mut tagged = cand("a", 0.0, 0.0, 0.0, 3.0);
+    tagged.preferred = true;
+    let s = score_candidates(&even, &[tagged, cand("b", 1.0, 0.0, 0.0, 3.0)]);
+    assert_eq!(s[0].total, s[1].total);
+    assert_eq!(order(&s), ["b", "a"]);
 }
 
-fn sc(id: &str, mean: f64, n: u32, cost: f64, utility: f64) -> Scored {
+#[test]
+fn components_stay_in_range_for_missing_zero_and_broken_measurements() {
+    assert_eq!(
+        normalize_lower_better(&[Some(0.0), Some(2.0), None]),
+        [1.0, 0.0, 0.5]
+    );
+    assert_eq!(normalize_lower_better(&[Some(3.0), Some(3.0)]), [1.0, 1.0]);
+    assert_eq!(normalize_lower_better(&[None, None]), [0.5, 0.5]);
+    let mut broken = cand("broken", f64::NAN, f64::INFINITY, -1.0, f64::NAN);
+    broken.mean_ms = Some(f64::NAN);
+    broken.mean_tokens = Some(f64::INFINITY);
+    broken.load = f64::NAN;
+    broken.low_balance = 7.0;
+    broken.network.penalty = f64::INFINITY;
+    let mut free = priced(cand("free", 0.7, 3.0, 1.0, 1.0), 0.0, 0.0);
+    free.mean_ms = Some(0.0);
+    for pref in PREFERENCES {
+        for s in score(pref, &[broken.clone(), free.clone()]) {
+            let c = s.components;
+            for v in [c.success, c.cost, c.speed, c.tag, c.health, s.total] {
+                assert!((0.0..=1.0).contains(&v), "{s:?}");
+            }
+        }
+    }
+    assert!(score(WorkPreference::Auto, &[]).is_empty());
+}
+
+/// Overload or a badly degraded network yields to a healthy candidate even
+/// with a better total; slight problems only cost health; with nobody
+/// healthy the totals decide again.
+#[test]
+fn severe_health_yields_only_to_a_healthy_alternative() {
+    let weak = cand("weak", 0.1, 0.0, 0.0, 5.0);
+    let mut strong = cand("strong", 0.9, 90.0, 0.0, 1.0);
+    strong.preferred = true;
+    let run = |load: f64, penalty: f64, other: &CandidateInput| {
+        let mut s = strong.clone();
+        s.load = load;
+        s.network.penalty = penalty;
+        score(WorkPreference::Auto, &[s, other.clone()])
+    };
+    for (load, penalty, severe) in [
+        (1.0, 0.0, SevereHealth::Load),
+        (0.0, 1.0, SevereHealth::Network),
+    ] {
+        let s = run(load, penalty, &weak);
+        assert_eq!(order(&s), ["weak", "strong"]);
+        assert_eq!((s[1].severe, s[1].yielded), (Some(severe), true));
+        assert!(s[1].total > s[0].total, "only the guard explains it");
+    }
+    let s = run(0.75, 0.5, &weak);
+    assert_eq!(order(&s), ["strong", "weak"]);
+    assert_eq!(s[0].severe, None);
+    assert!((s[0].components.health - 0.25 * (2.0 / 3.0)).abs() < 1e-12);
+    let mut also_down = weak.clone();
+    also_down.load = 1.0;
+    let s = run(1.0, 0.0, &also_down);
+    assert_eq!(order(&s), ["strong", "weak"]);
+    assert!(s.iter().all(|s| s.severe.is_some() && !s.yielded));
+}
+
+/// `[orchestrator.routing]` reaches the ranking through the roster.
+#[test]
+fn configured_weights_drive_the_ranking() {
+    let (home, _, mut cfg, ep) = fixture();
+    let price = AccountStore::set_model_price;
+    price(home.path(), "alpha", "gpt-5.4", Some((9.0, 9.0))).unwrap();
+    price(home.path(), "beta", "claude-sonnet-4-5", Some((9.0, 9.0))).unwrap();
+    price(home.path(), "beta", "org/custom", Some((1.0, 1.0))).unwrap();
+    let store = AccountStore::load_in(home.path()).unwrap();
+    let o = cfg.orchestrator.as_mut().unwrap();
+    o.preference = Some(WorkPreference::Auto);
+    o.routing.auto.weights = Some([0.0, 1.0, 0.0, 0.0, 0.0]);
+    let r = WorkerRouting::new(home.path(), store, &cfg, &ep).unwrap();
+    let candidates = r.eligible(None, Difficulty::Easy);
+    let s = r.score(&candidates, Difficulty::Easy, &BTreeMap::new(), &[], |_| {
+        0.0
+    });
+    assert_eq!((s[0].id.as_str(), s[0].total), ("beta/org/custom", 1.0));
+    let (m, _) = r
+        .select(Difficulty::Easy, "agent", None, None, None)
+        .unwrap();
+    assert_eq!(m.id, "beta/org/custom");
+}
+
+/// Dispatch durations and response latencies are never compared.
+#[test]
+fn speed_uses_one_time_scale_per_dispatch() {
+    let (home, store, cfg, ep) = fixture();
+    std::fs::write(
+        home.path().join("model-latency.json"),
+        r#"{"beta/org/custom": {"complete_count": 4, "complete_total_ms": 800},
+            "alpha/gpt-5.4": {"complete_count": 2, "complete_total_ms": 800}}"#,
+    )
+    .unwrap();
+    let r = WorkerRouting::new(home.path(), store, &cfg, &ep).unwrap();
+    let candidates = r.eligible(None, Difficulty::Easy);
+    let speed = |rows: &[crate::stats::outcome::OutcomeAgg], id: &str| {
+        let s = r.score(&candidates, Difficulty::Easy, &r.latency(), rows, |_| 0.0);
+        find(&s, id).components.speed
+    };
+    assert_eq!(speed(&[], "beta/org/custom"), 1.0);
+    assert_eq!(speed(&[], "alpha/gpt-5.4"), 0.5);
+    let rows = [crate::stats::outcome::OutcomeAgg {
+        account: "alpha".into(),
+        model: "gpt-5.4".into(),
+        difficulty: "easy".into(),
+        w_succ: 5.0,
+        w_fail: 1.0,
+        n: 6,
+        avg_turns: 3.0,
+        avg_tokens: 1_000.0,
+        avg_duration_ms: 60_000.0,
+        avg_cache_input: 0.0,
+    }];
+    assert_eq!(speed(&rows, "alpha/gpt-5.4"), 1.0);
+    assert_eq!(speed(&rows, "beta/org/custom"), NEUTRAL_COMPONENT);
+}
+
+/// A scored row with neutral cost and speed and full health.
+fn sc(id: &str, success: f64, n: u32, total: f64) -> Scored {
     Scored {
         id: id.into(),
-        p: mean,
-        cost,
-        time: 0.5,
+        components: ScoreComponents {
+            success,
+            cost: 0.5,
+            speed: 0.5,
+            tag: 0.0,
+            health: 1.0,
+        },
+        total,
+        severe: None,
+        yielded: false,
+        load: 0.0,
+        low_balance: 0.0,
         net_penalty: 0.0,
-        penalty: 0.0,
-        balance_penalty: 0.0,
         idle_ms: None,
-        idle_bonus: 0.0,
-        utility,
+        idle_known: true,
         est_cost: None,
         cost_known: true,
+        mean_ms: Some(1_000.0),
         latency_1h: None,
         latency_7d: None,
-        explored: false,
         n,
-        mean,
-        close: true,
         layer: "account/model/difficulty",
         preferred: false,
-        tag_note: None,
         task_tag: None,
     }
 }
 
+/// The archive carries exactly what ranked the candidates: a reader gets
+/// the total back from the row alone, and the rows are in rank order.
 #[test]
-fn route_candidates_json_preserves_all_scored_candidates_in_order() {
-    let mut matched = sc("matched", 0.7, 8, 0.0, 0.0);
-    matched.preferred = true;
-    matched.task_tag = Some("coding".into());
-    let mut challenger = sc("challenger", 0.65, 0, 0.0, 0.0);
-    challenger.layer = "prior";
-    challenger.p = 0.82;
-    challenger.task_tag = Some("coding".into());
-    let mut blocker = sc("leader", 0.8, 5, 0.0, 0.0);
-    blocker.preferred = true;
-    blocker.task_tag = Some("coding".into());
-    let scored = vec![
-        blocker,
-        matched,
-        challenger,
-        sc("fourth", 0.4, 0, 0.0, 0.0),
-        sc("fifth", 0.4, 0, 0.0, 0.0),
-        sc("sixth", 0.4, 0, 0.0, 0.0),
-        sc("available", 0.4, 0, 0.0, 0.0),
-    ];
-    let rows = route_candidates_json(&scored, "available", WorkPreference::Auto);
-    let rows = rows.as_array().unwrap();
-    assert_eq!(
-        rows.iter()
-            .map(|s| s["id"].as_str().unwrap())
-            .collect::<Vec<_>>(),
-        [
-            "leader",
-            "matched",
-            "challenger",
-            "fourth",
-            "fifth",
-            "sixth",
-            "available"
-        ]
-    );
-    assert_eq!(rows[6]["selected"], true);
-    assert_eq!(rows[2]["selected"], false);
-    assert_eq!(rows[2]["p"], 0.82);
-    assert_eq!(rows[2]["mean"], 0.65);
-    assert_eq!(rows[2]["layer"], "prior");
-    assert_eq!(rows[2]["sample_kind"], "Thompson");
-    assert_eq!(rows[2]["preferred"], false);
-    assert_eq!(rows[3]["cost_known"], true);
+fn route_candidates_json_is_versioned_ordered_and_self_contained() {
+    let mut down = cand("down", 0.9, 9.0, 0.0, 1.0);
+    down.network.penalty = 1.5;
+    let mut busy = cand("busy", 0.7, 1.0, 2.0, 3.0);
+    busy.load = 0.25;
+    busy.idle_ms = Some(0);
+    let plain = cand("plain", 0.65, 0.0, 0.0, 2.0);
+    let w = weights(WorkPreference::Economy);
+    let scored = score_candidates(&w, &[down, busy, plain]);
+    let json = route_candidates_json(&scored, "busy", &w);
+    let rows = json.as_array().unwrap();
+    assert_eq!(rows.len(), 3);
+    for (i, (row, s)) in rows.iter().zip(&scored).enumerate() {
+        assert_eq!(row["score_version"], SCORE_VERSION);
+        assert_eq!(row["id"], s.id.as_str());
+        assert_eq!(row["rank"], i + 1);
+        assert_eq!(row["selected"], s.id == "busy");
+        let sum: f64 = ["success", "cost", "speed", "tag", "health"]
+            .iter()
+            .map(|k| row["components"][k].as_f64().unwrap() * row["weights"][k].as_f64().unwrap())
+            .sum();
+        assert!((sum - row["total"].as_f64().unwrap()).abs() < 1e-12);
+    }
+    assert_eq!(rows[2]["id"], "down");
+    assert_eq!(rows[2]["health"]["severe"], "network");
+    assert_eq!(rows[2]["health"]["yielded"], true);
+    let busy = rows.iter().find(|r| r["id"] == "busy").unwrap();
+    assert_eq!(busy["health"]["load"], 0.25);
+    assert_eq!(busy["idle_ms"], 0);
+    for legacy in [
+        "p",
+        "utility",
+        "sample_kind",
+        "explored",
+        "close",
+        "idle_bonus",
+    ] {
+        assert!(rows[0].get(legacy).is_none(), "{legacy}");
+    }
 }
 
 #[test]
@@ -827,12 +825,12 @@ fn low_balance_lowers_the_score_and_shows_in_the_reason() {
     let (home, store, cfg, ep) = fixture();
     let mut r = WorkerRouting::new(home.path(), store, &cfg, &ep).unwrap();
     r.preference = Some(WorkPreference::HighQuality);
-    let candidates = r.ranked(None);
+    let candidates = r.eligible(None, Difficulty::Easy);
     let base = r.score(&candidates, Difficulty::Easy, &BTreeMap::new(), &[], |_| {
         0.0
     });
-    let util = |s: &[Scored], id: &str| s.iter().find(|x| x.id == id).unwrap().utility;
-    assert!(base.iter().all(|s| s.balance_penalty == 0.0));
+    let util = |s: &[Scored], id: &str| find(s, id).total;
+    assert!(base.iter().all(|s| s.low_balance == 0.0));
     // Hand-written cache: alpha (a usage-free LiteLLM gateway) at 5% of budget.
     std::fs::write(
         home.path().join("accounts.toml"),
@@ -854,122 +852,82 @@ fn low_balance_lowers_the_score_and_shows_in_the_reason() {
         0.0
     });
     let a = low.iter().find(|s| s.id == "alpha/gpt-5.4").unwrap();
-    assert!((a.balance_penalty - 0.75).abs() < 1e-9, "{a:?}");
+    assert!((a.low_balance - 0.75).abs() < 1e-9, "{a:?}");
+    assert!((a.components.health - 0.25).abs() < 1e-9, "{a:?}");
     assert!(util(&low, "alpha/gpt-5.4") < util(&base, "alpha/gpt-5.4") - 0.1);
     assert_eq!(
         util(&low, "beta/org/custom"),
         util(&base, "beta/org/custom")
     );
-    let reason = route_reason(WorkPreference::Economy, &low, "alpha/gpt-5.4", &[]);
+    let w = r2.weights();
+    let reason = route_reason(WorkPreference::HighQuality, w, &low, "alpha/gpt-5.4", &[]);
     assert!(reason.contains("(low balance)"), "{reason}");
-    let mut s = [sc("a/x", 0.6, 3, 0.0, 0.6), sc("b/y", 0.9, 3, 0.0, 0.5)];
-    s[1].balance_penalty = 0.2;
-    s[1].penalty = 0.2;
-    assert!(route_reason(WorkPreference::Economy, &s, "a/x", &[])
-        .ends_with("y 0.90 (n=3) (low balance)"));
+    let mut s = [sc("a/x", 0.9, 3, 0.8), sc("b/y", 0.9, 3, 0.7)];
+    s[1].low_balance = 0.2;
+    s[1].components.health = 0.8;
+    assert!(route_reason(WorkPreference::HighQuality, w, &s, "a/x", &[])
+        .ends_with("over y 0.70 (low balance)"));
 }
 
 #[test]
-fn route_reason_names_winner_and_compares_others() {
-    let s = [
-        sc("a/mimo-v2.6-flash", 0.86, 9, 0.1, 0.8),
-        sc("b/opus-5-5", 0.93, 4, 1.0, 0.7),
-        sc("a/glm-5.3-flash", 0.58, 8, 0.0, 0.5),
+fn route_reason_names_the_score_and_the_main_difference() {
+    let auto = weights(WorkPreference::Auto);
+    let mut s = [
+        sc("a/mimo-v2.6-flash", 0.86, 9, 0.8),
+        sc("b/opus-5-5", 0.93, 4, 0.7),
+        sc("a/glm-5.3-flash", 0.58, 8, 0.6),
     ];
-    assert_eq!(route_reason(WorkPreference::Auto, &s, "a/mimo-v2.6-flash", &[]),
-        "Auto: mimo-v2.6-flash — success 0.86 (n=9, account/model/difficulty) · beats opus-5-5 0.93 (n=4) (costlier), glm-5.3-flash 0.58 (n=8)");
+    s[0].components.cost = 1.0;
+    s[1].components.cost = 0.1;
+    s[2].components.cost = 1.0;
+    let reason =
+        |s: &[Scored], chosen: &str| route_reason(WorkPreference::Auto, &auto, s, chosen, &[]);
+    assert_eq!(
+        reason(&s, "a/mimo-v2.6-flash"),
+        "Auto: mimo-v2.6-flash — score 0.80, success 0.86 (n=9, account/model/difficulty) · over opus-5-5 0.70 (costlier), glm-5.3-flash 0.60 (less reliable)"
+    );
     // The pick behind a skipped, better-scored candidate.
-    let r = route_reason(WorkPreference::Economy, &s, "b/opus-5-5", &[]);
-    assert!(r.starts_with("Economy: opus-5-5 — success 0.93 (n=4, account/model/difficulty) · beats mimo-v2.6-flash 0.86 (n=9) (unavailable)"), "{r}");
-}
-
-#[test]
-fn route_reason_explore_and_prior_and_length() {
-    let mut s = vec![
-        sc("x/fresh", 0.85, 0, 0.0, 0.9),
-        sc("x/old", 0.6, 3, 0.0, 0.5),
-    ];
-    s[0].explored = true;
-    assert_eq!(
-        route_reason(WorkPreference::Auto, &s, "x/fresh", &[]),
-        "Auto (explore): fresh — prior 0.85 · beats old 0.60 (n=3)"
-    );
-    assert_eq!(
-        route_reason(WorkPreference::HighQuality, &s[1..], "x/old", &[]),
-        "High Quality: old — success 0.60 (n=3, account/model/difficulty) · only candidate"
-    );
-    let long = [
-        sc(&"m".repeat(150), 0.9, 1, 0.0, 1.0),
-        sc(&"n".repeat(150), 0.5, 1, 0.0, 0.0),
-    ];
-    let r = route_reason(WorkPreference::Auto, &long, &long[0].id, &[]);
-    assert_eq!(r.chars().count(), ROUTE_REASON_MAX);
-    assert!(r.ends_with('…'));
-}
-
-#[test]
-fn beta_sampling_mean_is_close() {
-    let mut rng = seeded(42);
-    for (a, b) in [(2.0, 5.0), (0.5, 0.5), (8.0, 2.0), (0.3, 3.0)] {
-        let mean = (0..1000).map(|_| sample_beta(a, b, &mut rng)).sum::<f64>() / 1000.0;
-        assert!(
-            (mean - a / (a + b)).abs() < 0.05,
-            "Beta({a},{b}) mean {mean}"
-        );
-    }
-    assert!((0..1000)
-        .map(|_| random_uniform())
-        .all(|u| (0.0..1.0).contains(&u)));
-}
-
-#[test]
-fn scoring_unreliable_cheap_model_does_not_win() {
-    // 0.92 vs 0.44: far outside the reliability margin, so the cheap,
-    // fast model ranks after the reliable one under every preference.
-    let mut inputs = vec![
-        cand("reliable", 0.85, 9.0, 0.5, 5.0),
-        cand("cheap", 0.55, 4.0, 6.0, 1.0),
-    ];
-    inputs[0].mean_ms = Some(9000.0);
-    inputs[1].mean_ms = Some(1000.0);
-    for pref in [WorkPreference::HighQuality, WorkPreference::Economy] {
-        let s = score_candidates(pref, &inputs, 0.0, &mut seeded(9));
-        assert_eq!(order(&s), ["reliable", "cheap"], "{pref:?}");
-        assert!(s[0].close && !s[1].close);
-    }
-    let r = route_reason(
-        WorkPreference::Economy,
-        &score_candidates(WorkPreference::Economy, &inputs, 0.0, &mut seeded(9)),
-        "reliable",
-        &["x/y tools support unknown".into()],
-    );
+    let r = reason(&s, "b/opus-5-5");
+    assert!(r.contains("over mimo-v2.6-flash 0.80 (unavailable)"), "{r}");
+    // A higher total that yielded is explained by its health, and a tag
+    // match and an exact tie say so.
+    s[0].preferred = true;
+    s[0].task_tag = Some("coding".into());
+    s[1].total = 0.9;
+    s[1].severe = Some(SevereHealth::Load);
+    s[1].yielded = true;
+    s[2].total = s[0].total;
+    let r = reason(&s, "a/mimo-v2.6-flash");
     assert!(
-        r.contains("(less reliable)") && r.ends_with("excluded: x/y tools support unknown"),
+        r.contains(", tag coding · over opus-5-5 0.90 (severe load), glm-5.3-flash 0.80 (tied)"),
         "{r}"
     );
 }
 
 #[test]
-fn scoring_within_group_picks_faster_cheaper() {
-    // 0.90 vs 0.88: one group, so the faster and cheaper model wins.
-    let mut inputs = vec![
-        cand("dear", 0.9, 0.0, 0.0, 5.0),
-        cand("quick", 0.88, 0.0, 0.0, 1.0),
+fn route_reason_prior_only_candidate_exclusions_and_length() {
+    let w = weights(WorkPreference::HighQuality);
+    let reason = |s: &[Scored], excluded: &[String]| {
+        route_reason(WorkPreference::HighQuality, &w, s, &s[0].id, excluded)
+    };
+    assert_eq!(
+        reason(
+            &[sc("x/fresh", 0.85, 0, 0.9)],
+            &["x/y tools support unknown".into()]
+        ),
+        "High Quality: fresh — score 0.90, prior 0.85 · only candidate · excluded: x/y tools support unknown"
+    );
+    let long = [
+        sc(&"m".repeat(150), 0.9, 1, 1.0),
+        sc(&"n".repeat(150), 0.5, 1, 0.0),
     ];
-    inputs[0].mean_ms = Some(9000.0);
-    inputs[1].mean_ms = Some(2000.0);
-    let s = score_candidates(WorkPreference::Economy, &inputs, 0.0, &mut seeded(4));
-    assert_eq!(order(&s), ["quick", "dear"]);
-    assert!(s.iter().all(|s| s.close));
-    // High Quality keeps the reliability floor (one group) and ranks
-    // the leading group by total score: the faster, cheaper model wins.
-    let s = score_candidates(WorkPreference::HighQuality, &inputs, 0.0, &mut seeded(4));
-    assert_eq!(order(&s), ["quick", "dear"]);
+    let r = reason(&long, &[]);
+    assert_eq!(r.chars().count(), ROUTE_REASON_MAX);
+    assert!(r.ends_with('…'));
 }
 
-/// Design §6.4/§12.3: a model the user tagged for the task's tag earns
-/// +1 on the total under Economy (and Auto — see the unit tests below),
-/// and the route reason says why it won.
+/// A model the user tagged for the task's tag gets the full tag component,
+/// and the route reason says so.
 #[test]
 fn tag_match_lifts_the_score_and_the_reason_says_so() {
     let (home, _, cfg, ep) = fixture();
@@ -983,16 +941,14 @@ fn tag_match_lifts_the_score_and_the_reason_says_so() {
     let store = AccountStore::load_in(home.path()).unwrap();
     let mut r = WorkerRouting::new(home.path(), store, &cfg, &ep).unwrap();
     r.preference = Some(WorkPreference::Economy);
-    // Real rng below: keep Economy deterministic.
-    r.economy_explore = 0.0;
-    let candidates = r.ranked(None);
+    let candidates = r.eligible(None, Difficulty::Easy);
     let custom = candidates
         .iter()
         .find(|m| m.id == "beta/org/custom")
         .unwrap();
     assert_eq!(r.model_tags(custom), ["coding"]);
     let ids = |s: &[Scored]| s.iter().map(|x| x.id.clone()).collect::<Vec<_>>();
-    let util = |s: &[Scored], id: &str| s.iter().find(|x| x.id == id).unwrap().utility;
+    let util = |s: &[Scored], id: &str| find(s, id).total;
     let plain = r.score_tagged(
         &candidates,
         Difficulty::Easy,
@@ -1014,16 +970,20 @@ fn tag_match_lifts_the_score_and_the_reason_says_so() {
     );
     let mine = tagged.iter().find(|s| s.id == "beta/org/custom").unwrap();
     assert!(mine.preferred);
-    assert_eq!(mine.tag_note.as_deref(), Some("preferred for tag coding"));
-    // Exactly the +1 tag bonus: everything else about the run is equal.
-    assert!(
-        (util(&tagged, "beta/org/custom") - util(&plain, "beta/org/custom") - 1.0).abs() < 1e-12
-    );
+    // Exactly the tag weight: everything else about the run is equal.
+    let gain = util(&tagged, "beta/org/custom") - util(&plain, "beta/org/custom");
+    assert!((gain - r.weights().tag).abs() < 1e-12, "{gain}");
     for other in ["alpha/gpt-5.4", "beta/claude-sonnet-4-5"] {
         assert_eq!(util(&tagged, other), util(&plain, other), "{other}");
     }
-    let reason = route_reason(WorkPreference::Economy, &tagged, "beta/org/custom", &[]);
-    assert!(reason.contains("preferred for tag coding"), "{reason}");
+    let reason = route_reason(
+        WorkPreference::Economy,
+        r.weights(),
+        &tagged,
+        "beta/org/custom",
+        &[],
+    );
+    assert!(reason.contains(", tag coding"), "{reason}");
     // Another tag: no preference, same order as without a tag.
     let other = r.score_tagged(
         &candidates,
@@ -1038,152 +998,25 @@ fn tag_match_lifts_the_score_and_the_reason_says_so() {
     assert!(!other.iter().any(|s| s.preferred), "{:?}", ids(&other));
 }
 
-/// The tag bonus is +1 under Economy and Auto and nothing under High
-/// Quality outside the leading group (design §12.3).
 #[test]
-fn tag_bonus_is_one_under_economy_and_auto_only() {
+fn cost_and_speed_score_the_inverse_multiple_of_the_best() {
     let mut inputs = [
-        cand("plain", 0.7, 6.0, 2.0, 1.0),
-        cand("tagged", 0.7, 6.0, 2.0, 1.0),
-    ];
-    inputs[1].preferred = true;
-    for pref in [WorkPreference::Economy, WorkPreference::Auto] {
-        let s = score_candidates(pref, &inputs, 0.0, &mut seeded(8));
-        let plain = s.iter().find(|x| x.id == "plain").unwrap();
-        let tagged = s.iter().find(|x| x.id == "tagged").unwrap();
-        assert_eq!(plain.utility, 0.0, "{pref:?}");
-        assert_eq!(tagged.utility, 1.0, "{pref:?}");
-        assert_eq!(tagged.cost, plain.cost, "{pref:?}");
-    }
-    let s = score_candidates(WorkPreference::HighQuality, &inputs, 0.0, &mut seeded(8));
-    assert_eq!(
-        s.iter().find(|x| x.id == "tagged").unwrap().utility,
-        0.0,
-        "High Quality does not add the bonus"
-    );
-}
-
-/// High Quality ranks by reliability first; a tagged candidate only
-/// wins inside the leading group (design §12.3, §7.2).
-#[test]
-fn high_quality_tag_priority_stays_inside_the_leading_group() {
-    let mut tied = [
-        cand("tagged", 0.7, 6.0, 2.0, 1.0),
-        cand("plain", 0.7, 6.0, 2.0, 1.0),
-    ];
-    tied[0].preferred = true;
-    let s = score_candidates(WorkPreference::HighQuality, &tied, 0.0, &mut seeded(2));
-    assert_eq!(order(&s), ["tagged", "plain"]);
-    let mut apart = [
-        cand("tagged", 0.55, 0.0, 0.0, 1.0),
-        cand("reliable", 0.85, 0.0, 0.0, 1.0),
-    ];
-    apart[0].preferred = true;
-    let s = score_candidates(WorkPreference::HighQuality, &apart, 0.0, &mut seeded(2));
-    assert_eq!(order(&s), ["reliable", "tagged"], "outside the group");
-}
-
-/// Auto's Thompson draw defines the leading group; inside it the total
-/// score (tag +1 included) decides, outside it the draw does (design
-/// §12.5).
-#[test]
-fn auto_leading_group_ranks_by_total_score_including_the_tag() {
-    let mut inputs = [
-        cand("leader", 0.7, 0.0, 0.0, 1.0),
-        cand("tagged", 0.7, 0.0, 0.0, 1.0),
-    ];
-    inputs[1].preferred = true;
-    // explore = 1.0: the second draw of each candidate sets its p.
-    let mut draws = [0.0, 0.92, 0.0, 0.90].into_iter();
-    let s = score_candidates(WorkPreference::Auto, &inputs, 1.0, &mut || {
-        draws.next().unwrap()
-    });
-    assert!(s.iter().all(|x| x.explored), "{s:?}");
-    assert_eq!(
-        order(&s),
-        ["tagged", "leader"],
-        "inside the group the tag bonus outweighs the higher draw"
-    );
-    // Outside the margin the draw keeps the lead.
-    let mut draws = [0.0, 0.95, 0.0, 0.70].into_iter();
-    let s = score_candidates(WorkPreference::Auto, &inputs, 1.0, &mut || {
-        draws.next().unwrap()
-    });
-    assert_eq!(order(&s), ["leader", "tagged"]);
-}
-
-/// Economy's gate (design §12.4): qualified candidates (posterior ≥
-/// 0.6, layer fallback included) rank by total score; without any
-/// qualified candidate the highest success wins, however cheap the
-/// loser is.
-#[test]
-fn economy_ranks_qualified_by_score_else_highest_success() {
-    let inputs = [
-        cand("qualified-dear", 0.7, 6.0, 2.0, 5.0),
-        cand("qualified-cheap", 0.7, 6.0, 2.0, 1.0),
-        cand("below", 0.55, 6.0, 4.0, 5.0),
-    ];
-    let s = score_candidates(WorkPreference::Economy, &inputs, 0.0, &mut seeded(3));
-    assert_eq!(order(&s), ["qualified-cheap", "qualified-dear", "below"]);
-    assert_eq!(
-        s[1].cost, COST_PENALTY_CAP,
-        "the cap holds at 5× the cheapest"
-    );
-    // The threshold itself counts as qualified: 0.6 with no samples.
-    let edge = [
-        cand("edge", 0.6, 0.0, 0.0, 5.0),
-        cand("below-edge", 0.59, 0.0, 0.0, 1.0),
-    ];
-    let s = score_candidates(WorkPreference::Economy, &edge, 0.0, &mut seeded(3));
-    assert_eq!(order(&s), ["edge", "below-edge"]);
-    // Nobody qualifies: the highest success wins over the cheaper one.
-    let none = [
-        cand("hi", 0.55, 6.0, 4.0, 5.0),
-        cand("lo", 0.55, 2.0, 8.0, 1.0),
-    ];
-    let s = score_candidates(WorkPreference::Economy, &none, 0.0, &mut seeded(3));
-    assert_eq!(order(&s), ["hi", "lo"]);
-    assert!(s.iter().all(|x| x.mean < QUALIFIED_MIN_SUCCESS), "{s:?}");
-}
-
-/// The cost term is one point per multiple over the cheapest candidate,
-/// capped at three (design §12.2).
-#[test]
-fn cost_penalty_is_one_point_per_multiple_capped_at_three() {
-    let inputs = [
         cand("base", 0.7, 6.0, 2.0, 1.0),
         cand("twice", 0.7, 6.0, 2.0, 2.0),
         cand("dear", 0.7, 6.0, 2.0, 5.0),
     ];
-    let s = score_candidates(WorkPreference::Economy, &inputs, 0.0, &mut seeded(4));
-    let g = |id: &str| s.iter().find(|x| x.id == id).unwrap().cost;
-    assert_eq!(g("base"), 0.0);
-    assert_eq!(g("twice"), 1.0);
-    assert_eq!(g("dear"), 3.0, "5× → 4 points, capped at 3");
-}
-
-/// The speed term is half a point per multiple over the fastest
-/// candidate, capped at 1.5 (design §12.2); without latency samples a
-/// candidate pays the neutral midpoint.
-#[test]
-fn speed_penalty_is_half_a_point_per_multiple_capped() {
-    let mut inputs = [
-        cand("fast", 0.7, 6.0, 2.0, 1.0),
-        cand("slow", 0.7, 6.0, 2.0, 1.0),
-    ];
-    inputs[0].mean_ms = Some(1_000.0);
-    inputs[1].mean_ms = Some(2_000.0);
-    let s = score_candidates(WorkPreference::Economy, &inputs, 0.0, &mut seeded(5));
-    assert_eq!(order(&s), ["fast", "slow"]);
-    assert_eq!((s[0].time, s[1].time), (0.0, 0.5));
-    inputs[1].mean_ms = Some(50_000.0); // 50×, multiple capped at 4
-    let s = score_candidates(WorkPreference::Economy, &inputs, 0.0, &mut seeded(5));
-    assert_eq!(s[1].time, 1.5, "0.5 × (4 − 1)");
+    inputs[0].mean_ms = Some(4_000.0);
+    inputs[1].mean_ms = Some(1_000.0);
+    let s = score(WorkPreference::Economy, &inputs);
+    let g = |id: &str| find(&s, id).components;
+    assert_eq!((g("base").cost, g("base").speed), (1.0, 0.25));
+    assert_eq!((g("twice").cost, g("twice").speed), (0.5, 1.0));
+    assert_eq!((g("dear").cost, g("dear").speed), (0.2, 0.5), "no samples");
 }
 
 /// Design §12.6: fewer than ten hourly samples is no judgement; then
 /// ≥1.5×/≥2.5× the own 7-day first-byte median costs 0.5/1, retries or
-/// failures over 20% of the hour add 0.5, the total caps at 1.5, and a
+/// failures over 20% of the hour add 0.5 (over 50%: 1), the total caps at 1.5, and a
 /// recovered hour costs nothing again.
 #[test]
 fn network_penalty_gates_on_ten_samples_and_caps_at_one_and_a_half() {
@@ -1206,6 +1039,8 @@ fn network_penalty_gates_on_ten_samples_and_caps_at_one_and_a_half() {
         "20% is not over"
     );
     assert_eq!(network_penalty(&calm, 10, 3, Some(5_000)), 0.5, ">20% bad");
+    assert_eq!(network_penalty(&calm, 10, 5, Some(5_000)), 0.5, "50%");
+    assert_eq!(network_penalty(&[], 10, 10, None), 1.0, "all failing");
     assert_eq!(
         network_penalty(&vec![12_500u64; 10], 10, 3, Some(5_000)),
         1.5,
@@ -1268,9 +1103,9 @@ fn economy_prefers_the_cheaper_listed_price() {
         priced(cand("dear", 0.7, 6.0, 2.0, 1.0), 15.0, 75.0),
         priced(cand("cheap", 0.7, 6.0, 2.0, 5.0), 0.3, 1.2),
     ];
-    let s = score_candidates(WorkPreference::Economy, &inputs, 0.0, &mut seeded(11));
+    let s = score(WorkPreference::Economy, &inputs);
     assert_eq!(order(&s), ["cheap", "dear"]);
-    assert!(s[0].cost < s[1].cost);
+    assert!(s[0].components.cost > s[1].components.cost);
 }
 
 /// Price × estimated tokens: a pricier model that uses far fewer tokens
@@ -1281,7 +1116,7 @@ fn priced_cost_uses_measured_tokens_and_the_output_share() {
     a.mean_tokens = Some(10_000.0);
     let mut b = priced(cand("chatty", 0.7, 6.0, 2.0, 3.0), 1.0, 5.0);
     b.mean_tokens = Some(100_000.0);
-    let s = score_candidates(WorkPreference::Economy, &[a, b], 0.0, &mut seeded(12));
+    let s = score(WorkPreference::Economy, &[a, b]);
     assert_eq!(order(&s), ["terse", "chatty"]);
     // 10k tokens: 8.5k in × $2 + 1.5k out × $10 = $0.032
     assert!((priced_cost((2.0, 10.0), None, None, 10_000.0) - 0.032).abs() < 1e-9);
@@ -1314,7 +1149,7 @@ fn priced_cost_charges_the_cached_share_at_the_cache_price() {
     a.cache_share = Some(0.9);
     let mut b = priced(cand("plain", 0.7, 6.0, 2.0, 3.0), 0.5, 5.0);
     b.mean_tokens = Some(100_000.0);
-    let s = score_candidates(WorkPreference::Economy, &[b, a], 0.0, &mut seeded(31));
+    let s = score(WorkPreference::Economy, &[b, a]);
     assert_eq!(order(&s), ["cheap-cache", "plain"]);
 }
 
@@ -1465,23 +1300,20 @@ fn catalogue_cache_prices_for_hy4_flash_and_deepseek_flash() {
 }
 
 /// A cache share or cache price never makes an unpriced, unscored
-/// candidate's cost known: penalty stays 0 (c44fa82).
+/// candidate's cost known: it stays neutral.
 #[test]
-fn unknown_cost_stays_penalty_free_with_cache_data() {
+fn unknown_cost_stays_neutral_with_cache_data() {
     let mut a = priced(cand("known", 0.7, 6.0, 2.0, 3.0), 0.14, 0.28);
-    a.mean_tokens = Some(1_000_000.0);
     a.price_cache_in = Some(0.01);
     a.cache_share = Some(0.9);
     let mut b = cand("unknown", 0.7, 6.0, 2.0, 3.0);
     b.cost_score = None;
-    b.mean_tokens = Some(1_000_000.0);
     b.price_cache_in = Some(0.001);
     b.cache_share = Some(0.9);
-    let s = score_candidates(WorkPreference::Economy, &[a, b], 0.0, &mut seeded(41));
-    let u = s.iter().find(|x| x.id == "unknown").unwrap();
-    assert_eq!(u.cost, 0.0);
-    assert_eq!(u.est_cost, None);
-    assert!(!u.cost_known);
+    let s = score(WorkPreference::Economy, &[a, b]);
+    let u = find(&s, "unknown");
+    assert_eq!(u.components.cost, NEUTRAL_COMPONENT);
+    assert_eq!((u.est_cost, u.cost_known), (None, false));
 }
 
 /// Without any price the old cost-score ordering is unchanged; a mix of
@@ -1492,9 +1324,9 @@ fn unpriced_candidates_fall_back_to_the_cost_score() {
         cand("dear", 0.7, 6.0, 2.0, 5.0),
         cand("cheap", 0.7, 6.0, 2.0, 1.0),
     ];
-    let s = score_candidates(WorkPreference::Economy, &even, 0.0, &mut seeded(13));
+    let s = score(WorkPreference::Economy, &even);
     assert_eq!(order(&s), ["cheap", "dear"]);
-    assert_eq!((s[0].cost, s[1].cost), (0.0, COST_PENALTY_CAP));
+    assert_eq!((s[0].components.cost, s[1].components.cost), (1.0, 0.2));
     // Mixed: cost 5 ≈ $20/Mtok is dearer than a $1/$4 listed price, and
     // cost 1 ≈ $0.3/Mtok is cheaper.
     let mixed = [
@@ -1502,55 +1334,27 @@ fn unpriced_candidates_fall_back_to_the_cost_score() {
         priced(cand("listed", 0.7, 6.0, 2.0, 3.0), 1.0, 4.0),
         cand("unpriced-cheap", 0.7, 6.0, 2.0, 1.0),
     ];
-    let s = score_candidates(WorkPreference::Economy, &mixed, 0.0, &mut seeded(14));
+    let s = score(WorkPreference::Economy, &mixed);
     assert_eq!(order(&s), ["unpriced-cheap", "listed", "unpriced-dear"]);
 }
 
-/// A much less reliable cheap model still does not win on price.
+/// Models with neither a price nor a cost score have an unknown cost: a
+/// neutral component, no est_cost, and no influence on the priced ones.
 #[test]
-fn a_cheap_unreliable_priced_model_does_not_win() {
-    let inputs = [
-        priced(cand("cheap", 0.55, 2.0, 8.0, 1.0), 0.1, 0.4),
-        priced(cand("frontier", 0.85, 0.0, 0.0, 5.0), 15.0, 75.0),
-    ];
-    let s = score_candidates(WorkPreference::Economy, &inputs, 0.0, &mut seeded(15));
-    assert_eq!(order(&s), ["frontier", "cheap"]);
-}
-
-/// A model with neither a price nor a cost score (tencent/hy4-flash on
-/// a real dispatch, shown as $24.365 against mimo's $1.308) has an
-/// unknown cost: no raw cost, no penalty, no est_cost, and it never
-/// sets the cheapest-cost base the priced models compare against.
-#[test]
-fn unknown_cost_is_never_guessed_at_three_dollars() {
+fn unknown_cost_is_never_guessed() {
     let mut a = priced(cand("mimo/mimo-v2.6-flash", 0.7, 6.0, 2.0, 3.0), 0.14, 0.28);
     a.mean_tokens = Some(1_000_000.0);
     let mut b = cand("tencent/hy4-flash", 0.7, 6.0, 2.0, 3.0);
     b.cost_score = None;
     b.mean_tokens = Some(1_000_000.0);
-    let mut c = cand("tencent/deepseek-v4.1-flash-1214", 0.7, 6.0, 2.0, 3.0);
-    c.cost_score = None;
-    c.mean_tokens = Some(1_000_000.0);
-    let s = score_candidates(WorkPreference::Economy, &[a, b, c], 0.0, &mut seeded(21));
-    let g = |id: &str| s.iter().find(|x| x.id == id).unwrap();
-    for id in ["tencent/hy4-flash", "tencent/deepseek-v4.1-flash-1214"] {
-        let x = g(id);
-        assert_eq!(x.cost, 0.0, "no cost penalty: {id} {x:?}");
-        assert_eq!(x.est_cost, None, "no guessed price: {id} {x:?}");
-        assert!(!x.cost_known, "{id}");
-    }
-    // The priced model keeps its real price: 1M tokens × $0.14 in /
-    // $0.28 out, and the unpriced ones do not make it look costly.
-    let m = g("mimo/mimo-v2.6-flash");
-    assert_eq!(m.cost, 0.0, "{m:?}");
-    assert!(m.cost_known);
+    let s = score(WorkPreference::Economy, &[a, b]);
+    let x = find(&s, "tencent/hy4-flash");
+    assert_eq!(x.components.cost, NEUTRAL_COMPONENT);
+    assert_eq!((x.est_cost, x.cost_known), (None, false));
+    let m = find(&s, "mimo/mimo-v2.6-flash");
+    assert_eq!((m.components.cost, m.cost_known), (1.0, true));
     let expected = priced_cost((0.14, 0.28), None, None, 1_000_000.0);
     assert!((m.est_cost.unwrap() - expected).abs() < 1e-12, "{m:?}");
-    // No pairwise "costlier" when either side's cost is unknown.
-    for chosen in ["mimo/mimo-v2.6-flash", "tencent/hy4-flash"] {
-        let r = route_reason(WorkPreference::Economy, &s, chosen, &[]);
-        assert!(!r.contains("costlier"), "{r}");
-    }
 }
 
 /// A cost score without a price still compares on the mapped USD scale
@@ -1561,30 +1365,35 @@ fn cost_score_without_price_still_gets_the_mapped_penalty() {
         priced(cand("listed", 0.7, 6.0, 2.0, 3.0), 1.0, 4.0),
         cand("scored", 0.7, 6.0, 2.0, 1.0),
     ];
-    let s = score_candidates(WorkPreference::Economy, &mixed, 0.0, &mut seeded(22));
+    let s = score(WorkPreference::Economy, &mixed);
     let g = |id: &str| s.iter().find(|x| x.id == id).unwrap();
     assert!(g("listed").cost_known && g("scored").cost_known);
-    // cost 1 ≈ $0.3/Mtok undercuts the $1/$4 listed price, so the
-    // scored candidate is the base and the listed one pays the cap.
-    assert_eq!(g("scored").cost, 0.0, "{s:?}");
-    assert_eq!(g("listed").cost, COST_PENALTY_CAP, "{s:?}");
+    // cost 1 ≈ $0.3/Mtok undercuts the $1/$4 listed price ($1.45 blended).
+    assert_eq!(g("scored").components.cost, 1.0, "{s:?}");
+    assert!(
+        (g("listed").components.cost - 0.3 / 1.45).abs() < 1e-9,
+        "{s:?}"
+    );
     assert!(g("listed").est_cost.is_some());
     assert!(g("scored").est_cost.is_some());
 }
 
-/// The pairwise reason never calls a candidate "costlier" when either
-/// side's cost is unknown, even when the known side carries a penalty.
+/// An unknown cost or speed scores neutral, so losing on it is never
+/// called "costlier" or "slower".
 #[test]
-fn reason_never_says_costlier_with_an_unknown_cost() {
-    let mut unknown = sc("b/unknown", 0.9, 5, 0.0, 0.5);
-    unknown.cost_known = false;
-    let both = [unknown, sc("a/known", 0.9, 5, 2.0, 0.5)];
-    let r = route_reason(WorkPreference::Economy, &both, "b/unknown", &[]);
-    assert!(!r.contains("costlier"), "{r}");
-    // Both sides known: the label still works.
-    let known = [sc("a/x", 0.9, 5, 0.0, 0.5), sc("b/y", 0.9, 5, 2.0, 0.5)];
-    let r = route_reason(WorkPreference::Economy, &known, "a/x", &[]);
-    assert!(r.contains("(costlier)"), "{r}");
+fn reason_does_not_compare_unknown_measurements() {
+    let w = weights(WorkPreference::Economy);
+    let mut s = [sc("a/x", 0.9, 5, 0.8), sc("b/y", 0.9, 5, 0.6)];
+    let why = |s: &[Scored]| route_reason(WorkPreference::Economy, &w, s, "a/x", &[]);
+    s[0].components.cost = 1.0;
+    assert!(why(&s).ends_with("(costlier)"));
+    s[1].cost_known = false;
+    assert!(why(&s).ends_with("(cost unknown)"));
+    s[0].components.cost = 0.5;
+    s[0].components.speed = 1.0;
+    assert!(why(&s).ends_with("(slower)"));
+    s[1].mean_ms = None;
+    assert!(why(&s).ends_with("(speed unknown)"));
 }
 
 /// Todo 0.19.1 #6: test-fixture and unknown-identity outcome rows never
@@ -1931,115 +1740,4 @@ fn model_price_installed_same_price_as_builtin_labels_builtin() {
             Some((PriceSource::Builtin, (f64::from(i), f64::from(o)), None))
         );
     }
-}
-
-/// Replays `draws` in order, then panics: a scripted rng.
-fn scripted(draws: &[f64]) -> impl FnMut() -> f64 + '_ {
-    let mut i = 0;
-    move || {
-        let v = *draws.get(i).expect("rng called more often than scripted");
-        i += 1;
-        v
-    }
-}
-
-/// `top` (utility 0), `b` (-1, n=10), `c` (-1, n=0), `far` (-3, beyond the
-/// margin) and `bad` (unqualified, utility 0).
-fn explore_pool() -> Vec<CandidateInput> {
-    vec![
-        cand("top", 0.8, 10.0, 0.0, 1.0),
-        cand("b", 0.8, 10.0, 0.0, 2.0),
-        cand("c", 0.8, 0.0, 0.0, 2.0),
-        cand("far", 0.8, 10.0, 0.0, 5.0),
-        cand("bad", 0.4, 0.0, 0.0, 1.0),
-    ]
-}
-
-#[test]
-fn economy_explore_zero_matches_plain_scoring() {
-    let inputs = explore_pool();
-    let plain = score_candidates(WorkPreference::Economy, &inputs, 0.0, &mut || 0.0);
-    let s = score_candidates_with(WorkPreference::Economy, &inputs, 0.0, 0.0, &mut || {
-        panic!("rate 0 must not draw")
-    });
-    assert_eq!(plain, s);
-    assert_eq!(s[0].id, "top");
-    assert!(s.iter().all(|x| !x.explored));
-    // A draw at or above the rate also keeps the top pick.
-    let s = score_candidates_with(WorkPreference::Economy, &inputs, 0.0, 0.15, &mut || 0.15);
-    assert_eq!(order(&s), order(&plain));
-    assert!(s.iter().all(|x| !x.explored));
-}
-
-#[test]
-fn economy_explore_draw_picks_a_non_top_eligible_candidate() {
-    let inputs = explore_pool();
-    let plain = score_candidates(WorkPreference::Economy, &inputs, 0.0, &mut || 0.0);
-    assert_eq!(order(&plain)[..3], ["top", "b", "c"]);
-    let draws = [0.01, 0.0];
-    let s = score_candidates_with(
-        WorkPreference::Economy,
-        &inputs,
-        0.0,
-        0.15,
-        &mut scripted(&draws),
-    );
-    assert_eq!(s[0].id, "b");
-    assert!(s[0].explored);
-    assert!(s[1..].iter().all(|x| !x.explored));
-    assert_eq!(s.len(), plain.len());
-    let line = reason_line(WorkPreference::Economy, &s, 0);
-    assert!(line.starts_with("Economy (explore): "), "{line}");
-}
-
-#[test]
-fn economy_explore_never_picks_unqualified_or_beyond_the_margin() {
-    let inputs = explore_pool();
-    for u in [0.0, 0.2, 0.4, 0.6, 0.8, 0.999] {
-        let draws = [0.0, u];
-        let s = score_candidates_with(
-            WorkPreference::Economy,
-            &inputs,
-            0.0,
-            0.15,
-            &mut scripted(&draws),
-        );
-        assert!(s[0].explored);
-        assert!(["b", "c"].contains(&s[0].id.as_str()), "u={u}: {}", s[0].id);
-    }
-}
-
-#[test]
-fn economy_explore_weights_cold_start_models() {
-    let inputs = explore_pool();
-    // Eligible order is b (n=10, weight 1) then c (n=0, weight 2): the
-    // weighted draw lands on b below 1/3 and on c above it.
-    for (u, want) in [(0.2, "b"), (0.34, "c"), (0.5, "c"), (0.99, "c")] {
-        let draws = [0.0, u];
-        let s = score_candidates_with(
-            WorkPreference::Economy,
-            &inputs,
-            0.0,
-            0.15,
-            &mut scripted(&draws),
-        );
-        assert_eq!(s[0].id, want, "u={u}");
-    }
-}
-
-#[test]
-fn economy_explore_needs_two_eligible_candidates() {
-    let lone = [cand("only", 0.8, 10.0, 0.0, 1.0)];
-    let s = score_candidates_with(WorkPreference::Economy, &lone, 0.0, 1.0, &mut || 0.0);
-    assert!(!s[0].explored);
-    // Top plus one eligible (`b`); `far` and `bad` are not eligible.
-    let one = [
-        cand("top", 0.8, 10.0, 0.0, 1.0),
-        cand("b", 0.8, 10.0, 0.0, 2.0),
-        cand("far", 0.8, 10.0, 0.0, 5.0),
-        cand("bad", 0.4, 0.0, 0.0, 1.0),
-    ];
-    let s = score_candidates_with(WorkPreference::Economy, &one, 0.0, 1.0, &mut || 0.0);
-    assert_eq!(s[0].id, "top");
-    assert!(s.iter().all(|x| !x.explored));
 }

@@ -6,7 +6,7 @@ use std::{collections::BTreeMap, path::Path};
 use crate::{
     account::{AccountStore, ModelRef, ResolvedEndpoint},
     agent::difficulty::Difficulty,
-    config::{Config, WorkPreference, WorkersSection},
+    config::{Config, RoutingPolicy, RoutingWeights, WorkPreference, WorkersSection},
     discovery,
     models::{Tags, Tier},
 };
@@ -129,31 +129,8 @@ pub struct WorkerRouting {
     /// The current endpoint's model when there is no explicit worker default.
     /// Projects can narrow the pool of alternatives, not disable inheritance.
     implicit_default: Option<(String, String)>,
-    /// Uniform index in `0..n` (`n > 0`). A test hook; random otherwise.
-    pub(crate) pick: fn(usize) -> usize,
-    /// Uniform draw in [0,1) for scored routing. A test hook; random otherwise.
-    pub(crate) uniform: fn() -> f64,
-    /// `[orchestrator] auto_explore`: Auto's uniform exploration rate.
-    pub auto_explore: f64,
-    /// `[orchestrator] economy_explore`: Economy's exploration rate.
-    pub economy_explore: f64,
-}
-
-/// A uniformly random index in `0..n` (`n > 0`). Not cryptographic: it only
-/// spreads Auto dispatches across equally eligible workers.
-pub(crate) fn random_index(n: usize) -> usize {
-    use std::hash::{BuildHasher, Hasher};
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static COUNTER: AtomicU64 = AtomicU64::new(0);
-    assert!(n > 0, "random_index needs a non-empty range");
-    let mut h = std::collections::hash_map::RandomState::new().build_hasher();
-    h.write_u64(COUNTER.fetch_add(1, Ordering::Relaxed));
-    h.write_u128(
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_nanos()),
-    );
-    (h.finish() % n as u64) as usize
+    /// `[orchestrator.routing]`, defaults filled in.
+    pub scoring: RoutingPolicy,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -305,10 +282,7 @@ impl WorkerRouting {
             models: models.into_values().collect(),
             default_id,
             implicit_default,
-            pick: random_index,
-            uniform: random_uniform,
-            auto_explore: cfg.auto_explore(),
-            economy_explore: cfg.economy_explore(),
+            scoring: cfg.routing_policy(),
         })
     }
 
@@ -342,9 +316,9 @@ impl WorkerRouting {
     }
 
     /// The configured route without dispatch-time guards: an override or
-    /// agent-file pin, else the profile preference (Auto picks uniformly
-    /// at random among models that take `difficulty`), else the fixed
-    /// default. A pin or default below `difficulty` is refused.
+    /// agent-file pin, else the best score under the profile preference
+    /// among models that take `difficulty`, else the fixed default.
+    /// A pin or default below `difficulty` is refused.
     pub(crate) fn select(
         &self,
         difficulty: Difficulty,
@@ -355,19 +329,29 @@ impl WorkerRouting {
     ) -> Result<(&WorkerModel, RouteRecord), String> {
         if self.preference.is_some() && !self.pinned(name, role, file) {
             let (source, why) = self.preference_route();
-            let ranked = self.rank_with_latency(additional, difficulty).0;
-            let m = match self.preference {
-                Some(WorkPreference::Auto) if !ranked.is_empty() => {
-                    ranked[(self.pick)(ranked.len())]
-                }
-                _ => *ranked.first().ok_or_else(|| {
+            let candidates = self.eligible(additional, difficulty);
+            let now = chrono::Utc::now().timestamp_millis();
+            let scored = self.score_tagged_with_idle(
+                &candidates,
+                difficulty,
+                &self.latency(),
+                &load_outcomes(now).unwrap_or_default(),
+                None,
+                &network_stats(now).unwrap_or_default(),
+                None,
+                now,
+                |_| 0.0,
+            );
+            let m = scored
+                .first()
+                .and_then(|s| candidates.iter().copied().find(|m| m.id == s.id))
+                .ok_or_else(|| {
                     difficulty_error(
                         difficulty,
                         difficulty.max_steps(),
                         self.highest_difficulty(additional, |_| true),
                     )
-                })?,
-            };
+                })?;
             return Ok((
                 m,
                 RouteRecord {
@@ -449,66 +433,42 @@ impl WorkerRouting {
                 .is_some_and(|m| m.contains_key(name) || role.is_some_and(|r| m.contains_key(r)))
     }
 
-    /// Shuffle in place with [`pick`](Self::pick) (Fisher–Yates).
+    /// Route source and generic reason of the profile preference.
     pub(crate) fn preference_route(&self) -> (&'static str, &'static str) {
         match self.preference {
-            Some(WorkPreference::HighQuality) => ("high_quality", "High Quality: capability first"),
-            Some(WorkPreference::Economy) => (
-                "economy",
-                "Economy: cheapest qualified worker (success ≥ 0.6)",
-            ),
-            Some(WorkPreference::Auto) => {
-                ("auto", "Auto: scored by measured success, cost and speed")
+            Some(WorkPreference::HighQuality) => {
+                ("high_quality", "High Quality: best weighted score")
             }
-            _ => ("default", "Profile worker roster"),
+            Some(WorkPreference::Economy) => ("economy", "Economy: best weighted score"),
+            Some(WorkPreference::Auto) => ("auto", "Auto: best weighted score"),
+            None => ("default", "Profile worker roster"),
         }
     }
 
-    /// Profile preference order within the effective roster. Economy uses a
-    /// single snapshot per dispatch; measured models beat unknowns, with
-    /// exact qualified IDs breaking ties (and defining cold-start order).
-    #[cfg(test)]
-    pub(crate) fn ranked(&self, additional: Option<&WorkersSection>) -> Vec<&WorkerModel> {
-        self.rank_with_latency(additional, Difficulty::Easy).0
+    /// The preference that scores this roster (Auto when unset).
+    pub(crate) fn scoring_preference(&self) -> WorkPreference {
+        self.preference.unwrap_or(WorkPreference::Auto)
+    }
+
+    /// The score weights of [`Self::scoring_preference`].
+    pub(crate) fn weights(&self) -> &RoutingWeights {
+        &self.scoring.mode(self.scoring_preference()).weights
     }
 
     /// The routing filter: allowed models that take a `difficulty` task,
-    /// in profile preference order.
-    pub(crate) fn rank_with_latency(
+    /// in id order. Ranking them is [`Self::score_tagged_with_idle`]'s job.
+    pub(crate) fn eligible(
         &self,
         additional: Option<&WorkersSection>,
         difficulty: Difficulty,
-    ) -> (
-        Vec<&WorkerModel>,
-        BTreeMap<String, crate::provider::latency::Stats>,
-    ) {
-        let mut stats = BTreeMap::new();
+    ) -> Vec<&WorkerModel> {
         let mut candidates: Vec<_> = self
             .models
             .iter()
             .filter(|m| self.allows(m, additional) && m.max_difficulty >= difficulty)
             .collect();
-        match self.preference {
-            Some(WorkPreference::Economy) => {
-                stats = self.latency();
-                let latency = |m: &WorkerModel| {
-                    stats
-                        .get(&m.id)
-                        .and_then(|s| s.mean_complete_ms())
-                        .unwrap_or(f64::INFINITY)
-                };
-                candidates.sort_by(|a, b| {
-                    latency(a)
-                        .total_cmp(&latency(b))
-                        .then_with(|| a.id.cmp(&b.id))
-                });
-            }
-            Some(WorkPreference::HighQuality) => {
-                candidates.sort_by_key(|m| (!crate::models::is_frontier(&m.model), m.id.as_str()));
-            }
-            _ => candidates.sort_by_key(|m| (m.id != self.default_id, m.id.as_str())),
-        }
-        (candidates, stats)
+        candidates.sort_by(|a, b| a.id.cmp(&b.id));
+        candidates
     }
 
     /// Score `candidates` for this preference (Auto when unset) from the
@@ -550,9 +510,8 @@ impl WorkerRouting {
     }
 
     /// [`Self::score`] with the task tag (design §6.4/§12.3): `task` is
-    /// the task's tag; candidates whose preference tags contain it earn
-    /// the +1 tag bonus under Economy and Auto (High Quality only lets
-    /// them win inside the leading group). `network` carries each
+    /// the task's tag; candidates whose preference tags contain it get
+    /// the full tag component. `network` carries each
     /// model's network penalty and hour/7-day medians (design §12.6).
     #[cfg(test)]
     pub(crate) fn score_tagged(
@@ -570,6 +529,9 @@ impl WorkerRouting {
         )
     }
 
+    /// Score and rank `candidates` with this preference's weights, best
+    /// first. `last_used` (`None` = history unavailable) and `now_ms` only
+    /// fill the idle age; it is recorded, never scored.
     pub(crate) fn score_tagged_with_idle(
         &self,
         candidates: &[&WorkerModel],
@@ -583,16 +545,21 @@ impl WorkerRouting {
         load: impl Fn(&WorkerModel) -> f64,
     ) -> Vec<Scored> {
         let balance = self.balance_pressures();
+        let measured = |v: f64| (v.is_finite() && v > 0.0).then_some(v);
+        let row = |m: &WorkerModel| {
+            outcomes.iter().find(|o| {
+                o.account == m.account && o.model == m.model && o.difficulty == difficulty.as_str()
+            })
+        };
+        let duration = |m: &WorkerModel| row(m).and_then(|o| measured(o.avg_duration_ms));
+        // Whole-dispatch durations and single-response latencies are
+        // different scales: use latencies only when nobody has a duration.
+        let any_duration = candidates.iter().any(|m| duration(m).is_some());
         let inputs: Vec<CandidateInput> = candidates
             .iter()
             .map(|m| {
-                let row = outcomes.iter().find(|o| {
-                    o.account == m.account
-                        && o.model == m.model
-                        && o.difficulty == difficulty.as_str()
-                });
+                let row = row(m);
                 let (w_succ, w_fail, n, layer) = outcome_layer(m, difficulty, outcomes);
-                let measured = |v: f64| (v.is_finite() && v > 0.0).then_some(v);
                 // The `/account` price override (design §12.8) wins over
                 // the catalogue price the tags carry. Resolved per call —
                 // routing keeps no price cache — so a panel save is live
@@ -616,14 +583,8 @@ impl WorkerRouting {
                 } else {
                     last.map(|at| now_ms.saturating_sub(*at).max(0) as u64)
                 };
-                let idle_bonus = if live_load == 0.0 && last.is_none() && last_used.is_some() {
-                    IDLE_BONUS_MAX
-                } else {
-                    idle_bonus(idle_ms)
-                };
                 CandidateInput {
                     id: m.id.clone(),
-                    model: m.model.clone(),
                     tier_prior: model_prior(m),
                     w_succ,
                     w_fail,
@@ -633,12 +594,14 @@ impl WorkerRouting {
                     price_cache_in,
                     cache_share: row.map(|o| cache_share_of(o.avg_cache_input, o.avg_tokens)),
                     mean_tokens: row.and_then(|o| measured(o.avg_tokens)),
-                    mean_ms: row
-                        .and_then(|o| measured(o.avg_duration_ms))
-                        .or_else(|| latency.get(&m.id).and_then(|s| s.mean_complete_ms())),
+                    mean_ms: if any_duration {
+                        duration(m)
+                    } else {
+                        latency.get(&m.id).and_then(|s| s.mean_complete_ms())
+                    },
                     load: live_load,
                     idle_ms,
-                    idle_bonus,
+                    idle_known: last_used.is_some(),
                     low_balance: balance.get(&m.account).copied().unwrap_or(0.0),
                     layer,
                     network: network.get(&m.id).cloned().unwrap_or_default(),
@@ -646,22 +609,9 @@ impl WorkerRouting {
                 }
             })
             .collect();
-        let pref = self.preference.unwrap_or(WorkPreference::Auto);
-        let uniform = self.uniform;
-        let mut scored = score_candidates_with(
-            pref,
-            &inputs,
-            self.auto_explore,
-            self.economy_explore,
-            &mut || uniform(),
-        );
-        if let Some(tag) = task {
-            for s in &mut scored {
-                s.task_tag = Some(tag.to_string());
-                if s.preferred {
-                    s.tag_note = Some(format!("preferred for tag {tag}"));
-                }
-            }
+        let mut scored = score_candidates(self.weights(), &inputs);
+        for s in &mut scored {
+            s.task_tag = task.map(str::to_string);
         }
         scored
     }
@@ -982,7 +932,6 @@ pub(crate) fn outcome_layer(
 #[derive(Debug, Clone, PartialEq)]
 pub struct CandidateInput {
     pub id: String,
-    pub model: String,
     /// Prior success rate (tier-based, see [`crate::stats::outcome::tier_prior`]).
     pub tier_prior: f64,
     pub w_succ: f64,
@@ -1003,12 +952,16 @@ pub struct CandidateInput {
     /// `None` when there is no such row.
     pub cache_share: Option<f64>,
     pub mean_tokens: Option<f64>,
+    /// Mean time, on one scale for all candidates of a dispatch; `None` =
+    /// not measured.
     pub mean_ms: Option<f64>,
     /// Running/queued workers on this model ÷ account concurrency, in [0,1].
     pub load: f64,
-    /// Milliseconds since last completion, or None when history is unavailable.
+    /// Milliseconds since the last completion, 0 while a worker runs.
+    /// Never scored. `None` = never used when `idle_known`, else unknown.
     pub idle_ms: Option<u64>,
-    pub idle_bonus: f64,
+    /// Whether the usage history could be read.
+    pub idle_known: bool,
     /// Low-balance pressure in [0,1] (see [`crate::provider::balance::low_pressure`]).
     pub low_balance: f64,
     /// Which outcome layer (design §7.4) `w_succ`/`w_fail`/`n` come from.
@@ -1016,113 +969,106 @@ pub struct CandidateInput {
     /// What routing knows about this model's network in the last hour
     /// against its own 7-day baseline (design §12.6).
     pub network: NetworkStats,
-    /// Preference-tag match (design §6.4): worth +1 on the total score
-    /// under Economy and Auto (design §12.3).
+    /// The model carries the task's preference tag (design §6.4).
     pub preferred: bool,
 }
 
-/// A candidate's utility breakdown (design §12.4): `utility = −cost −
-/// time − net − load/balance + tag`, where `cost`/`time` are capped
-/// multiple penalties and `net` is the network penalty.
+/// The five normalized score components, each in [0,1], higher is better.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ScoreComponents {
+    /// Smoothed success rate (the tier prior alone without samples).
+    pub success: f64,
+    /// Cheapest known cost ÷ this cost; [`NEUTRAL_COMPONENT`] if unknown.
+    pub cost: f64,
+    /// Fastest known time ÷ this time; [`NEUTRAL_COMPONENT`] if unknown.
+    pub speed: f64,
+    /// 1 when the model carries the task's tag, else 0.
+    pub tag: f64,
+    /// `(1 − load) · (1 − network penalty ÷ max) · (1 − low balance)`.
+    pub health: f64,
+}
+
+impl ScoreComponents {
+    fn total(&self, w: &RoutingWeights) -> f64 {
+        (self.success * w.success
+            + self.cost * w.cost
+            + self.speed * w.speed
+            + self.tag * w.tag
+            + self.health * w.health)
+            .clamp(0.0, 1.0)
+    }
+}
+
+/// Health problems bad enough that the candidate yields to any candidate
+/// without one, whatever the totals.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SevereHealth {
+    /// The model's workers already fill the account's concurrency.
+    Load,
+    /// Network penalty of at least [`NETWORK_SEVERE_PENALTY`].
+    Network,
+}
+
+impl SevereHealth {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Load => "load",
+            Self::Network => "network",
+        }
+    }
+}
+
+/// A scored candidate; [`score_candidates`] returns them in rank order.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Scored {
     pub id: String,
-    pub p: f64,
-    /// Cost penalty: multiples over the cheapest candidate, one point
-    /// each, capped at [`COST_PENALTY_CAP`] (design §12.2).
-    pub cost: f64,
-    /// Speed penalty: 0.5 per multiple over the fastest candidate,
-    /// capped by [`SPEED_MULTIPLE_CAP`] (design §12.2).
-    pub time: f64,
+    pub components: ScoreComponents,
+    /// Weighted sum of `components`, in [0,1].
+    pub total: f64,
+    pub severe: Option<SevereHealth>,
+    /// Ranked behind healthier candidates because of `severe`.
+    pub yielded: bool,
+    pub load: f64,
+    pub low_balance: f64,
     /// The network penalty (design §12.6), 0–1.5.
     pub net_penalty: f64,
-    /// Load plus low-balance pressure; the low-balance part is
-    /// `balance_penalty`.
-    pub penalty: f64,
-    /// The low-balance part of `penalty`.
-    pub balance_penalty: f64,
     pub idle_ms: Option<u64>,
-    pub idle_bonus: f64,
-    /// Total score: `−cost − time − net_penalty − penalty + tag bonus`.
-    pub utility: f64,
+    pub idle_known: bool,
     /// Estimated USD cost of the task on this candidate; `None` when no
-    /// candidate has a price (then nothing is shown, design §12.8) or
-    /// when this candidate's cost is unknown.
+    /// candidate has a price or when this candidate's cost is unknown.
     pub est_cost: Option<f64>,
-    /// Whether the model's cost is known: a price or a catalogue cost
-    /// score. An unknown cost gets no penalty and no `est_cost`;
-    /// route.json records `cost_known: false` and the panel shows
-    /// "unknown" (design §12.8).
+    /// Whether the model's cost is known: a price or a catalogue cost score.
     pub cost_known: bool,
+    pub mean_ms: Option<f64>,
     /// Median network first-byte over the last hour / 7 days (design
     /// §12.8); `None` when the store has no samples.
     pub latency_1h: Option<u64>,
     pub latency_7d: Option<u64>,
-    pub explored: bool,
     pub n: u32,
-    /// Smoothed posterior mean (the tier prior alone when `n == 0`); what
-    /// the route reason reports, unlike the Thompson draw in `p`.
-    pub mean: f64,
-    /// Whether the candidate is in the leading reliability group.
-    pub close: bool,
-    /// The outcome layer the reliability came from (design §7.4).
+    /// The outcome layer the success rate came from (design §7.4).
     pub layer: &'static str,
-    /// Ranked first by a preference-tag match (design §6.4).
+    /// The model carries the task's preference tag (design §6.4).
     pub preferred: bool,
-    /// Tag note for the route reason: why it was preferred.
-    pub tag_note: Option<String>,
     pub task_tag: Option<String>,
 }
 
-/// Candidates whose reliability is within this of the best form the
-/// leading group (design §7.2; threshold still open, §13).
+/// Score of a cost or speed nobody measured: neither rewarded nor punished.
+pub const NEUTRAL_COMPONENT: f64 = 0.5;
+
+/// Format of the rows [`route_candidates_json`] writes. Rows without a
+/// `score_version` are legacy (penalty points, gates, random draws).
+pub const SCORE_VERSION: u32 = 2;
+
+/// Reliability margin of the leading group in legacy route archives (rows
+/// without a `score_version`); only used to explain those.
 pub const RELIABILITY_GROUP_MARGIN: f64 = 0.05;
 
 /// Samples a fallback layer needs before it is used (design §7.4).
 pub const LAYER_MIN_SAMPLES: u64 = 5;
 
-/// Default Auto exploration rate (`[orchestrator] auto_explore`).
-pub const DEFAULT_AUTO_EXPLORE: f64 = 0.05;
-
-/// Default Economy exploration rate (`[orchestrator] economy_explore`).
-pub const DEFAULT_ECONOMY_EXPLORE: f64 = 0.15;
-
-/// Economy exploration only considers candidates whose utility is within
-/// this many points of the best qualified one, so it never jumps to a far
-/// costlier model.
-pub const ECONOMY_EXPLORE_MARGIN: f64 = 1.5;
-
-/// Draw weight of a candidate with fewer than [`LAYER_MIN_SAMPLES`] samples
-/// in Economy exploration (others weigh 1.0), so cold-start models get data.
-const ECONOMY_EXPLORE_COLD_WEIGHT: f64 = 2.0;
-
-/// Prior strength of the Beta posterior (matches `smoothed_success`).
-const PRIOR_STRENGTH: f64 = 4.0;
-
-/// Economy qualifies a candidate at this posterior success (design §12.4);
-/// qualified candidates rank by total score, and when none qualifies the
-/// highest success wins.
+/// Economy's success gate in legacy route archives, like
+/// [`RELIABILITY_GROUP_MARGIN`].
 pub const QUALIFIED_MIN_SUCCESS: f64 = 0.6;
-
-const IDLE_WINDOW_MS: u64 = 24 * 60 * 60 * 1000;
-const IDLE_BONUS_MAX: f64 = 0.25;
-
-fn idle_bonus(idle_ms: Option<u64>) -> f64 {
-    idle_ms.map_or(0.0, |age| {
-        IDLE_BONUS_MAX * age.min(IDLE_WINDOW_MS) as f64 / IDLE_WINDOW_MS as f64
-    })
-}
-
-/// Cost penalty cap in points (design §12.2): one point per multiple over
-/// the cheapest candidate, so the cap lands at four times the cheapest.
-pub const COST_PENALTY_CAP: f64 = 3.0;
-
-/// The speed multiple itself is capped here (design §12.2 leaves the
-/// value open): 0.5 points per multiple over the fastest candidate, so a
-/// candidate at the cap loses `0.5 × (SPEED_MULTIPLE_CAP − 1) = 1.5`
-/// points — the same shape as the cost cap, and one outlier latency can
-/// never outweigh the rest of the total.
-pub const SPEED_MULTIPLE_CAP: f64 = 4.0;
 
 /// Share of a task's tokens estimated to be output; the rest is input.
 pub const OUTPUT_TOKEN_SHARE: f64 = 0.15;
@@ -1174,52 +1120,38 @@ fn priced_cost(
     (input_cost + pout * tokens * OUTPUT_TOKEN_SHARE) / 1e6
 }
 
-/// Score and order `inputs` (best first; ties by id), design §12:
-/// cost is one point per multiple over the cheapest estimated cost,
-/// capped at [`COST_PENALTY_CAP`]; speed is 0.5 per multiple over the
-/// fastest measured latency, capped at [`SPEED_MULTIPLE_CAP`], and a
-/// candidate without latency samples is charged no speed score; the
-/// network penalty (0–1.5, design §12.6) and load/low-balance pressure
-/// subtract; a preference-tag match adds 1 under Economy and Auto.
-/// A candidate with neither a price nor a cost score has an unknown
-/// cost: no raw cost, no cost penalty, no `est_cost`, and it never
-/// sets the cheapest-cost base.
-/// Economy ranks candidates with posterior ≥ [`QUALIFIED_MIN_SUCCESS`]
-/// by total score; without any qualified candidate the highest success
-/// wins (ties by id). High Quality orders by reliability — the leading
-/// group via [`RELIABILITY_GROUP_MARGIN`] — and inside that group a
-/// preference-tag match wins first, then the total score. Auto draws a
-/// Thompson sample from `Beta(w_succ + 4·prior, w_fail + 4·(1 − prior))`
-/// and, with probability `explore`, replaces it with a uniform draw;
-/// inside its leading group the total score (tag bonus included)
-/// decides, outside it the draw does. Economy and High Quality use the
-/// posterior mean and never call `rng`. `rng` yields uniforms in [0,1).
-///
-/// This entry point never explores under Economy (rate 0); production
-/// routing calls [`score_candidates_with`] with `economy_explore`.
-pub fn score_candidates(
-    pref: WorkPreference,
-    inputs: &[CandidateInput],
-    explore: f64,
-    rng: &mut dyn FnMut() -> f64,
-) -> Vec<Scored> {
-    score_candidates_with(pref, inputs, explore, 0.0, rng)
+/// Lower-is-better values as `best ÷ value` in [0,1]: the lowest scores 1,
+/// twice the lowest 0.5, and an unknown value [`NEUTRAL_COMPONENT`]. A
+/// zero best leaves 0 for every nonzero value.
+fn normalize_lower_better(values: &[Option<f64>]) -> Vec<f64> {
+    let best = values
+        .iter()
+        .flatten()
+        .copied()
+        .fold(f64::INFINITY, f64::min);
+    values
+        .iter()
+        .map(|v| match v {
+            None => NEUTRAL_COMPONENT,
+            Some(v) if *v <= best => 1.0,
+            Some(v) => (best / v).clamp(0.0, 1.0),
+        })
+        .collect()
 }
 
-/// [`score_candidates`] with Economy exploration: under Economy and
-/// `economy_explore > 0`, one draw `u` is taken after ranking; when
-/// `u < economy_explore` and at least two candidates are eligible (qualified,
-/// not the top, and with utility within [`ECONOMY_EXPLORE_MARGIN`] of the
-/// top), a second draw picks one of them — weight 2.0 when `n` is under
-/// [`LAYER_MIN_SAMPLES`], else 1.0 — and moves it to the front, `explored`.
-/// With `economy_explore = 0` the rng is not called.
-pub fn score_candidates_with(
-    pref: WorkPreference,
-    inputs: &[CandidateInput],
-    explore: f64,
-    economy_explore: f64,
-    rng: &mut dyn FnMut() -> f64,
-) -> Vec<Scored> {
+/// `v` limited to `0..=max`; a non-finite value counts as 0.
+fn bounded(v: f64, max: f64) -> f64 {
+    if v.is_finite() {
+        v.clamp(0.0, max)
+    } else {
+        0.0
+    }
+}
+
+/// Score `inputs` with one preference's `weights` and return them best
+/// first. The same inputs always give the same order: candidates without
+/// a [`SevereHealth`] problem first, then by total, success and id.
+pub fn score_candidates(weights: &RoutingWeights, inputs: &[CandidateInput]) -> Vec<Scored> {
     let known_tokens: Vec<f64> = inputs.iter().filter_map(|c| c.mean_tokens).collect();
     let avg_tokens = if known_tokens.is_empty() {
         1.0
@@ -1227,10 +1159,8 @@ pub fn score_candidates_with(
         known_tokens.iter().sum::<f64>() / known_tokens.len() as f64
     };
     // Priced candidates cost `price × estimated tokens` in USD. Without any
-    // price this is the old `cost_score × tokens`; when only some are priced,
-    // the others' score is mapped to a USD-equivalent so both compare.
-    // A candidate with neither a price nor a cost score has an unknown
-    // cost: `None`, so it neither earns a penalty nor sets the base.
+    // price this is `cost_score × tokens`; when only some are priced, the
+    // others' score is mapped to a USD-equivalent so both compare.
     let any_priced = inputs.iter().any(|c| c.price.is_some());
     let raw_cost: Vec<Option<f64>> = inputs
         .iter()
@@ -1247,204 +1177,77 @@ pub fn score_candidates_with(
                 (None, Some(score)) => Some(score * tokens),
                 (None, None) => None,
             }
+            .filter(|v| v.is_finite() && *v >= 0.0)
         })
         .collect();
-    // Cost penalty: one point per multiple over the cheapest candidate,
-    // capped (design §12.2). A free cheapest candidate caps any cost.
-    // An unknown cost (`None`) earns no penalty and never sets `base_cost`.
-    let base_cost = raw_cost
+    let mean_ms: Vec<Option<f64>> = inputs
         .iter()
-        .flatten()
-        .copied()
-        .fold(f64::INFINITY, f64::min);
-    let cost: Vec<f64> = raw_cost
-        .iter()
-        .map(|raw| match raw {
-            Some(raw) if base_cost > 0.0 => (*raw / base_cost - 1.0).clamp(0.0, COST_PENALTY_CAP),
-            Some(raw) if *raw > 0.0 => COST_PENALTY_CAP,
-            _ => 0.0,
-        })
+        .map(|c| c.mean_ms.filter(|v| v.is_finite() && *v > 0.0))
         .collect();
-    // Speed penalty: 0.5 per multiple over the fastest measured latency,
-    // the multiple capped (design §12.2). A candidate without latency
-    // samples is not charged a speed score at all.
-    let known_ms: Vec<f64> = inputs
-        .iter()
-        .filter_map(|c| c.mean_ms)
-        .filter(|v| v.is_finite() && *v > 0.0)
-        .collect();
-    let base_ms = known_ms.iter().copied().fold(f64::INFINITY, f64::min);
-    let speed_of = |ms: f64| 0.5 * ((ms / base_ms - 1.0).clamp(0.0, SPEED_MULTIPLE_CAP - 1.0));
-    let time: Vec<f64> = inputs
-        .iter()
-        .map(|c| {
-            c.mean_ms
-                .filter(|v| v.is_finite() && *v > 0.0)
-                .map_or(0.0, speed_of)
-        })
-        .collect();
+    let cost = normalize_lower_better(&raw_cost);
+    let speed = normalize_lower_better(&mean_ms);
     let mut scored: Vec<Scored> = inputs
         .iter()
         .enumerate()
         .map(|(i, c)| {
-            let prior = c.tier_prior.clamp(0.0, 1.0);
-            let (s, f) = (c.w_succ.max(0.0), c.w_fail.max(0.0));
-            let mean = (s + PRIOR_STRENGTH * prior) / (s + f + PRIOR_STRENGTH);
-            let (mut p, mut explored) = (mean, false);
-            if pref == WorkPreference::Auto && inputs.len() > 1 {
-                if explore > 0.0 && rng() < explore {
-                    (p, explored) = (rng(), true);
-                } else {
-                    p = sample_beta(
-                        s + PRIOR_STRENGTH * prior,
-                        f + PRIOR_STRENGTH * (1.0 - prior),
-                        rng,
-                    );
-                }
-            }
-            let balance_penalty = c.low_balance.clamp(0.0, 1.0);
-            let penalty = 0.5 * c.load.clamp(0.0, 1.0) + balance_penalty;
-            let net_penalty = c.network.penalty.clamp(0.0, 1.5);
-            // Tag +1 under Economy and Auto only (design §12.3).
-            let tag_bonus = if c.preferred && pref != WorkPreference::HighQuality {
-                1.0
-            } else {
-                0.0
+            let load = bounded(c.load, 1.0);
+            let low_balance = bounded(c.low_balance, 1.0);
+            let net_penalty = bounded(c.network.penalty, NETWORK_PENALTY_MAX);
+            let components = ScoreComponents {
+                success: crate::stats::outcome::smoothed_success(
+                    bounded(c.w_succ, f64::MAX / 4.0),
+                    bounded(c.w_fail, f64::MAX / 4.0),
+                    bounded(c.tier_prior, 1.0),
+                )
+                .clamp(0.0, 1.0),
+                cost: cost[i],
+                speed: speed[i],
+                tag: if c.preferred { 1.0 } else { 0.0 },
+                health: (1.0 - load)
+                    * (1.0 - net_penalty / NETWORK_PENALTY_MAX)
+                    * (1.0 - low_balance),
             };
-            let idle_bonus = c.idle_bonus.clamp(0.0, IDLE_BONUS_MAX);
-            let utility = -(cost[i] + time[i] + net_penalty + penalty) + tag_bonus + idle_bonus;
+            let severe = if net_penalty >= NETWORK_SEVERE_PENALTY {
+                Some(SevereHealth::Network)
+            } else if load >= 1.0 {
+                Some(SevereHealth::Load)
+            } else {
+                None
+            };
             Scored {
                 id: c.id.clone(),
-                p,
-                cost: cost[i],
-                time: time[i],
+                total: components.total(weights),
+                components,
+                severe,
+                yielded: false,
+                load,
+                low_balance,
                 net_penalty,
-                penalty,
-                balance_penalty,
                 idle_ms: c.idle_ms,
-                idle_bonus,
-                utility,
-                est_cost: any_priced.then(|| raw_cost[i]).flatten(),
+                idle_known: c.idle_known,
+                est_cost: any_priced.then_some(raw_cost[i]).flatten(),
                 cost_known: raw_cost[i].is_some(),
+                mean_ms: mean_ms[i],
                 latency_1h: c.network.median_1h_ms,
                 latency_7d: c.network.median_7d_ms,
-                explored,
                 n: c.n,
-                mean,
-                close: true,
                 layer: c.layer,
                 preferred: c.preferred,
-                tag_note: None,
                 task_tag: None,
             }
         })
         .collect();
-    let best = scored.iter().map(|s| s.p).fold(f64::NEG_INFINITY, f64::max);
+    let any_healthy = scored.iter().any(|s| s.severe.is_none());
     for s in &mut scored {
-        // A small epsilon keeps a gap of exactly the margin inside.
-        s.close = s.p >= best - RELIABILITY_GROUP_MARGIN - 1e-9;
+        s.yielded = any_healthy && s.severe.is_some();
     }
-    match pref {
-        WorkPreference::Economy => {
-            let any_qualified = scored.iter().any(|s| s.p >= QUALIFIED_MIN_SUCCESS);
-            scored.sort_by(|a, b| {
-                let (qa, qb) = (
-                    any_qualified && a.p >= QUALIFIED_MIN_SUCCESS,
-                    any_qualified && b.p >= QUALIFIED_MIN_SUCCESS,
-                );
-                qb.cmp(&qa)
-                    .then_with(|| {
-                        if qa && qb {
-                            b.utility
-                                .total_cmp(&a.utility)
-                                .then_with(|| b.p.total_cmp(&a.p))
-                        } else {
-                            // No qualified candidate: the highest success
-                            // wins, ties broken by id (design §12.4).
-                            b.p.total_cmp(&a.p)
-                        }
-                    })
-                    .then_with(|| a.id.cmp(&b.id))
-            });
-            if economy_explore > 0.0 && any_qualified && scored.len() > 1 && rng() < economy_explore
-            {
-                let best_utility = scored[0].utility;
-                // Index 0 is the current top; the rest are already ordered.
-                let eligible: Vec<(usize, f64)> = scored
-                    .iter()
-                    .enumerate()
-                    .skip(1)
-                    .filter(|(_, s)| {
-                        s.p >= QUALIFIED_MIN_SUCCESS
-                            && s.utility >= best_utility - ECONOMY_EXPLORE_MARGIN - 1e-9
-                    })
-                    .map(|(i, s)| {
-                        let w = if u64::from(s.n) < LAYER_MIN_SAMPLES {
-                            ECONOMY_EXPLORE_COLD_WEIGHT
-                        } else {
-                            1.0
-                        };
-                        (i, w)
-                    })
-                    .collect();
-                // A single eligible candidate means no exploration.
-                if eligible.len() >= 2 {
-                    let total: f64 = eligible.iter().map(|(_, w)| w).sum();
-                    let mut x = rng().clamp(0.0, 1.0) * total;
-                    let mut pick = eligible[eligible.len() - 1].0;
-                    for (i, w) in &eligible {
-                        if x < *w {
-                            pick = *i;
-                            break;
-                        }
-                        x -= w;
-                    }
-                    let mut chosen = scored.remove(pick);
-                    chosen.explored = true;
-                    scored.insert(0, chosen);
-                }
-            }
-        }
-        // Auto draws Thompson samples; inside the leading group (the
-        // draws within [`RELIABILITY_GROUP_MARGIN`] of the best) the
-        // total score — tag bonus included — decides, outside it the
-        // draw does (design §12.5).
-        WorkPreference::Auto => scored.sort_by(|a, b| {
-            b.close
-                .cmp(&a.close)
-                .then_with(|| {
-                    if a.close && b.close {
-                        b.utility
-                            .total_cmp(&a.utility)
-                            .then_with(|| b.p.total_cmp(&a.p))
-                    } else {
-                        std::cmp::Ordering::Equal
-                    }
-                })
-                .then_with(|| b.p.total_cmp(&a.p))
-                .then_with(|| a.id.cmp(&b.id))
-        }),
-        // Reliability first: the leading group via
-        // [`RELIABILITY_GROUP_MARGIN`]; inside it a preference-tag match
-        // wins first, then the total score; across groups the success
-        // estimate decides (design §12.3).
-        WorkPreference::HighQuality => scored.sort_by(|a, b| {
-            b.close
-                .cmp(&a.close)
-                .then_with(|| {
-                    if a.close && b.close {
-                        b.preferred
-                            .cmp(&a.preferred)
-                            .then_with(|| b.utility.total_cmp(&a.utility))
-                            .then_with(|| b.p.total_cmp(&a.p))
-                    } else {
-                        std::cmp::Ordering::Equal
-                    }
-                })
-                .then_with(|| b.p.total_cmp(&a.p))
-                .then_with(|| a.id.cmp(&b.id))
-        }),
-    }
+    scored.sort_by(|a, b| {
+        a.yielded
+            .cmp(&b.yielded)
+            .then_with(|| b.total.total_cmp(&a.total))
+            .then_with(|| b.components.success.total_cmp(&a.components.success))
+            .then_with(|| a.id.cmp(&b.id))
+    });
     scored
 }
 
@@ -1476,37 +1279,29 @@ fn short_id(id: &str) -> &str {
     id.split_once('/').map_or(id, |(_, m)| m)
 }
 
-fn success_text(s: &Scored, label: bool) -> String {
-    match (s.n, label) {
-        (0, _) => format!("prior {:.2}", s.mean),
-        (n, true) => format!("success {:.2} (n={n}, {})", s.mean, s.layer),
-        (n, false) => format!("{:.2} (n={n})", s.mean),
+fn success_text(s: &Scored) -> String {
+    match s.n {
+        0 => format!("prior {:.2}", s.components.success),
+        n => format!("success {:.2} (n={n}, {})", s.components.success, s.layer),
     }
 }
 
-/// One line explaining why `chosen` won under `pref`: its success (or
-/// prior) and the data layer it came from, whether Auto explored, how up
-/// to two other candidates compared, and which candidates the hard gates
-/// excluded (`excluded`: one short reason each). `chosen` need not be
-/// `scored[0]`: better-ranked candidates skipped by guards are shown as
-/// unavailable. At most [`ROUTE_REASON_MAX`] characters.
+/// One line explaining why `chosen` won: its total score and success (or
+/// prior), how up to two other candidates compared, and which candidates
+/// the hard gates excluded (`excluded`: one short reason each). `chosen`
+/// need not be `scored[0]`: better-ranked candidates skipped by guards are
+/// shown as unavailable. At most [`ROUTE_REASON_MAX`] characters.
 pub fn route_reason(
     pref: WorkPreference,
+    weights: &RoutingWeights,
     scored: &[Scored],
     chosen: &str,
     excluded: &[String],
 ) -> String {
     let mut line = match scored.iter().position(|s| s.id == chosen) {
         None => format!("{}: {}", pref.label(), short_id(chosen)),
-        Some(ci) => reason_line(pref, scored, ci),
+        Some(ci) => reason_line(pref, weights, scored, ci),
     };
-    let chosen_note = scored
-        .iter()
-        .find(|s| s.id == chosen)
-        .and_then(|s| s.tag_note.as_ref().filter(|_| s.preferred));
-    if let Some(n) = chosen_note {
-        line.push_str(&format!(" · {n}"));
-    }
     if !excluded.is_empty() {
         line.push_str(&format!(" · excluded: {}", excluded.join(", ")));
     }
@@ -1521,15 +1316,65 @@ pub fn truncate_route_reason(mut line: String) -> String {
     line
 }
 
-fn reason_line(pref: WorkPreference, scored: &[Scored], ci: usize) -> String {
-    let c = &scored[ci];
-    let head = if c.explored {
-        format!("{} (explore)", pref.label())
-    } else {
-        pref.label().to_string()
+/// The weighted component that most favours `c` over `o`, in words.
+fn main_advantage(w: &RoutingWeights, c: &Scored, o: &Scored) -> Option<&'static str> {
+    let (a, b) = (&c.components, &o.components);
+    let health = [
+        (o.load - c.load, "busier"),
+        (
+            (o.net_penalty - c.net_penalty) / NETWORK_PENALTY_MAX,
+            "network",
+        ),
+        (o.low_balance - c.low_balance, "low balance"),
+    ]
+    .into_iter()
+    .max_by(|x, y| x.0.total_cmp(&y.0))
+    .map_or("health", |(_, why)| why);
+    // An unknown cost or speed scores neutral, which is not a comparison.
+    let cost = match (c.cost_known, o.cost_known) {
+        (true, true) => "costlier",
+        (true, false) => "cost unknown",
+        _ => "cost",
     };
-    let mut line = format!("{head}: {} — {}", short_id(&c.id), success_text(c, true));
-    if c.balance_penalty > 1e-9 {
+    let speed = match (c.mean_ms.is_some(), o.mean_ms.is_some()) {
+        (true, true) => "slower",
+        (true, false) => "speed unknown",
+        _ => "speed",
+    };
+    [
+        ((a.success - b.success) * w.success, "less reliable"),
+        ((a.cost - b.cost) * w.cost, cost),
+        ((a.speed - b.speed) * w.speed, speed),
+        ((a.tag - b.tag) * w.tag, "no tag match"),
+        ((a.health - b.health) * w.health, health),
+    ]
+    .into_iter()
+    .filter(|(d, _)| *d > 1e-9)
+    .max_by(|x, y| x.0.total_cmp(&y.0))
+    .map(|(_, why)| why)
+}
+
+fn reason_line(
+    pref: WorkPreference,
+    weights: &RoutingWeights,
+    scored: &[Scored],
+    ci: usize,
+) -> String {
+    let c = &scored[ci];
+    let mut line = format!(
+        "{}: {} — score {:.2}, {}",
+        pref.label(),
+        short_id(&c.id),
+        c.total,
+        success_text(c)
+    );
+    if let Some(tag) = c.task_tag.as_ref().filter(|_| c.preferred) {
+        line.push_str(&format!(", tag {tag}"));
+    }
+    if let Some(severe) = c.severe {
+        line.push_str(&format!(" (severe {})", severe.as_str()));
+    }
+    if c.low_balance > 1e-9 {
         line.push_str(" (low balance)");
     }
     if scored.len() == 1 {
@@ -1543,134 +1388,66 @@ fn reason_line(pref: WorkPreference, scored: &[Scored], ci: usize) -> String {
         .take(2)
         .map(|(i, o)| {
             let why = if i < ci {
-                Some("unavailable")
-            } else if !o.close && c.close {
-                Some("less reliable")
+                Some("unavailable".to_string())
+            } else if let Some(severe) = o.severe.filter(|_| o.yielded && !c.yielded) {
+                Some(format!("severe {}", severe.as_str()))
+            } else if o.total == c.total {
+                Some("tied".to_string())
             } else {
-                let busy = |s: &Scored| s.penalty - s.balance_penalty;
-                [
-                    // Never "costlier" when either side's cost is
-                    // unknown: there is nothing to compare.
-                    (
-                        if o.cost_known && c.cost_known {
-                            o.cost - c.cost
-                        } else {
-                            f64::NEG_INFINITY
-                        },
-                        "costlier",
-                    ),
-                    (o.time - c.time, "slower"),
-                    (o.net_penalty - c.net_penalty, "network"),
-                    (busy(o) - busy(c), "busier"),
-                    (o.balance_penalty - c.balance_penalty, "low balance"),
-                ]
-                .into_iter()
-                .filter(|(d, _)| *d > 1e-9)
-                .max_by(|a, b| a.0.total_cmp(&b.0))
-                .map(|(_, w)| w)
-                .or((pref == WorkPreference::Auto && o.mean > c.mean + 0.005)
-                    .then_some("sampled lower"))
+                main_advantage(weights, c, o).map(str::to_string)
             };
-            let base = format!("{} {}", short_id(&o.id), success_text(o, false));
+            let base = format!("{} {:.2}", short_id(&o.id), o.total);
             why.map_or(base.clone(), |w| format!("{base} ({w})"))
         })
         .collect();
-    if !others.is_empty() {
-        line.push_str(&format!(" · beats {}", others.join(", ")));
-    }
+    line.push_str(&format!(" · over {}", others.join(", ")));
     line
 }
 
-/// Archive every candidate in scored order: id/selection, success estimate,
-/// total score, the cost
-/// and speed penalties, the network penalty with the hour/7-day
-/// first-byte medians behind it, and the tag match (design §12.8).
+/// Archive every candidate in rank order with exactly what ranked it.
+/// Each row is self-contained: format version, weights, components, total,
+/// health inputs and the raw measurements. Values are not rounded, so a
+/// reader never has to recompute a score.
 pub fn route_candidates_json(
     scored: &[Scored],
     chosen: &str,
-    pref: WorkPreference,
+    weights: &RoutingWeights,
 ) -> serde_json::Value {
     use serde_json::json;
-    let r = |v: f64| (v * 1000.0).round() / 1000.0;
     let rows = scored
         .iter()
-        .map(|s| {
+        .enumerate()
+        .map(|(i, s)| {
+            let c = &s.components;
             json!({
-                "id": s.id, "selected": s.id == chosen, "mean": s.mean,
-                "p": r(s.p), "utility": r(s.utility), "n": s.n, "explored": s.explored,
-                "sample_kind": if s.explored { Some("exploration") }
-                    else if pref == WorkPreference::Auto && scored.len() > 1 { Some("Thompson") }
-                    else { None },
-                "close": s.close, "layer": s.layer, "preferred": s.preferred,
-                "est_cost": s.est_cost.map(r),
-                "cost_known": s.cost_known,
+                "score_version": SCORE_VERSION,
+                "id": s.id, "selected": s.id == chosen, "rank": i + 1,
+                "total": s.total,
+                "components": {
+                    "success": c.success, "cost": c.cost, "speed": c.speed,
+                    "tag": c.tag, "health": c.health,
+                },
+                "weights": {
+                    "success": weights.success, "cost": weights.cost,
+                    "speed": weights.speed, "tag": weights.tag,
+                    "health": weights.health,
+                },
+                "health": {
+                    "load": s.load, "net_penalty": s.net_penalty,
+                    "low_balance": s.low_balance,
+                    "severe": s.severe.map(SevereHealth::as_str),
+                    "yielded": s.yielded,
+                },
+                "mean": c.success, "n": s.n, "layer": s.layer,
+                "preferred": s.preferred,
+                "est_cost": s.est_cost, "cost_known": s.cost_known,
+                "mean_ms": s.mean_ms,
                 "latency_1h": s.latency_1h, "latency_7d": s.latency_7d,
-                "net_penalty": r(s.net_penalty),
-                "cost_penalty": r(s.cost), "time_penalty": r(s.time),
-                "pressure": r(s.penalty),
-                "idle_ms": s.idle_ms, "idle_bonus": r(s.idle_bonus),
+                "idle_ms": s.idle_ms, "idle_known": s.idle_known,
             })
         })
         .collect();
     serde_json::Value::Array(rows)
-}
-
-/// A standard normal draw (Box–Muller) from two uniforms in [0,1).
-fn sample_normal(rng: &mut dyn FnMut() -> f64) -> f64 {
-    let u1 = 1.0 - rng(); // (0,1]
-    let u2 = rng();
-    (-2.0 * u1.ln()).sqrt() * (std::f64::consts::TAU * u2).cos()
-}
-
-/// `Gamma(shape, 1)`: Marsaglia–Tsang, boosted for `shape < 1`.
-fn sample_gamma(shape: f64, rng: &mut dyn FnMut() -> f64) -> f64 {
-    if shape < 1.0 {
-        let u = 1.0 - rng(); // (0,1]
-        return sample_gamma(shape + 1.0, rng) * u.powf(1.0 / shape);
-    }
-    let d = shape - 1.0 / 3.0;
-    let c = 1.0 / (9.0 * d).sqrt();
-    // A degenerate source (e.g. a constant test hook) never accepts; fall
-    // back to the mean instead of spinning.
-    for _ in 0..256 {
-        let x = sample_normal(rng);
-        let v = (1.0 + c * x).powi(3);
-        if v <= 0.0 {
-            continue;
-        }
-        let u = 1.0 - rng();
-        if u.ln() < 0.5 * x * x + d - d * v + d * v.ln() {
-            return d * v;
-        }
-    }
-    shape
-}
-
-/// A `Beta(a, b)` draw as `X / (X + Y)` with `X ~ Gamma(a)`, `Y ~ Gamma(b)`.
-pub(crate) fn sample_beta(a: f64, b: f64, rng: &mut dyn FnMut() -> f64) -> f64 {
-    let (a, b) = (a.max(1e-6), b.max(1e-6));
-    let x = sample_gamma(a, rng);
-    let y = sample_gamma(b, rng);
-    if x + y > 0.0 {
-        x / (x + y)
-    } else {
-        0.5
-    }
-}
-
-/// A uniform draw in [0,1), seeded like [`random_index`]. Not cryptographic.
-pub(crate) fn random_uniform() -> f64 {
-    use std::hash::{BuildHasher, Hasher};
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static COUNTER: AtomicU64 = AtomicU64::new(0);
-    let mut h = std::collections::hash_map::RandomState::new().build_hasher();
-    h.write_u64(COUNTER.fetch_add(1, Ordering::Relaxed));
-    h.write_u128(
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_nanos()),
-    );
-    (h.finish() >> 11) as f64 / (1u64 << 53) as f64
 }
 
 /// Prior success of a roster model: curated frontier, else its (profile
@@ -1803,6 +1580,13 @@ const NETWORK_WINDOW_7D_MS: i64 = 7 * 24 * 3_600_000;
 /// (design §12.6: fewer than 10 is no judgement at all).
 const NETWORK_MIN_SAMPLES_1H: usize = 10;
 
+/// Cap of [`network_penalty`].
+pub const NETWORK_PENALTY_MAX: f64 = 1.5;
+
+/// A penalty from here on is severe: first-byte ≥2.5× the baseline, most
+/// requests failing, or both milder signs at once.
+pub const NETWORK_SEVERE_PENALTY: f64 = 1.0;
+
 /// Median of the values (order irrelevant); `None` for none.
 fn median(values: &[u64]) -> Option<f64> {
     if values.is_empty() {
@@ -1820,8 +1604,8 @@ fn median(values: &[u64]) -> Option<f64> {
 
 /// The design §12.6 penalty: the last hour's first-byte median at
 /// ≥1.5× its own 7-day median costs 0.5 (≥2.5× costs 1), retries or
-/// failures over 20% of the hour's requests cost another 0.5, the
-/// total is capped at 1.5, and under [`NETWORK_MIN_SAMPLES_1H`]
+/// failures over 20% of the hour's requests cost another 0.5 (over 50%
+/// costs 1), the total is capped at [`NETWORK_PENALTY_MAX`], and under [`NETWORK_MIN_SAMPLES_1H`]
 /// samples the hour is not judged at all. Only network first-byte
 /// (`headers_ms`) counts — never the model's thinking/body time.
 pub(crate) fn network_penalty(
@@ -1844,10 +1628,13 @@ pub(crate) fn network_penalty(
             }
         }
     }
-    if n_1h > 0 && bad_1h as f64 / n_1h as f64 > 0.2 {
+    let bad_share = bad_1h as f64 / n_1h as f64;
+    if bad_share > 0.5 {
+        penalty += 1.0;
+    } else if bad_share > 0.2 {
         penalty += 0.5;
     }
-    penalty.min(1.5)
+    penalty.min(NETWORK_PENALTY_MAX)
 }
 
 /// [`NetworkStats`] per model from the last 7 days of `rows` as of

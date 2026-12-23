@@ -199,3 +199,23 @@ fn partial_skipped_retried_and_other_policies() {
     assert!(!out.contains("Why"), "{out}");
     assert!(out.contains("raw router wording"), "{out}");
 }
+
+/// Versioned rows have no gate or draw: the recorded router's note explains
+/// the pick instead of the legacy rules.
+#[test]
+fn versioned_scores_are_not_explained_with_legacy_gates() {
+    let dir = archive(
+        "Auto",
+        serde_json::json!({"chosen": "office/anthropic/claude-opus-5-5", "scored_count": 1,
+            "candidates": [{"score_version": 2, "id": "office/anthropic/claude-opus-5-5",
+                "rank": 1, "selected": true, "total": 0.8, "mean": 0.86, "n": 20}]}),
+    );
+    let text = text(&dir);
+    assert!(
+        text.contains("Router's note (as recorded): raw router wording"),
+        "{text}"
+    );
+    for legacy in ["Why:", "Auto gate", "cutoff"] {
+        assert!(!text.contains(legacy), "{legacy}: {text}");
+    }
+}

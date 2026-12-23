@@ -2,55 +2,95 @@ use super::*;
 use std::collections::HashMap;
 use std::io::Write;
 
+/// The random-selection keys load with any value, change nothing and are
+/// reported once each.
 #[test]
-fn auto_explore_defaults_validates_and_auto_strategy_is_ignored() {
-    let cfg: Config = toml::from_str("[orchestrator]\npreference = \"auto\"\n").unwrap();
-    assert_eq!(cfg.auto_explore(), 0.05);
-    assert!(cfg.orchestrator.as_ref().unwrap().auto_strategy.is_none());
-    // The deprecated key still parses, changes nothing, and is reported.
-    let cfg: Config =
-        toml::from_str("[orchestrator]\nauto_explore = 0\nauto_strategy = \"random\"\n").unwrap();
-    assert_eq!(cfg.auto_explore(), 0.0);
-    assert_eq!(
-        cfg.orchestrator.as_ref().unwrap().auto_strategy.as_deref(),
-        Some("random")
-    );
-    let warnings = deprecation_warnings(&cfg);
-    assert_eq!(warnings.len(), 1);
-    assert!(
-        warnings[0].contains("auto_strategy") && warnings[0].contains("deprecated"),
-        "{warnings:?}"
-    );
-    assert!(deprecation_warnings(&Config::default()).is_empty());
+fn legacy_random_selection_keys_load_and_are_inert() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("config.toml");
-    for (body, msg) in [
-        (
-            "[orchestrator]\nauto_explore = 1.5\n",
-            "auto_explore must be between 0 and 1",
-        ),
-        (
-            "[orchestrator]\nauto_explore = -0.1\n",
-            "auto_explore must be between 0 and 1",
-        ),
-    ] {
-        std::fs::write(&path, body).unwrap();
-        let err = load_profile_config(&path).unwrap_err().to_string();
-        assert!(err.contains(msg), "{body}: {err}");
-    }
-    // A stale strategy value loads without error (it is ignored).
-    std::fs::write(&path, "[orchestrator]\nauto_strategy = \"greedy\"\n").unwrap();
-    let cfg = load_profile_config(&path).unwrap();
-    assert_eq!(
-        cfg.orchestrator.as_ref().unwrap().auto_strategy.as_deref(),
-        Some("greedy")
-    );
     std::fs::write(
         &path,
-        "[orchestrator]\nauto_explore = 1\nauto_strategy = \"scored\"\n",
+        "[orchestrator]\nauto_explore = 1.5\neconomy_explore = \"x\"\nauto_strategy = \"random\"\n",
     )
     .unwrap();
-    assert_eq!(load_profile_config(&path).unwrap().auto_explore(), 1.0);
+    let cfg = load_profile_config(&path).unwrap();
+    assert_eq!(cfg.routing_policy(), RoutingPolicy::default());
+    let warnings = deprecation_warnings(&cfg);
+    assert_eq!(warnings.len(), 3, "{warnings:?}");
+    for (w, key) in warnings
+        .iter()
+        .zip(["auto_strategy", "auto_explore", "economy_explore"])
+    {
+        assert!(w.contains(key) && w.contains("deprecated"), "{w}");
+    }
+    assert!(deprecation_warnings(&Config::default()).is_empty());
+}
+
+#[test]
+fn routing_policy_defaults_and_partial_overrides() {
+    let d = Config::default().routing_policy();
+    let mode = |weights, idle_hours, rotation_interval| RoutingMode {
+        weights: RoutingWeights::from_array(weights),
+        idle_hours,
+        rotation_interval,
+    };
+    assert!(d.idle_rotation);
+    assert_eq!(d.auto, mode([0.30, 0.10, 0.10, 0.25, 0.25], 24, 20));
+    assert_eq!(d.economy, mode([0.20, 0.40, 0.10, 0.10, 0.20], 24, 20));
+    assert_eq!(d.high_quality, mode([0.50, 0.05, 0.05, 0.20, 0.20], 48, 40));
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    std::fs::write(
+        &path,
+        r#"
+[orchestrator]
+preference = "auto"
+[orchestrator.routing]
+idle_rotation = false
+[orchestrator.routing.auto]
+weights = [1, 0, 0, 0, 0]
+[orchestrator.routing.high_quality]
+idle_hours = 12
+"#,
+    )
+    .unwrap();
+    let p = load_profile_config(&path).unwrap().routing_policy();
+    assert!(!p.idle_rotation);
+    assert_eq!(p.auto, mode([1.0, 0.0, 0.0, 0.0, 0.0], 24, 20));
+    assert_eq!(p.economy, d.economy);
+    assert_eq!(
+        p.high_quality,
+        RoutingMode {
+            idle_hours: 12,
+            ..d.high_quality
+        }
+    );
+}
+
+#[test]
+fn routing_policy_rejects_invalid_values() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    for (body, needle) in [
+        ("weights = [0.5, 0.5, 0.5, 0.0, 0.0]", "must sum to 1"),
+        ("weights = [1.5, -0.5, 0.0, 0.0, 0.0]", "not negative"),
+        ("weights = [nan, 0.0, 0.0, 0.0, 1.0]", "finite"),
+        ("weights = [inf, 0.0, 0.0, 0.0, 0.0]", "finite"),
+        ("weights = [0.5, 0.5]", "[orchestrator.routing]"),
+        ("idle_hours = 0", "idle_hours must be between 1 and 8760"),
+        ("idle_hours = 8761", "idle_hours must be between"),
+        ("idle_hours = -1", "[orchestrator.routing]"),
+        (
+            "rotation_interval = 0",
+            "rotation_interval must be at least 1",
+        ),
+        ("rotation = 5", "unknown field"),
+    ] {
+        std::fs::write(&path, format!("[orchestrator.routing.economy]\n{body}\n")).unwrap();
+        let err = load_profile_config(&path).unwrap_err().to_string();
+        assert!(err.contains(needle), "{body}: {err}");
+    }
 }
 
 #[test]
@@ -1194,25 +1234,4 @@ fn compaction_resume_min_tokens_defaults_parses_and_merges() {
     assert!(merged.auto_compact());
     let merged = merge(low, parse("[compaction]\nresume_min_tokens = 0"));
     assert_eq!(merged.resume_min_tokens(), 0);
-}
-
-#[test]
-fn economy_explore_defaults_and_rejects_out_of_range() {
-    let cfg: Config = toml::from_str("[orchestrator]\npreference = \"economy\"\n").unwrap();
-    assert_eq!(cfg.economy_explore(), 0.15);
-    let cfg: Config = toml::from_str("[orchestrator]\neconomy_explore = 0\n").unwrap();
-    assert_eq!(cfg.economy_explore(), 0.0);
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("config.toml");
-    for body in [
-        "[orchestrator]\neconomy_explore = 1.5\n",
-        "[orchestrator]\neconomy_explore = -0.1\n",
-    ] {
-        std::fs::write(&path, body).unwrap();
-        let err = load_profile_config(&path).unwrap_err().to_string();
-        assert!(
-            err.contains("economy_explore must be between 0 and 1"),
-            "{body}: {err}"
-        );
-    }
 }
