@@ -239,6 +239,7 @@ impl Store {
         ).map_err(sql_err)? {
             super::outcome::ensure_goal_tags(&s.conn)?;
         }
+        super::rotation::ensure_tables(&s.conn)?;
         Ok(s)
     }
 
