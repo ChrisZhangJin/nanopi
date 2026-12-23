@@ -2244,6 +2244,8 @@ fn auto_item() -> AgentItem {
 #[cfg(unix)]
 #[tokio::test]
 async fn auto_dispatch_records_a_scored_route_and_skips_unavailable_endpoints() {
+    // A planned dispatch counts towards rotation: keep it out of other tests' stores.
+    let _stats_home = crate::TempNanopiHome::new();
     let (cwd, l) = auto_launcher();
     let item = auto_item();
     let out = run_item(&l, &item, &item.task, AgentScope::User, cwd.path()).await;
@@ -6229,4 +6231,34 @@ async fn rotation_counts_parallel_dispatches_and_failovers_once() {
         "{brief}"
     );
     assert_eq!(rotation_rows(), 7);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn rotation_never_picks_a_busy_worker() {
+    let _stats_home = crate::TempNanopiHome::new();
+    let (cwd, _) = auto_launcher();
+    let routing = "[orchestrator.routing.auto]\nrotation_interval = 1";
+    let l = rotation_launcher(cwd.path(), "auto", routing, &format!("echo '{OK_ENV}'"));
+    // The score leader is new too: it takes the first opportunity.
+    let first = rotated_dispatch(&l, cwd.path(), &auto_item()).await;
+    assert_eq!(first["chosen"], "alpha/gpt-5.4", "{first}");
+    // Next in line by score; make it busy.
+    let (id, _) = l.registry.reserve(cwd.path()).unwrap();
+    let busy = RouteRecord {
+        account: Some("beta".into()),
+        model: Some("org/third".into()),
+        ..Default::default()
+    };
+    l.registry.record_route(&id, busy, true);
+    let route = rotated_dispatch(&l, cwd.path(), &auto_item()).await;
+    assert_eq!(route["chosen"], "alpha/gpt-5.4-mini", "{route}");
+    let excluded = &route["rotation"]["excluded"];
+    assert!(
+        excluded
+            .as_array()
+            .unwrap()
+            .contains(&json!({"id": "beta/org/third", "reason": "busy"})),
+        "{excluded}"
+    );
 }
