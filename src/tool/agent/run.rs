@@ -215,14 +215,66 @@ pub(super) fn prepare_routed_run(
         }
         None => None,
     };
-    // Accepted: nothing left can refuse this dispatch, so take its rotation
-    // decision now and record whichever route it settles on.
+    let child_cwd = worktree.as_ref().map_or(cwd, |wt| wt.path.as_path());
+
+    let started = chrono::Local::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, false);
+    let worker_name = crate::agent::names::choose(name, &names_in_use(reg, &id));
+    let write_brief = |route: &RouteRecord, diagnostics: &crate::agent::brief::RouteDiagnostics| {
+        let brief = render_brief_with_meta(
+            &BriefSpec {
+                task: crate::personality::with_brief_strategy(
+                    &crate::agent::system_prompt::with_worker_verification(
+                        task,
+                        l.spec.routing.as_ref().and_then(|r| r.preference),
+                    ),
+                    l.spec.personality,
+                ),
+                role: role.clone(),
+                tools: tools.clone(),
+                model: route.model.clone(),
+                plan: dispatch_plan.cloned(),
+            },
+            &BriefMeta {
+                id: id.clone(),
+                state: "queued".to_string(),
+                started: started.clone(),
+                parent: reg.run_id().to_string(),
+                label: label.map(str::to_string),
+                name: Some(worker_name.clone()),
+                worktree: worktree
+                    .as_ref()
+                    .map(|w| w.path.to_string_lossy().into_owned()),
+                branch: worktree.as_ref().map(|w| w.branch.clone()),
+                route: route.clone(),
+                // The dispatch's pinned mode, recorded in the brief's
+                // front matter (todo-0.19.1 #7). Absent when unset.
+                personality: l.spec.personality.map(|p| p.as_str().to_string()),
+            },
+        );
+        let brief = diagnostics.insert(&brief).unwrap_or(brief);
+        // The task's difficulty follows from its plan's step count; the brief
+        // records it for the panel and the archive.
+        let brief = match dispatch_plan {
+            Some(_) => crate::agent::brief::upsert_front_matter_field(
+                &brief,
+                "difficulty",
+                difficulty.as_str(),
+            )
+            .unwrap_or(brief),
+            None => brief,
+        };
+        write_private(&dir.join("brief.md"), &brief)
+    };
+    // The brief is the last thing that can refuse this dispatch, so it is on
+    // disk before the rotation decision counts it.
+    let mut written = write_brief(&route, &diagnostics);
     if let (true, Some(pool), Some(ep), Some(worker)) = (
-        rotate,
+        rotate && written.is_ok(),
         diagnostics.rotation.take(),
         endpoint.as_mut(),
         plan.as_mut(),
     ) {
+        let ordinary = route.clone();
         pool.commit(
             l,
             &dir.to_string_lossy(),
@@ -232,6 +284,9 @@ pub(super) fn prepare_routed_run(
             &mut worker.fallbacks,
             &mut diagnostics,
         );
+        if route != ordinary {
+            written = write_brief(&route, &diagnostics);
+        }
     }
     let console_note = route_note
         .as_deref()
@@ -249,53 +304,7 @@ pub(super) fn prepare_routed_run(
         l.spec.routing.is_some(),
         console_note.as_deref(),
     );
-    let child_cwd = worktree.as_ref().map_or(cwd, |wt| wt.path.as_path());
-
-    let started = chrono::Local::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, false);
-    let brief = render_brief_with_meta(
-        &BriefSpec {
-            task: crate::personality::with_brief_strategy(
-                &crate::agent::system_prompt::with_worker_verification(
-                    task,
-                    l.spec.routing.as_ref().and_then(|r| r.preference),
-                ),
-                l.spec.personality,
-            ),
-            role,
-            tools: tools.clone(),
-            model: route.model.clone(),
-            plan: dispatch_plan.cloned(),
-        },
-        &BriefMeta {
-            id: id.clone(),
-            state: "queued".to_string(),
-            started,
-            parent: reg.run_id().to_string(),
-            label: label.map(str::to_string),
-            name: Some(crate::agent::names::choose(name, &names_in_use(reg, &id))),
-            worktree: worktree
-                .as_ref()
-                .map(|w| w.path.to_string_lossy().into_owned()),
-            branch: worktree.as_ref().map(|w| w.branch.clone()),
-            route: route.clone(),
-            // The dispatch's pinned mode, recorded in the brief's
-            // front matter (todo-0.19.1 #7). Absent when unset.
-            personality: l.spec.personality.map(|p| p.as_str().to_string()),
-        },
-    );
-    let brief = diagnostics.insert(&brief).unwrap_or(brief);
-    // The task's difficulty follows from its plan's step count; the brief
-    // records it for the panel and the archive.
-    let brief = match dispatch_plan {
-        Some(_) => crate::agent::brief::upsert_front_matter_field(
-            &brief,
-            "difficulty",
-            difficulty.as_str(),
-        )
-        .unwrap_or(brief),
-        None => brief,
-    };
-    if let Err(e) = write_private(&dir.join("brief.md"), &brief) {
+    if let Err(e) = written {
         ensure_report(
             &dir,
             &id,

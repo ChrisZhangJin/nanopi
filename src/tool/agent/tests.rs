@@ -6233,6 +6233,101 @@ async fn rotation_counts_parallel_dispatches_and_failovers_once() {
     assert_eq!(rotation_rows(), 7);
 }
 
+/// A score leader above Economy's cost ceiling keeps ordinary dispatches but
+/// does not use up the rotation of a model within it.
+#[cfg(unix)]
+#[tokio::test]
+async fn an_economy_leader_over_the_ceiling_does_not_take_the_rotation() {
+    let _stats_home = crate::TempNanopiHome::new();
+    let (cwd, _) = auto_launcher();
+    let routing = "[orchestrator.routing.economy]\nrotation_interval = 1\n\
+                   weights = [1.0, 0.0, 0.0, 0.0, 0.0]";
+    let l = rotation_launcher(cwd.path(), "economy", routing, &format!("echo '{OK_ENV}'"));
+    let route = rotated_dispatch(&l, cwd.path(), &auto_item()).await;
+    assert_eq!(route["score_leader"], "alpha/gpt-5.4", "{route}");
+    assert_eq!(route["rotation"]["outcome"], "new", "{route}");
+    assert_eq!(route["chosen"], "alpha/gpt-5.4-mini", "{route}");
+}
+
+/// A dispatch refused because its brief cannot be written takes no slot.
+#[cfg(unix)]
+#[tokio::test]
+async fn rotation_does_not_count_a_dispatch_without_a_brief() {
+    let _stats_home = crate::TempNanopiHome::new();
+    let (cwd, _) = auto_launcher();
+    let routing = "[orchestrator.routing.auto]\nrotation_interval = 3";
+    let l = rotation_launcher(cwd.path(), "auto", routing, &format!("echo '{OK_ENV}'"));
+    let item = auto_item();
+    let first = rotated_dispatch(&l, cwd.path(), &item).await;
+    assert_eq!(first["rotation"]["count"], 1, "{first}");
+    // A directory in the brief's place makes the next agent's write fail.
+    let run_dir = l.registry.snapshot()[0].dir.parent().unwrap().to_path_buf();
+    std::fs::create_dir_all(run_dir.join("a2").join("brief.md")).unwrap();
+    let out = run_item(&l, &item, &item.task, AgentScope::User, cwd.path()).await;
+    assert!(out.is_error, "{}", out.content);
+    assert!(
+        out.content.contains("cannot write brief"),
+        "{}",
+        out.content
+    );
+    assert_eq!(rotation_rows(), 1);
+    let next = rotated_dispatch(&l, cwd.path(), &item).await;
+    assert_eq!(next["rotation"]["count"], 2, "{next}");
+}
+
+/// A repeated dispatch id reuses the committed model, and the recorded route
+/// names the model that is launched.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_replayed_rotation_keeps_route_and_endpoint_together() {
+    let _stats_home = crate::TempNanopiHome::new();
+    let (cwd, _) = auto_launcher();
+    let routing = "[orchestrator.routing.auto]\nrotation_interval = 20";
+    let l = rotation_launcher(cwd.path(), "auto", routing, &format!("echo '{OK_ENV}'"));
+    let item = auto_item();
+    rotated_dispatch(&l, cwd.path(), &item).await;
+    let run_dir = l.registry.snapshot()[0].dir.parent().unwrap().to_path_buf();
+    rusqlite::Connection::open(crate::stats::db_path().unwrap())
+        .unwrap()
+        .execute(
+            "INSERT INTO rotation_dispatches (dispatch_id, account, model, at)
+             VALUES (?1, 'beta', 'org/third', ?2)",
+            rusqlite::params![
+                run_dir.join("a2").to_string_lossy(),
+                chrono::Utc::now().timestamp_millis()
+            ],
+        )
+        .unwrap();
+    let route = rotated_dispatch(&l, cwd.path(), &item).await;
+    assert_eq!(route["rotation"]["outcome"], "replayed", "{route}");
+    assert_eq!(route["chosen"], "beta/org/third", "{route}");
+    let entry = &l.registry.snapshot()[1];
+    assert_eq!(entry.route.account.as_deref(), Some("beta"));
+    assert_eq!(entry.route.model.as_deref(), Some("org/third"));
+}
+
+/// Dispatches prepare on an async thread: a locked store must not hold them
+/// up for long, and an undecided dispatch is not counted.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_locked_store_delays_a_dispatch_only_briefly() {
+    let _stats_home = crate::TempNanopiHome::new();
+    let (cwd, _) = auto_launcher();
+    let routing = "[orchestrator.routing.auto]\nrotation_interval = 1";
+    let l = rotation_launcher(cwd.path(), "auto", routing, &format!("echo '{OK_ENV}'"));
+    let lock = rusqlite::Connection::open(crate::stats::db_path().unwrap()).unwrap();
+    lock.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let started = Instant::now();
+    let prepared = prepare_item(&l, &auto_item(), "t", AgentScope::User, cwd.path()).await;
+    let waited = started.elapsed();
+    lock.execute_batch("ROLLBACK").unwrap();
+    let route = prepared.map_err(|o| o.content).unwrap().route_meta.unwrap();
+    assert_eq!(route["rotation"]["outcome"], "unavailable", "{route}");
+    assert_eq!(route["chosen"], route["score_leader"]);
+    assert!(waited < Duration::from_secs(4), "waited {waited:?}");
+    assert_eq!(rotation_rows(), 0);
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn rotation_never_picks_a_busy_worker() {

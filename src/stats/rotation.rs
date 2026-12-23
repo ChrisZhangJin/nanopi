@@ -39,7 +39,9 @@ CREATE TABLE IF NOT EXISTS rotation_dispatches (
 /// How long a dispatch id is remembered, so that a retry is not counted.
 const DISPATCH_ID_RETENTION_MS: i64 = 30 * 86_400_000;
 const HOUR_MS: u64 = 3_600_000;
-const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
+/// Dispatches commit on an async thread, so a locked store may hold them up
+/// only briefly; the ordinary pick stands after that.
+const BUSY_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// Create the rotation tables if the store lacks them.
 pub(super) fn ensure_tables(conn: &rusqlite::Connection) -> Result<(), String> {
@@ -65,7 +67,8 @@ pub struct RotationCandidate {
     pub score: f64,
     /// Any positive load bars the model from rotation.
     pub load: f64,
-    /// An unhealthy model is never rotated to.
+    /// `false` bars the model from rotation: it is unhealthy, or the caller
+    /// keeps it only as the ordinary pick.
     pub healthy: bool,
 }
 
@@ -162,6 +165,16 @@ pub fn commit_dispatch(
     policy: &RoutingPolicy,
     request: &RotationRequest<'_>,
 ) -> Option<RotationPick> {
+    commit_within(path, policy, request, BUSY_TIMEOUT)
+}
+
+/// [`commit_dispatch`], waiting at most `busy` on a locked store.
+fn commit_within(
+    path: Option<&Path>,
+    policy: &RoutingPolicy,
+    request: &RotationRequest<'_>,
+    busy: Duration,
+) -> Option<RotationPick> {
     if request.candidates.is_empty() {
         return None;
     }
@@ -173,7 +186,7 @@ pub fn commit_dispatch(
     let Some(path) = path.filter(|p| p.is_file()) else {
         return Some(ordinary(PickKind::Unavailable("no stats store".into())));
     };
-    let result = Store::open_with_timeout(path, BUSY_TIMEOUT)
+    let result = Store::open_with_timeout(path, busy)
         .and_then(|store| store.commit_rotation(policy, request));
     Some(result.unwrap_or_else(|e| ordinary(PickKind::Unavailable(e))))
 }

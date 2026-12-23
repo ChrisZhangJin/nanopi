@@ -70,7 +70,8 @@ fn go_as(
     candidates: &[RotationCandidate],
     now_ms: i64,
 ) -> RotationPick {
-    commit_dispatch(
+    // These tests are about counting, not about the wait on a slow disk.
+    commit_within(
         Some(path),
         p,
         &RotationRequest {
@@ -80,6 +81,7 @@ fn go_as(
             candidates,
             now_ms,
         },
+        Duration::from_secs(5),
     )
     // The counter is asserted end to end by the dispatch tests.
     .map(|p| RotationPick { counter: None, ..p })

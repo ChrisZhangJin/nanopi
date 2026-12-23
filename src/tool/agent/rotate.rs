@@ -97,7 +97,7 @@ impl RotationPool {
             .flatten();
         let mut models = Vec::new();
         let mut candidates = Vec::new();
-        for (m, s, c) in usable {
+        for (m, s, mut c) in usable {
             let over_cost = economy
                 && !s
                     .est_cost
@@ -117,8 +117,10 @@ impl RotationPool {
             if let Some(why) = why {
                 excluded.push(json!({"id": m.id, "reason": why}));
             }
-            // The ordinary pick stays at index 0 whatever it costs.
+            // The ordinary pick stays at index 0 whatever it costs, but must
+            // not use up the rotation of a model within the ceiling.
             if !over_cost || models.is_empty() {
+                c.healthy &= !over_cost;
                 models.push(m);
                 candidates.push(c);
             }
@@ -186,13 +188,15 @@ impl RotationPool {
             meta["chosen_rank"] = json!(rank(&chosen.id));
             meta["rotation"] = rotation;
         }
-        // Index 0 is the ordinary pick: its route already says why.
-        if !matches!(pick.kind, PickKind::New | PickKind::Overdue) || chosen.id == leader.id {
+        // The ordinary pick's route already says why. Any other choice,
+        // replayed ones included, moved the endpoint: the route must follow.
+        if chosen.id == leader.id {
             return;
         }
-        let idle = match counter.and_then(|c| c.idle_ms) {
-            Some(ms) => format!("idle {}h", ms / 3_600_000),
-            None => "new".into(),
+        let idle = match (&pick.kind, counter.and_then(|c| c.idle_ms)) {
+            (PickKind::Replayed, _) => "repeated".into(),
+            (_, Some(ms)) => format!("idle {}h", ms / 3_600_000),
+            (_, None) => "new".into(),
         };
         let reason = crate::worker_routing::truncate_route_reason(format!(
             "{} rotation ({idle}): {} over score leader {} · {}",
