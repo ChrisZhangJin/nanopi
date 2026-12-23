@@ -310,6 +310,36 @@ fn rotation_and_health_explain_why_the_leader_lost() {
 }
 
 #[test]
+fn rotation_and_health_decisions_draw_at_narrow_and_regular_widths() {
+    let rotation = serde_json::json!({"outcome": "overdue", "count": 20, "limit": 20,
+        "idle_hours": 24, "chosen_idle_ms": 180_000_000u64});
+    let rotated = archive("Auto", scored(LONG, rotation));
+
+    let mut meta = scored(LONG, serde_json::json!({"outcome": "not_counted"}));
+    meta["candidates"][0]["health"] = serde_json::json!({"severe": "network", "yielded": true});
+    meta["candidates"].as_array_mut().unwrap().swap(0, 1);
+    let health = archive("Auto", meta);
+
+    for width in [115, 51, 30] {
+        // Wrapping may split a phrase anywhere, so compare without blanks.
+        let flat = |s: String| {
+            s.chars()
+                .filter(|c| !c.is_whitespace() && *c != '║')
+                .collect::<String>()
+        };
+        for (dir, shown) in [
+            (&rotated, "it was idle 2d (threshold 24h)."),
+            (&rotated, "Score leader lead (score 0.742) did not win"),
+            (&health, "(score 0.742, severe network)."),
+        ] {
+            let drawn = flat(draw(dir, width));
+            let shown = flat(shown.into());
+            assert!(drawn.contains(&shown), "{width}: {shown}: {drawn}");
+        }
+    }
+}
+
+#[test]
 fn scored_retry_missing_and_truncated_archives_claim_nothing_more() {
     let meta = scored("office/lead", serde_json::Value::Null);
     let dir = archive("Auto", meta.clone());
