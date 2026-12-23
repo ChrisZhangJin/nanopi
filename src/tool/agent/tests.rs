@@ -6275,6 +6275,42 @@ async fn rotation_does_not_count_a_dispatch_without_a_brief() {
     assert_eq!(next["rotation"]["count"], 2, "{next}");
 }
 
+/// If the brief cannot be rewritten for the rotated model, the counted
+/// dispatch still runs, on the ordinary pick.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_failed_brief_rewrite_falls_back_to_the_ordinary_pick() {
+    let _stats_home = crate::TempNanopiHome::new();
+    let (cwd, _) = auto_launcher();
+    let routing = "[orchestrator.routing.economy]\nrotation_interval = 1\n\
+                   weights = [1.0, 0.0, 0.0, 0.0, 0.0]";
+    let l = rotation_launcher(cwd.path(), "economy", routing, &format!("echo '{OK_ENV}'"));
+    let brief = crate::paths::project_agents_dir(cwd.path())
+        .join(l.registry.run_id())
+        .join("a1")
+        .join("brief.md");
+    // The held lock stops the dispatch between its two brief writes.
+    let lock = rusqlite::Connection::open(crate::stats::db_path().unwrap()).unwrap();
+    lock.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let blocker = std::thread::spawn(move || {
+        let started = Instant::now();
+        while !brief.is_file() && started.elapsed() < Duration::from_secs(20) {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        std::fs::remove_file(&brief).unwrap();
+        std::fs::create_dir(&brief).unwrap();
+        lock.execute_batch("ROLLBACK").unwrap();
+    });
+    let prepared = prepare_item(&l, &auto_item(), "t", AgentScope::User, cwd.path()).await;
+    blocker.join().unwrap();
+    let prepared = prepared.map_err(|o| o.content).unwrap();
+    assert_eq!(rotation_rows(), 1);
+    assert_eq!(prepared.endpoint.unwrap().model, "gpt-5.4");
+    assert_eq!(prepared.route_meta.unwrap()["chosen"], "alpha/gpt-5.4");
+    let entry = &l.registry.snapshot()[0];
+    assert_eq!(entry.route.model.as_deref(), Some("gpt-5.4"));
+}
+
 /// A repeated dispatch id reuses the committed model, and the recorded route
 /// names the model that is launched.
 #[cfg(unix)]

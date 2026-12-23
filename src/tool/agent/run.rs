@@ -267,14 +267,19 @@ pub(super) fn prepare_routed_run(
     };
     // The brief is the last thing that can refuse this dispatch, so it is on
     // disk before the rotation decision counts it.
-    let mut written = write_brief(&route, &diagnostics);
+    let written = write_brief(&route, &diagnostics);
     if let (true, Some(pool), Some(ep), Some(worker)) = (
         rotate && written.is_ok(),
         diagnostics.rotation.take(),
         endpoint.as_mut(),
         plan.as_mut(),
     ) {
-        let ordinary = route.clone();
+        let ordinary = (
+            ep.clone(),
+            route.clone(),
+            worker.fallbacks.clone(),
+            diagnostics.route_meta.clone(),
+        );
         pool.commit(
             l,
             &dir.to_string_lossy(),
@@ -284,8 +289,13 @@ pub(super) fn prepare_routed_run(
             &mut worker.fallbacks,
             &mut diagnostics,
         );
-        if route != ordinary {
-            written = write_brief(&route, &diagnostics);
+        if route != ordinary.1 {
+            if let Err(e) = write_brief(&route, &diagnostics) {
+                // The ordinary brief is already in place, so run that: a
+                // counted dispatch must not be refused.
+                crate::note!("nanopi: debug: rotation dropped, cannot rewrite brief: {e}");
+                (*ep, route, worker.fallbacks, diagnostics.route_meta) = ordinary;
+            }
         }
     }
     let console_note = route_note
