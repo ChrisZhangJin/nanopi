@@ -6254,6 +6254,14 @@ async fn rotation_never_picks_a_busy_worker() {
     let route = rotated_dispatch(&l, cwd.path(), &auto_item()).await;
     assert_eq!(route["chosen"], "alpha/gpt-5.4-mini", "{route}");
     let excluded = &route["rotation"]["excluded"];
+    // `gamma` has no key, so it was dropped before ranking.
+    assert!(
+        excluded
+            .as_array()
+            .unwrap()
+            .contains(&json!({"id": "gamma/locked", "reason": "endpoint unavailable"})),
+        "{excluded}"
+    );
     assert!(
         excluded
             .as_array()

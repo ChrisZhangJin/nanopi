@@ -21,6 +21,8 @@ pub(crate) struct RotationPool {
     pub(super) scored: Vec<Scored>,
     pub(super) latency: BTreeMap<String, crate::provider::latency::Stats>,
     pub(super) excluded: Vec<String>,
+    /// Blocked or unreachable before ranking, as `id: reason`.
+    pub(super) blocked: Vec<String>,
 }
 
 impl RotationPool {
@@ -54,7 +56,16 @@ impl RotationPool {
                 .endpoint(parent, m, |k| std::env::var(k).ok())
                 .map_err(|_| "endpoint unavailable".to_string())
         };
-        let mut excluded: Vec<Value> = Vec::new();
+        // Capability and availability refusals read `id: reason`.
+        let mut excluded: Vec<Value> = self
+            .excluded
+            .iter()
+            .chain(&self.blocked)
+            .map(|e| match e.split_once(": ") {
+                Some((id, reason)) => json!({"id": id, "reason": reason}),
+                None => json!({"reason": e}),
+            })
+            .collect();
         // (model, its score row, its snapshot); the ordinary pick first.
         let mut usable = Vec::new();
         for (i, m) in self.ranked.iter().enumerate() {

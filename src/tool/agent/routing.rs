@@ -856,6 +856,7 @@ pub(super) fn select_profile_worker(
     // Availability is a hard gate: unavailable matches must not constrain
     // the scored ordering of candidates that can actually be dispatched.
     let mut unavailable = None;
+    let mut blocked = Vec::new();
     candidates.retain(|m| {
         let error = worker_block(&l.registry, &l.spec, &m.account, &m.model)
             .map(|block| format!("{}: {block}", m.id))
@@ -866,6 +867,7 @@ pub(super) fn select_profile_worker(
                     .map(|_| format!("{}: endpoint unavailable", m.id))
             });
         if let Some(error) = error {
+            blocked.push(error.clone());
             unavailable.get_or_insert(error);
             false
         } else {
@@ -991,6 +993,7 @@ pub(super) fn select_profile_worker(
                     scored,
                     latency,
                     excluded,
+                    blocked,
                 });
                 return Ok((ep, route, fallbacks));
             }
