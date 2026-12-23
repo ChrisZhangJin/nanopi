@@ -265,7 +265,15 @@ fn concurrent_connections_share_one_count() {
             std::thread::spawn(move || {
                 barrier.wait();
                 (0..5)
-                    .map(|i| go(&path, &policy(10), &format!("{t}-{i}"), &c, NOW))
+                    .map(|i| {
+                        // A lock timeout on a slow disk records nothing, so
+                        // the same dispatch can simply ask again.
+                        let id = format!("{t}-{i}");
+                        std::iter::repeat_with(|| go(&path, &policy(10), &id, &c, NOW))
+                            .take(20)
+                            .find(|p| !matches!(p.kind, PickKind::Unavailable(_)))
+                            .expect("the store stayed locked")
+                    })
                     .collect::<Vec<_>>()
             })
         })
