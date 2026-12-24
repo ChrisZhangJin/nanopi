@@ -6604,6 +6604,9 @@ fn a_declared_hard_one_step_task_never_reaches_an_easy_only_model() {
         .content;
         assert!(err.contains("declared hard"), "{err}");
         assert!(!err.contains("declare a lower"), "{err}");
-        assert!(!err.contains("steps"), "{err}");
+        assert!(
+            !err.contains("plan steps") && !err.contains("tasks takes at most"),
+            "{err}"
+        );
     }
 }

@@ -368,7 +368,10 @@ fn account_ceiling_applies_to_default_and_override_paths() {
             .select(declared.clone(), name, None, None, None)
             .unwrap_err();
         assert!(err.contains("declared hard"), "{err}");
-        assert!(!err.contains("steps"), "{err}");
+        assert!(
+            !err.contains("plan steps") && !err.contains("tasks takes at most"),
+            "{err}"
+        );
     }
     assert!(r
         .select(Difficulty::Medium, "verifier", None, None, None)
@@ -422,7 +425,12 @@ fn refusals_name_the_top_answers_or_the_step_count() {
             "{err}"
         );
         assert!(err.contains("stronger"), "{err}");
-        assert!(!err.contains("answer") && !err.contains("steps"), "{err}");
+        assert!(
+            !err.contains("answer")
+                && !err.contains("plan steps")
+                && !err.contains("tasks takes at most"),
+            "{err}"
+        );
     }
     for err in both(task(&["no_pattern"], 10, 4), Difficulty::Easy) {
         assert!(err.contains("files_changed +2, no_pattern +1"), "{err}");

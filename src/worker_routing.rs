@@ -82,9 +82,9 @@ pub fn account_ceiling_in(home: &Path, account: &str, model: &str) -> Difficulty
 }
 
 /// How to make a task that is too hard by content simpler.
-const SPLIT_ADVICE: &str = "Split off simpler tasks: settle the design or find the cause first, \
-     separate mechanical edits from the risky core, and give real-environment checks and \
-     deployment their own task";
+const SPLIT_ADVICE: &str = "Split it into simpler tasks: settle the design or find the cause \
+     first, separate mechanical edits from the risky core, give real-environment checks, \
+     third-party-tool checks and deployment their own task, and cut steps and files";
 
 /// The refusal for a task harder than every eligible model takes. `best`
 /// is the highest difficulty some eligible model takes; `None` means no
