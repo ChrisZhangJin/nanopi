@@ -989,7 +989,10 @@ with the exit status, `on_done` and the last lines of output (at most 20 lines
 / 2 KB, quoted). In an idle session the notice starts a new turn. The
 interactive agent has no `job_wait`; workers and `-p` end with their turn and
 keep it. While a `/goal` is active, its check waits for running jobs that have
-`on_done`.
+`on_done`. `/new`, `/resume`, `/import` and a fork void the `on_done` of jobs
+started before them: the jobs keep running, their notice says they were started
+in an earlier conversation and carries no instruction, and a `/goal` does not
+wait for them.
 
 **Workers deliver step by step.** Every dispatch carries `goals` (each with
 its acceptance) and a plan of 1–12 steps, each tied to a goal. A worker calls

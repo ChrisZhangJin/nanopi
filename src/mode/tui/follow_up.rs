@@ -1,4 +1,5 @@
 use super::*;
+use crate::agent_registry::ReportBatch;
 
 /// How long after the last editor key the user still counts as typing.
 pub(super) const TYPING_QUIET: std::time::Duration = std::time::Duration::from_secs(3);
@@ -102,7 +103,7 @@ pub(super) fn reports_waiting_hint(n: usize) -> Option<String> {
 pub(super) fn pick_follow_up_held(
     from_agent: Option<String>,
     slot: &mut std::collections::VecDeque<QueuedTurn>,
-    agent_reports: &mut std::collections::VecDeque<String>,
+    agent_reports: &mut std::collections::VecDeque<ReportBatch>,
     ledger: &crate::steer_ledger::SteerLedger,
     watch: &mut crate::watch::PendingNotices,
     hold: bool,
@@ -126,7 +127,7 @@ pub(super) fn pick_follow_up_held(
 pub(super) fn pick_follow_up_with_registry_held(
     from_agent: Option<String>,
     slot: &mut std::collections::VecDeque<QueuedTurn>,
-    agent_reports: &mut std::collections::VecDeque<String>,
+    agent_reports: &mut std::collections::VecDeque<ReportBatch>,
     reg: Option<&crate::agent_registry::AgentRegistry>,
     ledger: &crate::steer_ledger::SteerLedger,
     watch: &mut crate::watch::PendingNotices,
@@ -151,8 +152,12 @@ pub(super) fn pick_follow_up_with_registry_held(
         // Agent reports: never held by a draft (ISSUE #2). The outbox
         // slot (an earlier failed steer) goes before a fresh batch so
         // order is kept; each is popped/taken, so delivered once.
-        .or_else(|| agent_reports.pop_front().map(QueuedTurn::Other))
-        .or_else(|| reg.and_then(|r| r.take_reports()).map(QueuedTurn::Other))
+        .or_else(|| {
+            agent_reports
+                .pop_front()
+                .or_else(|| reg.and_then(|r| r.take_batch()))
+                .map(|batch| QueuedTurn::Other(batch.text()))
+        })
         // A watch notice: software spending the user's money, so it
         // waits for the typing gate. `pop` stages the notice so the turn
         // start can print its dim line and mark the turn unattended.
@@ -327,7 +332,7 @@ pub(super) fn force_insert(
 /// next idle `pick_follow_up_held` call finds it there first.
 pub(super) fn send_agent_reports_to_turn(
     steer_tx: Option<&mpsc::Sender<SteerMessage>>,
-    agent_report_slot: &mut std::collections::VecDeque<String>,
+    agent_report_slot: &mut std::collections::VecDeque<ReportBatch>,
 ) {
     let reg = crate::agent_registry::global();
     send_agent_reports_to_turn_with_registry(steer_tx, agent_report_slot, reg.as_deref());
@@ -337,23 +342,23 @@ pub(super) fn send_agent_reports_to_turn(
 /// registry for tests (see [`pick_follow_up_with_registry_held`]).
 pub(super) fn send_agent_reports_to_turn_with_registry(
     steer_tx: Option<&mpsc::Sender<SteerMessage>>,
-    agent_report_slot: &mut std::collections::VecDeque<String>,
+    agent_report_slot: &mut std::collections::VecDeque<ReportBatch>,
     reg: Option<&crate::agent_registry::AgentRegistry>,
 ) {
     let Some(reg) = reg else {
         return;
     };
-    let Some(text) = reg.take_reports() else {
+    let Some(batch) = reg.take_batch() else {
         return;
     };
     let sent = steer_tx
         .map(|tx| {
-            tx.try_send(SteerMessage::FollowUp { text: text.clone() })
+            tx.try_send(SteerMessage::FollowUp { text: batch.text() })
                 .is_ok()
         })
         .unwrap_or(false);
     if !sent {
-        agent_report_slot.push_front(text);
+        agent_report_slot.push_front(batch);
     }
 }
 

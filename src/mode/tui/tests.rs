@@ -1,5 +1,6 @@
 use super::*;
 use crate::agent::hook::HookConfig;
+use crate::agent_registry::ReportBatch;
 use std::collections::VecDeque;
 
 /// [`pick_follow_up_held`] against the process-wide registry, no watch
@@ -7,7 +8,7 @@ use std::collections::VecDeque;
 fn pick_follow_up(
     from_agent: Option<String>,
     slot: &mut VecDeque<QueuedTurn>,
-    agent_reports: &mut VecDeque<String>,
+    agent_reports: &mut VecDeque<ReportBatch>,
     ledger: &crate::steer_ledger::SteerLedger,
 ) -> Option<QueuedTurn> {
     pick_follow_up_with_registry(
@@ -24,7 +25,7 @@ fn pick_follow_up(
 fn pick_follow_up_with_registry(
     from_agent: Option<String>,
     slot: &mut VecDeque<QueuedTurn>,
-    agent_reports: &mut VecDeque<String>,
+    agent_reports: &mut VecDeque<ReportBatch>,
     reg: Option<&crate::agent_registry::AgentRegistry>,
     ledger: &crate::steer_ledger::SteerLedger,
 ) -> Option<QueuedTurn> {
@@ -80,7 +81,7 @@ fn the_plugin_overflow_is_drained_last_of_the_three_sources() {
 
     let mut slot: VecDeque<QueuedTurn> = VecDeque::new();
     slot.push_back(QueuedTurn::Other("from the human".to_string()));
-    let mut agent_reports: VecDeque<String> = VecDeque::new();
+    let mut agent_reports: VecDeque<ReportBatch> = VecDeque::new();
 
     assert_eq!(
         pick_follow_up(
@@ -174,7 +175,7 @@ fn draining_the_overflow_stages_the_turn_origin() {
     let _g = send_guard();
     crate::plugin_send::send("p", "x").expect("queued");
     let mut slot: VecDeque<QueuedTurn> = VecDeque::new();
-    let mut agent_reports: VecDeque<String> = VecDeque::new();
+    let mut agent_reports: VecDeque<ReportBatch> = VecDeque::new();
     assert_eq!(
         pick_follow_up(None, &mut slot, &mut agent_reports, &Default::default())
             .as_ref()
@@ -212,7 +213,7 @@ fn pending_follow_ups_batches_concurrent_reports() {
     reg.push_report("a2", crate::agent_registry::AgentState::Completed, "r2");
 
     let mut slot: VecDeque<QueuedTurn> = VecDeque::new();
-    let mut agent_reports: VecDeque<String> = VecDeque::new();
+    let mut agent_reports: VecDeque<ReportBatch> = VecDeque::new();
     let text = pick_follow_up_with_registry(
         None,
         &mut slot,
@@ -246,7 +247,7 @@ fn idle_pick_surfaces_a_pending_agent_report() {
     let reg = crate::agent_registry::AgentRegistry::new(&reg_cfg());
     reg.push_report("a1", crate::agent_registry::AgentState::Completed, "done");
     let mut slot: VecDeque<QueuedTurn> = VecDeque::new();
-    let mut agent_reports: VecDeque<String> = VecDeque::new();
+    let mut agent_reports: VecDeque<ReportBatch> = VecDeque::new();
     let text = pick_follow_up_with_registry(
         None,
         &mut slot,
@@ -265,7 +266,7 @@ fn streaming_send_delivers_report_as_follow_up_steer_message() {
     let reg = crate::agent_registry::AgentRegistry::new(&reg_cfg());
     reg.push_report("a1", crate::agent_registry::AgentState::Completed, "done");
     let (tx, mut rx) = mpsc::channel(8);
-    let mut agent_reports: VecDeque<String> = VecDeque::new();
+    let mut agent_reports: VecDeque<ReportBatch> = VecDeque::new();
     send_agent_reports_to_turn_with_registry(Some(&tx), &mut agent_reports, Some(&reg));
     match rx.try_recv().expect("a message was sent") {
         SteerMessage::FollowUp { text } => assert!(text.contains("[agent a1 finished")),
@@ -286,7 +287,7 @@ fn streaming_send_failure_keeps_the_report_for_the_next_idle_pick() {
     reg.push_report("a1", crate::agent_registry::AgentState::Completed, "done");
     let (tx, rx) = mpsc::channel(8);
     drop(rx); // receiver gone: the turn already ended
-    let mut agent_reports: VecDeque<String> = VecDeque::new();
+    let mut agent_reports: VecDeque<ReportBatch> = VecDeque::new();
     send_agent_reports_to_turn_with_registry(Some(&tx), &mut agent_reports, Some(&reg));
     assert_eq!(agent_reports.len(), 1, "kept, not dropped");
 
@@ -324,7 +325,7 @@ fn human_follow_up_outranks_a_pending_agent_report() {
     reg.push_report("a1", crate::agent_registry::AgentState::Completed, "done");
     let mut slot: VecDeque<QueuedTurn> = VecDeque::new();
     slot.push_back(QueuedTurn::Other("from the human".to_string()));
-    let mut agent_reports: VecDeque<String> = VecDeque::new();
+    let mut agent_reports: VecDeque<ReportBatch> = VecDeque::new();
 
     assert_eq!(
         pick_follow_up_with_registry(
@@ -1114,6 +1115,10 @@ fn tmp_dir() -> crate::ScratchPath {
     crate::ScratchPath::dir("nanopi-tui-swap-")
 }
 
+/// A swap ends the conversation of the process-wide job manager, so tests
+/// that swap or await its jobs take turns.
+static CONVERSATION: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 pub(in crate::mode::tui) fn agent_with_id(
     dir: &std::path::Path,
     session_id: &str,
@@ -1166,6 +1171,7 @@ pub(in crate::mode::tui) fn agent_with_id(
 /// `session_id` on the first object catches the transposition.
 #[tokio::test]
 async fn swap_agent_with_reason_fires_shutdown_before_start_in_order() {
+    let _turn = CONVERSATION.lock().await;
     let dir = tmp_dir();
     let transcript = dir.join("transcript.jsonl");
     let hook_script = dir.join("hook.sh");
@@ -1227,9 +1233,86 @@ async fn swap_agent_with_reason_fires_shutdown_before_start_in_order() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Start a `sleep 30` job with `on_done` on the process-wide manager.
+async fn start_awaited_job(cwd: &std::path::Path) -> String {
+    use crate::tool::Tool;
+    let ctx = crate::tool::ToolContext {
+        cwd: cwd.to_path_buf(),
+    };
+    let out = crate::tool::job::JobStartTool::new(crate::tool::job::JobManager::shared())
+        .execute(
+            serde_json::json!({"command": "sleep 30", "on_done": "x"}),
+            &ctx,
+        )
+        .await
+        .unwrap();
+    serde_json::from_str::<serde_json::Value>(&out.content).unwrap()["job"]
+        .as_str()
+        .unwrap()
+        .to_string()
+}
+
+/// A job's `on_done` belongs to the conversation that started it: after
+/// a switch the job keeps running but nothing waits for it.
+#[tokio::test]
+async fn swapping_the_conversation_voids_on_done_but_keeps_the_job() {
+    let _turn = CONVERSATION.lock().await;
+    let dir = tmp_dir();
+    let jobs = crate::tool::job::JobManager::shared();
+    let slot = Arc::new(Mutex::new(Some(agent_with_id(
+        &dir,
+        "session-A",
+        HooksConfig::default(),
+    ))));
+    for reason in ["new", "resume", "fork"] {
+        let id = start_awaited_job(&dir).await;
+        assert_eq!(jobs.awaited_running(), 1, "{reason}");
+        let incoming = agent_with_id(&dir, reason, HooksConfig::default());
+        swap_agent_with_reason(&slot, incoming, reason).await;
+        let awaited = jobs.awaited_running();
+        let running = jobs.view_of(&id).is_some_and(|v| !v.state.is_terminal());
+        jobs.request_cancel(&id);
+        assert!(running, "{reason}: the job must not be stopped");
+        assert_eq!(awaited, 0, "{reason}");
+    }
+}
+
+/// An active `/goal` is not judged while a job with `on_done` runs.
+#[tokio::test]
+async fn goal_check_waits_for_a_job_with_on_done() {
+    let _turn = CONVERSATION.lock().await;
+    let dir = tmp_dir();
+    let jobs = crate::tool::job::JobManager::shared();
+    let slot = Arc::new(Mutex::new(Some(agent_with_id(
+        &dir,
+        "session-A",
+        HooksConfig::default(),
+    ))));
+    let mut app = mkapp();
+    app.goal = Some(crate::goal::Goal::new("c".into(), 0, 1));
+    let mut term = test_term();
+    let id = start_awaited_job(&dir).await;
+
+    after_goal_turn(&mut term, &mut app, &slot, false, None)
+        .await
+        .unwrap();
+    let deferred = app.goal_eval.is_none();
+    // The same turn end is judged once nothing awaits the job.
+    jobs.end_conversation();
+    after_goal_turn(&mut term, &mut app, &slot, false, None)
+        .await
+        .unwrap();
+    let judged = app.goal_eval.is_some();
+    abort_goal_eval(&mut app);
+    jobs.request_cancel(&id);
+    assert!(deferred, "deferred while the job runs");
+    assert!(judged, "the job was what deferred it");
+}
+
 /// `--no-hooks` must still swap the agent but fire nothing.
 #[tokio::test]
 async fn swap_agent_with_reason_no_hooks_swaps_but_fires_nothing() {
+    let _turn = CONVERSATION.lock().await;
     let dir = tmp_dir();
     let transcript = dir.join("transcript.jsonl");
     let hook_script = dir.join("hook.sh");
@@ -9768,7 +9851,7 @@ fn held_pick(
     app: &App,
     now: std::time::Instant,
 ) -> Option<QueuedTurn> {
-    let mut reports: VecDeque<String> = VecDeque::new();
+    let mut reports: VecDeque<ReportBatch> = VecDeque::new();
     pick_follow_up_with_registry_held(
         None,
         slot,
@@ -9905,7 +9988,9 @@ fn reports_during_draft_deliver_each_once_in_order() {
     let hold = app.hold_unsolicited(now);
     assert!(hold);
     let mut slot: VecDeque<QueuedTurn> = VecDeque::new();
-    let mut reports: VecDeque<String> = ["report one".to_string(), "report two".to_string()].into();
+    let mut reports: VecDeque<ReportBatch> = ["report one", "report two"]
+        .map(|r| r.to_string().into())
+        .into();
     let mut got = Vec::new();
     while let Some(t) = pick_follow_up_with_registry_held(
         None,
@@ -9940,7 +10025,7 @@ fn busy_turn_with_draft_consumes_report_once_at_boundary() {
     seed_input(&mut app, "typing while it works");
     app.status = Status::Streaming;
     let (tx, mut rx) = mpsc::channel(8);
-    let mut agent_reports: VecDeque<String> = VecDeque::new();
+    let mut agent_reports: VecDeque<ReportBatch> = VecDeque::new();
     send_agent_reports_to_turn_with_registry(Some(&tx), &mut agent_reports, Some(&reg));
     match rx.try_recv().expect("sent to the turn") {
         SteerMessage::FollowUp { text } => assert!(text.contains("[agent a1 finished")),
@@ -10027,7 +10112,7 @@ fn user_sources_are_never_held() {
     app.last_edit_key_at = Some(std::time::Instant::now());
     let mut slot: VecDeque<QueuedTurn> = VecDeque::new();
     slot.push_back(QueuedTurn::Other("user line".into()));
-    let mut reports: VecDeque<String> = VecDeque::new();
+    let mut reports: VecDeque<ReportBatch> = VecDeque::new();
     let got = pick_follow_up_with_registry_held(
         None,
         &mut slot,
@@ -11405,8 +11490,8 @@ fn follow_up_sources_are_picked_in_the_documented_order_with_watch() {
     ledger.enqueue("from the ledger".into());
     let mut slot: VecDeque<QueuedTurn> = VecDeque::new();
     slot.push_back(QueuedTurn::Other("from the human".into()));
-    let mut reports: VecDeque<String> = VecDeque::new();
-    reports.push_back("outbox report".into());
+    let mut reports: VecDeque<ReportBatch> = VecDeque::new();
+    reports.push_back("outbox report".to_string().into());
     let mut watch = crate::watch::PendingNotices::default();
     watch.push(&watch_notice("wb", 2, 2));
 
@@ -11451,7 +11536,7 @@ fn typing_gate_holds_the_watch_notice_but_not_agent_reports() {
     app.watch_notices.push(&watch_notice("wb", 2, 3));
     assert_eq!(app.watch_notices.len(), 1, "coalesced: one per watch");
     let mut slot: VecDeque<QueuedTurn> = VecDeque::new();
-    let mut reports: VecDeque<String> = VecDeque::new();
+    let mut reports: VecDeque<ReportBatch> = VecDeque::new();
     let ledger = app.steer_ledger.clone();
     let hold = app.hold_unsolicited(t0);
     assert!(hold);

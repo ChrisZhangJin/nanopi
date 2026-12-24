@@ -692,7 +692,7 @@ job 结束时高亮几秒，失败显示红色，红色 `!` 会一直保留到 `
 取消（streaming 时先确认），`/jobs clean` 隐藏已结束的 job。命令标签只保存在内存里，
 经过脱敏并截断到 60 字符，不写盘，也不会给模型看。
 
-`job_start` 可带 `on_done`（最多 4000 字符），说明 job 结束后该做什么。成功、失败、超时、取消都只发一条通知，含退出状态、`on_done` 和输出末尾（最多 20 行 / 2 KB，逐行引用）；会话空闲时该通知开启新一轮。交互式 agent 没有 `job_wait`；worker 和 `-p` 随回合结束而退出，仍保留它。`/goal` 生效时，带 `on_done` 的 job 未结束前暂不评估目标。
+`job_start` 可带 `on_done`（最多 4000 字符），说明 job 结束后该做什么。成功、失败、超时、取消都只发一条通知，含退出状态、`on_done` 和输出末尾（最多 20 行 / 2 KB，逐行引用）；会话空闲时该通知开启新一轮。交互式 agent 没有 `job_wait`；worker 和 `-p` 随回合结束而退出，仍保留它。`/goal` 生效时，带 `on_done` 的 job 未结束前暂不评估目标。`/new`、`/resume`、`/import` 和 fork 会作废此前启动的 job 的 `on_done`：job 继续运行，通知只注明它是在之前的对话中启动的，不带任何指令，`/goal` 也不再等待它。
 
 **worker 逐步交付。** 每次派发都带 `goals`（各自的验收标准）和 1–12 步的计划，每步归属一个
 目标。worker 完成一步就调用 `step_done({step, summary, files?, checks?})`，nanopi 把它写成归档里的

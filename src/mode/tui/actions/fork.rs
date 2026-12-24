@@ -215,6 +215,12 @@ pub(in crate::mode::tui) async fn swap_agent_with_reason(
         outgoing.fire_session_shutdown(reason).await;
     }
     g.replace(incoming_agent);
+    // Every caller moves to another conversation, so what jobs were told
+    // to do on completion no longer applies (a fork included: it is a new
+    // session, and going back to the source does not revive it).
+    if let Some(jobs) = crate::tool::job::JobManager::shared_peeked() {
+        jobs.end_conversation();
+    }
     if let Some(incoming) = g.as_ref() {
         incoming.fire_session_start(reason).await;
     }

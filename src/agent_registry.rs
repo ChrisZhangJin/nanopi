@@ -4,6 +4,7 @@
 //! `max_live` hard cap and the `max_concurrency` semaphore, and provides
 //! [`ChildGuard`], which SIGKILLs a child's whole process group on drop.
 
+use crate::tool::job::JobNotice;
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -131,6 +132,37 @@ struct WorkerLedger {
 
 const AUTH_COOLDOWN: Duration = Duration::from_secs(600);
 
+/// One pending outbox entry.
+enum OutboxEntry {
+    Text(String),
+    Job(JobNotice),
+}
+
+/// Entries taken from the outbox together.
+pub struct ReportBatch(Vec<OutboxEntry>);
+
+#[cfg(test)]
+impl From<String> for ReportBatch {
+    fn from(text: String) -> Self {
+        Self(vec![OutboxEntry::Text(text)])
+    }
+}
+
+impl ReportBatch {
+    /// The entries as ONE blank-line-joined string.
+    pub fn text(&self) -> String {
+        let texts: Vec<String> = self
+            .0
+            .iter()
+            .map(|entry| match entry {
+                OutboxEntry::Text(text) => text.clone(),
+                OutboxEntry::Job(notice) => notice.render(),
+            })
+            .collect();
+        texts.join("\n\n")
+    }
+}
+
 /// Registry of all children spawned in this nanopi run.
 pub struct AgentRegistry {
     run_id: String,
@@ -153,7 +185,7 @@ pub struct AgentRegistry {
     /// entry is already `[agent aN finished: <state>] <capped report>`;
     /// `take_reports` joins and clears them as ONE batched string
     /// (D-06).
-    reports: Mutex<Vec<String>>,
+    reports: Mutex<Vec<OutboxEntry>>,
     /// Set once `reserve` (or `adopt_from_disk`) has scanned an existing
     /// run dir on disk to seed `counter` past any on-disk ids (CTL-06):
     /// a joining process must never mint an id that collides with one
@@ -352,7 +384,7 @@ impl AgentRegistry {
         self.background.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    fn reports_lock(&self) -> std::sync::MutexGuard<'_, Vec<String>> {
+    fn reports_lock(&self) -> std::sync::MutexGuard<'_, Vec<OutboxEntry>> {
         self.reports.lock().unwrap_or_else(|e| e.into_inner())
     }
 
@@ -673,19 +705,26 @@ impl AgentRegistry {
     /// Queue an already-formatted outbox entry (a detached `chain`'s
     /// combined result has no single agent id).
     pub fn push_entry(&self, entry: String) {
-        self.reports_lock().push(entry);
+        self.reports_lock().push(OutboxEntry::Text(entry));
+    }
+
+    /// Queue a finished job's notice; it is worded when taken.
+    pub fn push_job_notice(&self, notice: JobNotice) {
+        self.reports_lock().push(OutboxEntry::Job(notice));
     }
 
     /// Drain every pending report as ONE blank-line-joined string
     /// (D-06 batching). `None` when nothing is pending.
     pub fn take_reports(&self) -> Option<String> {
+        self.take_batch().map(|batch| batch.text())
+    }
+
+    /// [`take_reports`](Self::take_reports) for a caller that may have to
+    /// hold the batch back: it is worded only when [`ReportBatch::text`]
+    /// is called.
+    pub fn take_batch(&self) -> Option<ReportBatch> {
         let mut reports = self.reports_lock();
-        if reports.is_empty() {
-            return None;
-        }
-        let joined = reports.join("\n\n");
-        reports.clear();
-        Some(joined)
+        (!reports.is_empty()).then(|| ReportBatch(std::mem::take(&mut *reports)))
     }
 
     pub fn has_pending_reports(&self) -> bool {

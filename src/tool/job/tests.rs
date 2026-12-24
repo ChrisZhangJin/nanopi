@@ -36,7 +36,7 @@ impl Harness {
             "a1",
             limits,
             timeline.clone(),
-            Arc::new(move |text: String| lock(&sink).push(text)),
+            Arc::new(move |notice: JobNotice| lock(&sink).push(notice.render())),
         ));
         Self {
             jobs: Some(manager),
@@ -500,7 +500,7 @@ async fn finish_notifies_before_the_session_counter_drops() {
         "a1".into(),
         Limits::default(),
         TimelineWriter::default(),
-        Arc::new(move |_text: String| lock(&sink).push(probe.load(Ordering::Acquire))),
+        Arc::new(move |_: JobNotice| lock(&sink).push(probe.load(Ordering::Acquire))),
         running.clone(),
     ));
     let cwd = crate::ScratchPath::dir("nanopi-job-order-");
@@ -1133,4 +1133,74 @@ async fn interactive_job_start_never_names_job_wait() {
         .description
         .contains("job_wait"));
     assert!(h.start("true").await.text.contains("job_wait"));
+}
+
+/// Notices are worded when taken from the outbox, so one queued (or held
+/// back after a failed steer) before a conversation switch loses its
+/// `on_done`; other outbox entries are untouched.
+#[tokio::test]
+async fn an_earlier_conversations_notice_carries_no_on_done() {
+    let outbox = Arc::new(crate::agent_registry::AgentRegistry::new(
+        &crate::config::AgentConfig::default(),
+    ));
+    let sink = outbox.clone();
+    let manager = Arc::new(JobManager::with(
+        "a1".into(),
+        Limits::default(),
+        TimelineWriter::default(),
+        Arc::new(move |notice: JobNotice| sink.push_job_notice(notice)),
+        Arc::new(AtomicUsize::new(0)),
+    ));
+    let cwd = crate::ScratchPath::dir("nanopi-job-convo-");
+    let ctx = ToolContext {
+        cwd: cwd.to_path_buf(),
+    };
+    let tool = JobStartTool::new(manager.clone());
+    let finished = |command: &'static str| {
+        let (tool, ctx, manager) = (&tool, &ctx, &manager);
+        async move {
+            let out = tool
+                .execute(json!({"command": command, "on_done": "DEPLOY"}), ctx)
+                .await
+                .unwrap();
+            let id = job_id(&parse(out));
+            while manager.session_running.load(Ordering::Acquire) > 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            id
+        }
+    };
+
+    finished("echo same").await;
+    let same = outbox.take_reports().unwrap();
+    assert!(
+        same.contains("(your instruction from job_start): DEPLOY"),
+        "{same}"
+    );
+
+    finished("echo queued").await;
+    outbox.push_entry("[agent a1 finished: completed] report".into());
+    let held = outbox.take_batch().unwrap();
+    finished("echo later").await;
+    manager.end_conversation();
+
+    for text in [held.text(), outbox.take_reports().unwrap()] {
+        assert!(
+            !text.contains("DEPLOY") && !text.contains("on_done"),
+            "{text}"
+        );
+        assert!(text.contains("earlier conversation"), "{text}");
+        assert!(
+            text.contains("exited 0 after") && text.contains("\n| "),
+            "{text}"
+        );
+    }
+    assert!(held
+        .text()
+        .ends_with("\n\n[agent a1 finished: completed] report"));
+    assert!(outbox.take_reports().is_none(), "delivered once");
+
+    // A job of the new conversation is unaffected.
+    finished("true").await;
+    assert!(outbox.take_reports().unwrap().contains("DEPLOY"));
 }

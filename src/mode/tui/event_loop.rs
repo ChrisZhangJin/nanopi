@@ -46,7 +46,7 @@ pub(super) async fn run_app(
     // live turn — kept here rather than dropped so the next idle pick
     // still finds them. Checked before a fresh `take_reports()` so an
     // earlier failed send is not overtaken by a later one.
-    let mut agent_report_slot: std::collections::VecDeque<String> =
+    let mut agent_report_slot: std::collections::VecDeque<crate::agent_registry::ReportBatch> =
         std::collections::VecDeque::new();
     let mut turn_task: Option<tokio::task::JoinHandle<Result<String, String>>> = None;
     let mut cancel: Option<CancellationToken> = None;
