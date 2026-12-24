@@ -95,15 +95,14 @@ fn had_provider_failure(dir: &Path) -> bool {
     let Ok(text) = std::fs::read_to_string(dir.join("events.jsonl")) else {
         return false;
     };
-    text.lines().any(|l| {
-        serde_json::from_str::<serde_json::Value>(l)
-            .ok()
-            .and_then(|v| {
-                v.get("kind")
-                    .and_then(|k| k.as_str())
-                    .map(|k| k == "provider_failure")
-            })
-            .unwrap_or(false)
+    text.lines().fold(false, |fault, l| {
+        let event = serde_json::from_str::<serde_json::Value>(l).ok();
+        match event.as_ref().and_then(|v| v["kind"].as_str()) {
+            Some("provider_failure") => true,
+            // Failures before a model transfer belong to the old model.
+            Some("transfer") => false,
+            _ => fault,
+        }
     })
 }
 

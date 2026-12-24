@@ -77,6 +77,7 @@ pub(super) fn classify(action: &KeyAction) -> TurnClass {
         | JobsCancelDeclined
         | OpenAgentsPicker
         | ContinueAgent { .. }
+        | TransferAgent { .. }
         | MergeAgent(_)
         | ResolveAgent(_)
         | StopAgents(_)

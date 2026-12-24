@@ -339,7 +339,10 @@ Workflow:
          confirmation to reread the brief before continuing, \
          `stop_agent` if the direction changes enough that continuing \
          would waste work, and `send_message` again to continue a \
-         finished agent under its same id. When you receive a `step_overdue` \
+         finished agent under its same id. Use `agent_transfer` to move an \
+         agent to another model with its context when its model is not \
+         capable enough, its account is out of credit or its network is too \
+         slow. When you receive a `step_overdue` \
          warning (one plan step ran past its 30-minute limit, so it was not \
          split finely enough): immediately `stop_agent` it, review its submitted \
          steps, its report and the half-finished work in the tree, rewrite the \

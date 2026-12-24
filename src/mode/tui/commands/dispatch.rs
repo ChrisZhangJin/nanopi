@@ -1,6 +1,33 @@
 use crate::mode::theme::SECTION;
 use crate::mode::tui::*;
 
+/// `/agents transfer`: the user's side of `agent_transfer`.
+pub(in crate::mode::tui) fn transfer_agent(
+    query: &str,
+    model: Option<&str>,
+    cwd: &std::path::Path,
+) -> (String, Color) {
+    let Some(reg) = crate::agent_registry::global() else {
+        return ("no agent registry in this session".into(), Color::Yellow);
+    };
+    let rows = agent_detail::collect_rows(&reg.snapshot(), std::time::Instant::now());
+    let id = match agent_detail::resolve_agent(query, &rows) {
+        Ok(id) => id,
+        Err(e) => return (e, Color::Yellow),
+    };
+    use crate::tool::agent::{transfer_agent, TransferReason};
+    match transfer_agent(&reg, &id, TransferReason::Other, model, None, cwd) {
+        Ok(t) => (
+            format!(
+                "⇄ {id}: moving from {} to {}; it keeps its context",
+                t.from, t.to
+            ),
+            Color::Cyan,
+        ),
+        Err(e) => (e, Color::Yellow),
+    }
+}
+
 /// `/agents continue`: resolve the agent among this run's, then deliver
 /// the message the way the `send_message` tool does: a running agent
 /// gets it in its brief, an ended one is continued with its context. The
@@ -473,6 +500,7 @@ pub(in crate::mode::tui) fn dispatch_slash(cmd: SlashCmd, arg: String) -> KeyAct
             Ok(AgentsCmd::Continue { query, message }) => {
                 KeyAction::ContinueAgent { query, message }
             }
+            Ok(AgentsCmd::Transfer { query, model }) => KeyAction::TransferAgent { query, model },
             Ok(AgentsCmd::Merge(q)) => KeyAction::MergeAgent(q),
             Ok(AgentsCmd::Resolve(q)) => KeyAction::ResolveAgent(q),
             Ok(AgentsCmd::ClosePanel) => KeyAction::CloseAgentPanel,

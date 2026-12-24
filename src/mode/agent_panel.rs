@@ -831,6 +831,9 @@ fn routing_lines(dir: &Path, content: Option<&str>) -> Vec<CardLine> {
         .any(|v| v.is_some())
         || estimate.is_some()
         || evidence.is_some();
+    for t in crate::tool::agent::transfer_records(dir) {
+        out.push(body(format!("  Transferred: {}", t.summary())));
+    }
     if !any_route && model.is_none() && account.is_none() {
         out.push(dim("  not recorded"));
         return out;

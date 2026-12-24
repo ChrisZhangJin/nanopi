@@ -784,6 +784,7 @@ fn standard_with_control_specs_byte_identical_to_baseline() {
                 | "forget"
                 | "pause_agent"
                 | "resume_agent"
+                | "agent_transfer"
                 | "session_recall"
         )
     });
@@ -803,6 +804,7 @@ fn orchestrator_registry_is_dispatch_plus_scouting_tools() {
         r.names(),
         vec![
             "agent",
+            "agent_transfer",
             "bash",
             "find",
             "forget",
@@ -827,7 +829,7 @@ fn orchestrator_registry_is_dispatch_plus_scouting_tools() {
     for t in ["write", "edit", "apply_patch"] {
         assert!(r.get(t).is_none(), "orchestrator must not have `{t}`");
     }
-    assert_eq!(r.all_specs().len(), 20);
+    assert_eq!(r.all_specs().len(), 21);
 }
 
 /// No registry offers `review_agent` (the retired background task

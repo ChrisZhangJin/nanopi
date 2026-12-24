@@ -728,7 +728,7 @@ impl ToolRegistry {
 
     /// `standard()` plus the main-process-only agent control tools
     /// (CTL-02/03/04/06): `list_agents`, `stop_agent`, `send_message`,
-    /// `pause_agent` and `resume_agent`. Finished agents are not rated:
+    /// `pause_agent`, `resume_agent` and `agent_transfer`. Finished agents are not rated:
     /// nothing runs a background review, and no tool exposes one.
     /// Never used to build a child's registry (T-04-06) — children are
     /// always built from `standard()`/`standard_with_allowlist()`.
@@ -739,6 +739,7 @@ impl ToolRegistry {
         r.register(Arc::new(agent_ctl::SendMessageTool::new()));
         r.register(Arc::new(agent_ctl::PauseAgentTool::new()));
         r.register(Arc::new(agent_ctl::ResumeAgentTool::new()));
+        r.register(Arc::new(agent_ctl::TransferAgentTool::new()));
         // Memory writes: main session only, never a child.
         r.register(Arc::new(crate::memory::RememberTool));
         r.register(Arc::new(crate::memory::ForgetTool));
@@ -756,7 +757,7 @@ impl ToolRegistry {
     /// is its own closed list. Plugin and MCP tools never enter it.
     ///
     /// Registers exactly: the dispatch and control tools (`agent`, `list_agents`,
-    /// `stop_agent`, `send_message`, `pause_agent`, `resume_agent`) plus `read`, `grep`,
+    /// `stop_agent`, `send_message`, `pause_agent`, `resume_agent`, `agent_transfer`) plus `read`, `grep`,
     /// `find`, `ls` and `bash`, plus the memory tools `memory_search`,
     /// `remember` and `forget` (docs/memory-design.md), plus the read-only
     /// `session_recall` over its own session history. The orchestrator
@@ -779,6 +780,7 @@ impl ToolRegistry {
         r.register(Arc::new(agent_ctl::SendMessageTool::new()));
         r.register(Arc::new(agent_ctl::PauseAgentTool::new()));
         r.register(Arc::new(agent_ctl::ResumeAgentTool::new()));
+        r.register(Arc::new(agent_ctl::TransferAgentTool::new()));
         r.register(Arc::new(read::ReadTool));
         r.register(Arc::new(grep::GrepTool));
         r.register(Arc::new(find::FindTool));

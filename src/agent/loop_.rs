@@ -57,6 +57,7 @@ mod iterate;
 mod prompt;
 #[path = "loop_/session.rs"]
 mod session_impl;
+pub(crate) use session_impl::transcript_needs;
 mod stream;
 mod tools;
 mod turn;

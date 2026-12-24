@@ -75,7 +75,7 @@ impl ProviderState {
                 }
                 // Same-route restart: the streak carries over.
                 Kind::Resume => {}
-                Kind::Recovered | Kind::AttemptStart => state = None,
+                Kind::Recovered | Kind::AttemptStart | Kind::Transfer => state = None,
             }
         }
         let s = state?;

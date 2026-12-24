@@ -457,6 +457,7 @@ pub(super) fn argument_candidates_cached(
             ("close-panel", "Close the agent panel"),
             ("stop", "Stop an agent or all agents"),
             ("continue", "Continue an agent"),
+            ("transfer", "Move an agent to another model: transfer <id> [model]"),
             ("merge", "Retry an agent worktree merge"),
             ("resolve", "Resolve an agent merge conflict"),
             ("clean", "Clean agent archives"),

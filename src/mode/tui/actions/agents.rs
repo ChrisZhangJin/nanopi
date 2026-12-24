@@ -97,6 +97,13 @@ pub(in crate::mode::tui) async fn agent_commands(
                 )?;
             }
         }
+        KeyAction::TransferAgent { query, model } => {
+            let (text, colour) = transfer_agent(&query, model.as_deref(), &app.cwd);
+            insert_line(
+                term,
+                Line::from(Span::styled(text, Style::default().fg(colour))),
+            )?;
+        }
         KeyAction::MergeAgent(query) => {
             let (text, colour) = merge_or_resolve_agent(&query, false);
             insert_line(

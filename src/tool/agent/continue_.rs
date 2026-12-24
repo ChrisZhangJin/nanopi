@@ -231,6 +231,7 @@ pub(crate) fn prepare_continue(
         l,
         id,
         dir,
+        None,
         #[cfg(unix)]
         crate::mcp::ipc::global(),
     )
@@ -240,6 +241,7 @@ pub(super) fn prepare_continue_with_channel(
     l: &Launcher,
     id: &str,
     dir: &Path,
+    transfer: Option<&Target>,
     #[cfg(unix)] server: Option<Arc<crate::mcp::ipc::IpcServer>>,
 ) -> Result<PreparedRun, String> {
     let error = |why: &str| format!("Cannot continue agent {id}: {why}");
@@ -317,7 +319,10 @@ pub(super) fn prepare_continue_with_channel(
         .as_ref()
         .ok_or_else(|| error("no active worker endpoint"))?;
     let restriction = crate::config::project_worker_pool(original)?;
-    let endpoint = if let Some(routing) = &l.spec.routing {
+    let endpoint = if let Some(target) = transfer {
+        // Already chosen and gated; the recorded route need not be usable.
+        target.endpoint.clone()
+    } else if let Some(routing) = &l.spec.routing {
         routing
             .resume(parent, account, model, restriction.as_ref(), |k| {
                 std::env::var(k).ok()
@@ -333,7 +338,11 @@ pub(super) fn prepare_continue_with_channel(
     } else {
         return Err(error("original account/model is not the active endpoint"));
     };
-    if let Some(block) = worker_block(&l.registry, &l.spec, account, model) {
+    let blocked = match transfer {
+        None => worker_block(&l.registry, &l.spec, account, model),
+        Some(_) => None,
+    };
+    if let Some(block) = blocked {
         // A short provider cooldown is waited out by `run_body`.
         if short_cooldown(&l.registry, &l.spec, account, model).is_none() {
             return Err(error(&format!("original route blocked: {block}")));
@@ -394,14 +403,24 @@ pub(super) fn prepare_continue_with_channel(
     // the brief. Refuse a moved endpoint even if its account id was reused.
     match std::fs::symlink_metadata(&transcript) {
         Ok(meta) if meta.is_file() && meta.len() > 0 => {
-            let (header, entries) =
-                read_attempt(&transcript).map_err(|_| error("invalid original transcript"))?;
-            if header.model != model
-                || header.base_url != endpoint.base_url
-                || header.cwd != child_cwd
-                || entries
-                    .iter()
-                    .any(|e| matches!(e, crate::session::SessionEntry::ModelChange { .. }))
+            let (header, entries) = if transfer.is_some() {
+                read_transcript(&transcript)
+            } else {
+                read_attempt(&transcript)
+            }
+            .map_err(|_| error("invalid original transcript"))?;
+            let base_url = match transfer {
+                Some(_) => old_base_url(l, account, model),
+                None => Some(endpoint.base_url.clone()),
+            };
+            if header.cwd != child_cwd
+                || !route_explained(
+                    &transfer_records(dir),
+                    &header,
+                    &entries,
+                    model,
+                    base_url.as_deref(),
+                )
             {
                 return Err(error(
                     "original transcript endpoint or cwd does not match the authorized route",
@@ -431,21 +450,28 @@ pub(super) fn prepare_continue_with_channel(
         fallbacks: Vec::new(),
         attempt: 1,
     };
-    let remaining = l.registry.remaining_tokens(&l.spec.budget, account, model);
+    let remaining =
+        l.registry
+            .remaining_tokens(&l.spec.budget, &endpoint.account_id, &endpoint.model);
     let command = plan.command(&endpoint, dir, child_cwd, id, remaining);
-    let round = l.spec.fast_round_check().and_then(|check| {
-        let repo = worktree
-            .as_ref()
-            .map(|wt| wt.repo_root.clone())
-            .or_else(|| crate::worktree::detect(original))?;
-        let lease =
-            crate::tool::fast_rounds::Lease::begin(&repo, check, Some(&l.registry).cloned());
-        Some(if worktree.is_none() && tools_can_write(&plan.tools) {
-            lease.watch_tree(dir)
-        } else {
-            lease
-        })
-    });
+    let live = transfer.is_some_and(|t| t.live);
+    let round = l
+        .spec
+        .fast_round_check()
+        .filter(|_| !live)
+        .and_then(|check| {
+            let repo = worktree
+                .as_ref()
+                .map(|wt| wt.repo_root.clone())
+                .or_else(|| crate::worktree::detect(original))?;
+            let lease =
+                crate::tool::fast_rounds::Lease::begin(&repo, check, Some(&l.registry).cloned());
+            Some(if worktree.is_none() && tools_can_write(&plan.tools) {
+                lease.watch_tree(dir)
+            } else {
+                lease
+            })
+        });
     Ok(PreparedRun {
         id: id.to_string(),
         dir: dir.to_path_buf(),

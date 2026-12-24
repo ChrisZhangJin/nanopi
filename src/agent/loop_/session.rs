@@ -173,6 +173,25 @@ pub(super) fn replay_session(entries: &[(u64, SessionEntry)]) -> (Context, Vec<O
     (context, lines)
 }
 
+/// Rough size of a transcript as the next model will read it (tokens), and
+/// whether it carries images.
+pub(crate) fn transcript_needs(entries: &[session::SessionEntry]) -> (u64, bool) {
+    let numbered: Vec<_> = (2u64..).zip(entries.iter().cloned()).collect();
+    let (context, _) = replay_session(&numbered);
+    let images = context
+        .messages
+        .iter()
+        .map(|m| match m {
+            ContextMessage::Tool { images, .. } => images.len() as u64,
+            _ => 0,
+        })
+        .sum::<u64>();
+    (
+        (context.estimate_chars() as u64).div_ceil(4) + images * 1_600,
+        images > 0,
+    )
+}
+
 fn replace_head(context: &mut Context, lines: &mut Vec<Option<u64>>, cut: usize, summary: String) {
     use crate::agent::context::ContentBlock;
     context.messages.splice(

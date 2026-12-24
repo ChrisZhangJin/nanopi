@@ -4003,6 +4003,7 @@ fn agents_argument_completion_and_tab_do_not_dispatch() {
             "close-panel",
             "stop",
             "continue",
+            "transfer",
             "merge",
             "resolve",
             "clean"

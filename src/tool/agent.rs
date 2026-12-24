@@ -59,10 +59,12 @@ mod process;
 mod rotate;
 mod routing;
 mod run;
+mod transfer;
 mod worktree;
 
 use self::{
-    child_env::*, continue_::*, dispatch::*, parse::*, process::*, routing::*, run::*, worktree::*,
+    child_env::*, continue_::*, dispatch::*, parse::*, process::*, routing::*, run::*, transfer::*,
+    worktree::*,
 };
 
 pub use self::child_env::{build_child_args, build_child_env, child_env_removals};
@@ -75,6 +77,12 @@ pub(crate) use self::rotate::RotationPool;
 pub(crate) use self::routing::retry_in_secs_for_test;
 pub(crate) use self::routing::{block_replay, replay_read_only, PreparedRun};
 pub use self::run::run_single;
+pub(crate) use self::transfer::Switch;
+pub(crate) use self::transfer::{
+    transfer_agent, transfer_records, PendingTransfer, TransferReason, MAX_TRANSFERS,
+};
+pub(crate) const BACKGROUND_NOTE_TRANSFER: &str =
+    "Its report arrives when it finishes. Do not wait or poll.";
 pub(crate) use self::run::{cancelled_call_note, run_body, spawn_background};
 pub(crate) use self::worktree::{check_mergeable, merge_agent_now, resolve_agent_conflict};
 

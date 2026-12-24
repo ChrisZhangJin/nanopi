@@ -353,6 +353,7 @@ pub(crate) const CONTROL_TOOLS: &[&str] = &[
     "list_agents",
     "pause_agent",
     "resume_agent",
+    "agent_transfer",
 ];
 
 /// Canonicalize and validate an inline `tools` override before spawn

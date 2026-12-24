@@ -3,7 +3,7 @@ use crate::mode::tui::*;
 /// `/agents` usage line, shown on any bad/missing argument (T-02-19:
 /// strict parse, anything unrecognized deletes and stops nothing).
 pub(in crate::mode::tui) const AGENTS_USAGE: &str = "Usage: /agents | /agents <id> | \
-/agents list | /agents close-panel | /agents stop <id|name-prefix|all> | /agents continue <id|name> [message] | \
+/agents list | /agents close-panel | /agents stop <id|name-prefix|all> | /agents continue <id|name> [message] | /agents transfer <id> [model] | \
 /agents merge <id|name> | /agents resolve <id|name> | /agents clean [--older <days> | --keep <n>]";
 
 /// `/sessions` usage line, shown on any bad argument (strict parse:
@@ -96,6 +96,11 @@ pub(in crate::mode::tui) enum AgentsCmd {
     /// `/agents close`, the pre-rename spelling (hidden: not in the usage
     /// line or the palette). Closes the panel and says what it was renamed to.
     CloseLegacy,
+    /// `/agents transfer <agent> [model]`: move an agent to another model.
+    Transfer {
+        query: String,
+        model: Option<String>,
+    },
     /// `/agents continue <agent> [message]`: continue an agent that ended
     /// (a limit, a failure, done) with its context, or add the message
     /// to the brief of one still running.
@@ -140,6 +145,13 @@ pub(in crate::mode::tui) fn parse_agents_args(arg: &str) -> Result<AgentsCmd, St
                     message: (!message.trim().is_empty()).then_some(message),
                 })
             }
+        },
+        Some("transfer") => match (parts.next(), parts.next(), parts.next()) {
+            (Some(query), model, None) => Ok(AgentsCmd::Transfer {
+                query: query.to_string(),
+                model: model.map(str::to_string),
+            }),
+            _ => Err(AGENTS_USAGE.to_string()),
         },
         Some(sub @ ("merge" | "resolve")) => match (parts.next(), parts.next()) {
             (Some(q), None) if sub == "merge" => Ok(AgentsCmd::Merge(q.to_string())),

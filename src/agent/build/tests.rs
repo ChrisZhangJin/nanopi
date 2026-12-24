@@ -36,6 +36,7 @@ fn default_prompt_byte_identical_to_v0_12_baseline() {
                         | "forget"
                         | "pause_agent"
                         | "resume_agent"
+                        | "agent_transfer"
                         | "session_recall"
                         | "job_start"
                         | "job_output"

@@ -538,6 +538,14 @@ pub(super) async fn attempt_loop(
         // with attempt 1's `proc_exit`, span ids or clock shift.
         let child = crate::agent::worker_timeline::Id::random();
         sg.child = child;
+        // A transfer that arrived while no process was running.
+        if let Some(pending) = reg.take_transfer(id) {
+            if hand_over(reg, id, dir, pending, endpoint, plan, notes) {
+                (switched, retried, resuming) = (true, true, false);
+                auto_continues = 0;
+                last_failure = None;
+            }
+        }
         let account_limit = endpoint.as_ref().and_then(|ep| {
             policy
                 .account_limits
@@ -556,6 +564,10 @@ pub(super) async fn attempt_loop(
                 failed_output("worker registry is shutting down", ""),
                 auto_continues,
             );
+        }
+        if reg.pending_transfer_kill(id).is_some() {
+            drop(permits);
+            continue;
         }
         let mut remaining = None;
         if let Some(ep) = endpoint.as_ref() {
@@ -703,7 +715,7 @@ pub(super) async fn attempt_loop(
         let startup_from = crate::agent::worker_timeline::mono_now();
         sg.clock.start(WorkerPhase::Execution);
         let startup_writer = timeline.clone();
-        let mut out = spawn_and_collect_with(cmd, timeout, |pid| {
+        let spawned = spawn_and_collect_with(cmd, timeout, |pid| {
             reg.set_pid(&id, pid);
             grant.bind(pid);
             startup_writer.complete_span(
@@ -714,8 +726,15 @@ pub(super) async fn attempt_loop(
                 crate::agent::worker_timeline::Outcome::Ok,
                 Default::default(),
             );
-        })
-        .await;
+        });
+        // Dropping the collect future kills the worker's process group.
+        let mut out = tokio::select! {
+            biased;
+            out = spawned => out,
+            _ = transfer_signal(reg, id, true) => {
+                failed_output("worker stopped for a model transfer", "")
+            }
+        };
         crate::tool::agent_ctl::clear_pause_control(reg, &id, &dir);
         sg.clock.stop();
         drop(grant);
@@ -784,6 +803,20 @@ pub(super) async fn attempt_loop(
         // Publish usage/circuit state before waking any queued child.
         drop(permits);
         resuming = false;
+        // The handover: this attempt is not a result, whatever it returned,
+        // unless the worker finished first.
+        if let Some(pending) = reg.take_transfer(id) {
+            if out_status(&out).is_some_and(status_is_success) {
+                let _ = pending
+                    .done
+                    .send(Err("the agent finished before the handover".into()));
+            } else if hand_over(reg, id, dir, pending, endpoint, plan, notes) {
+                (switched, retried) = (true, true);
+                auto_continues = 0;
+                last_failure = None;
+                continue;
+            }
+        }
         if let (Some(plan), Some(ep)) = (plan.as_mut(), endpoint.as_ref()) {
             if transient(kind)
                 && auto_continues < MAX_AUTO_CONTINUES
@@ -862,7 +895,7 @@ pub(super) async fn attempt_loop(
                 // Timeline: the continuation cooldown (design §1.2,
                 // `retry_wait` in the supervisor's scope). It carries the
                 // continuation it leads to, so the strip shows the real count.
-                cooldown_wait(
+                let wait = cooldown_wait(
                     timeline,
                     crate::agent::worker_timeline::Ids {
                         cont: Some(auto_continues),
@@ -870,8 +903,11 @@ pub(super) async fn attempt_loop(
                     }
                     .with_dispatch(dispatch),
                     secs,
-                )
-                .await;
+                );
+                tokio::select! {
+                    _ = wait => {}
+                    _ = transfer_signal(reg, id, false) => {}
+                }
                 if reg.is_closed() {
                     return (
                         failed_output("worker registry is shutting down", ""),
@@ -1045,6 +1081,9 @@ pub(super) async fn finalize_run(
         );
     }
 
+    let hint = failed_error_kind(&out)
+        .zip(endpoint.as_ref())
+        .and_then(|(kind, ep)| transfer_hint(id, dir, kind, ep));
     let status = out_status(&out).unwrap_or("failed").to_string();
     let state = match status.as_str() {
         "completed" => AgentState::Completed,
@@ -1059,6 +1098,15 @@ pub(super) async fn finalize_run(
         String::new()
     };
     ensure_report(&dir, &id, state, &error_text);
+    if let Some(hint) = hint {
+        let path = dir.join("report.md");
+        if let Ok(text) = std::fs::read_to_string(&path) {
+            if let Err(e) = write_private(&path, &format!("{text}\n\n{hint}\n")) {
+                crate::note!("nanopi: debug: cannot add the transfer hint: {e}");
+            }
+        }
+        notes.push(hint);
+    }
     // ISO-02: finish the worktree (commit/remove/merge/conflict) for
     // every terminal state, including failed/limit_reached — partial
     // work is never discarded. Blocking (shells out to `git`), so it

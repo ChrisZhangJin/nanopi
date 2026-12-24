@@ -1,5 +1,6 @@
 //! Main-process-only agent control tools (CTL-02/03/04/06):
-//! `list_agents`, `stop_agent`, `send_message`, `pause_agent`, `resume_agent`.
+//! `list_agents`, `stop_agent`, `send_message`, `pause_agent`, `resume_agent`,
+//! `agent_transfer`.
 //!
 //! These never ship to a child (T-04-06): they are registered only on
 //! the top-level registry (`ToolRegistry::standard_with_control`), not
@@ -128,6 +129,13 @@ fn describe_entry(
     }
     if let Some(b) = branch {
         entry["branch"] = json!(b);
+    }
+    let transfers = agent::transfer_records(dir);
+    if !transfers.is_empty() {
+        entry["transfers"] = json!(transfers
+            .iter()
+            .map(|t| format!("{} at {}", t.summary(), t.at))
+            .collect::<Vec<_>>());
     }
     entry
 }
@@ -381,6 +389,101 @@ pub fn deliver_message(
     ok_json(json!({ "id": id, "delivered": "continuing" }))
 }
 
+/// How long `agent_transfer` waits to report the handover.
+const HANDOVER_REPORT_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// `agent_transfer`: move an agent to another model with its context.
+#[derive(Default)]
+pub struct TransferAgentTool {
+    registry: Option<Arc<AgentRegistry>>,
+    fallback: OnceLock<Arc<AgentRegistry>>,
+}
+
+impl TransferAgentTool {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Test/embedding constructor bound to an explicit registry.
+    pub fn with_registry(reg: Arc<AgentRegistry>) -> Self {
+        Self {
+            registry: Some(reg),
+            fallback: OnceLock::new(),
+        }
+    }
+}
+
+#[async_trait]
+impl Tool for TransferAgentTool {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "agent_transfer".into(),
+            description: format!(
+                "Move a running or ended agent to another model in the worker pool, keeping its \
+                 id, transcript, steps, tools and worktree. Use it when the model is not capable \
+                 enough, its account is out of credit, or its network is too slow. The new model \
+                 re-reads the whole context without the old cache. At most {} transfers per \
+                 agent.",
+                agent::MAX_TRANSFERS
+            ),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "id": {"type": "string", "description": "agent id (e.g. \"a1\")."},
+                    "reason": {"type": "string", "enum": agent::TransferReason::NAMES,
+                        "description": "why it is moved; billing also leaves the account, and only capability counts against the old model."},
+                    "model": {"type": "string", "description": "target model from the worker pool; omit to pick the best scored one."},
+                    "message": {"type": "string", "description": "extra instruction for the new model."}
+                },
+                "required": ["id", "reason"]
+            }),
+        }
+    }
+
+    async fn execute(&self, args: Value, ctx: &ToolContext) -> Result<ToolOutput, ToolError> {
+        let id = required_str(&args, "id")?;
+        let Some(reason) = agent::TransferReason::parse(required_str(&args, "reason")?) else {
+            return Ok(in_band_error(format!(
+                "reason must be one of: {}",
+                agent::TransferReason::NAMES.join(", ")
+            )));
+        };
+        let reg = registry_for(&self.registry, &self.fallback);
+        let model = opt_str(&args, "model").filter(|m| !m.trim().is_empty());
+        let started = match agent::transfer_agent(
+            &reg,
+            id,
+            reason,
+            model,
+            opt_str(&args, "message"),
+            &ctx.cwd,
+        ) {
+            Ok(started) => started,
+            Err(e) => return Ok(in_band_error(e)),
+        };
+        let state = match started.done {
+            None => "continuing",
+            Some(done) => match tokio::time::timeout(HANDOVER_REPORT_WAIT, done).await {
+                Ok(Ok(Ok(()))) => "transferred",
+                Ok(Ok(Err(e))) => return Ok(in_band_error(format!("agent {id}: {e}"))),
+                Ok(Err(_)) => {
+                    return Ok(in_band_error(format!(
+                        "agent {id} ended or was stopped before the handover"
+                    )))
+                }
+                Err(_) => "pending",
+            },
+        };
+        Ok(ok_json(json!({
+            "id": id,
+            "state": state,
+            "from": started.from,
+            "to": started.to,
+            "note": agent::BACKGROUND_NOTE_TRANSFER,
+        })))
+    }
+}
+
 /// Serialize pause/resume transitions within the supervisor. The worker
 /// acknowledges only at a checkpoint, independently of this lock.
 static PAUSE_CONTROL: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -399,6 +502,29 @@ fn pause_state(dir: &Path) -> std::io::Result<&'static str> {
 pub(crate) fn clear_pause_control(reg: &AgentRegistry, id: &str, dir: &Path) {
     let _guard = PAUSE_CONTROL.lock().unwrap_or_else(|e| e.into_inner());
     reg.clear_pid(id);
+    remove_pause_markers(dir);
+}
+
+/// Request a pause without reporting on it (a model transfer's first step).
+pub(crate) fn request_pause(dir: &Path) {
+    let _guard = PAUSE_CONTROL.lock().unwrap_or_else(|e| e.into_inner());
+    if let Err(e) = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(dir.join("pause.request"))
+    {
+        if e.kind() != std::io::ErrorKind::AlreadyExists {
+            crate::note!("nanopi: cannot request worker pause: {e}");
+        }
+    }
+}
+
+pub(crate) fn clear_pause_markers(dir: &Path) {
+    let _guard = PAUSE_CONTROL.lock().unwrap_or_else(|e| e.into_inner());
+    remove_pause_markers(dir);
+}
+
+fn remove_pause_markers(dir: &Path) {
     for file in ["pause.request", "pause.ack"] {
         if let Err(e) = std::fs::remove_file(dir.join(file)) {
             if e.kind() != std::io::ErrorKind::NotFound {

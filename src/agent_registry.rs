@@ -16,6 +16,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::archive;
 use crate::config::{AgentConfig, BudgetSection};
+use crate::tool::agent::{PendingTransfer, Switch};
 use crate::worker_routing::RouteRecord;
 
 /// Lifecycle state of a tracked child.
@@ -137,6 +138,9 @@ pub struct AgentRegistry {
     entries: Mutex<Vec<AgentEntry>>,
     route_notices: Mutex<Option<mpsc::UnboundedSender<WorkerRouteNotice>>>,
     original_worktrees: Mutex<HashMap<String, Option<crate::worktree::Worktree>>>,
+    /// Model transfers waiting for the agent's dispatch task.
+    transfers: Mutex<HashMap<String, PendingTransfer>>,
+    transfer_seq: AtomicU64,
     max_live: usize,
     semaphore: Arc<Semaphore>,
     account_semaphores: Mutex<HashMap<String, Arc<Semaphore>>>,
@@ -302,6 +306,8 @@ impl AgentRegistry {
             counter: AtomicU64::new(0),
             entries: Mutex::new(Vec::new()),
             original_worktrees: Mutex::new(HashMap::new()),
+            transfers: Default::default(),
+            transfer_seq: AtomicU64::new(0),
             route_notices: Mutex::new(None),
             max_live: cfg.max_live,
             semaphore: Arc::new(Semaphore::new(cfg.max_concurrency.max(1))),
@@ -434,7 +440,57 @@ impl AgentRegistry {
         }
     }
 
+    fn transfers_lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, PendingTransfer>> {
+        self.transfers.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Queue a transfer for a live agent; one at a time.
+    pub(crate) fn offer_transfer(
+        &self,
+        id: &str,
+        switch: Switch,
+        done: tokio::sync::oneshot::Sender<Result<(), String>>,
+    ) -> Result<u64, String> {
+        // The entry lock is held so the agent cannot end in between.
+        let entries = self.lock();
+        if !entries.iter().any(|e| e.id == id && !e.state.is_terminal()) {
+            return Err("it just ended; transfer it again".into());
+        }
+        let mut transfers = self.transfers_lock();
+        if transfers.contains_key(id) {
+            return Err("another transfer is already pending".into());
+        }
+        let seq = self.transfer_seq.fetch_add(1, Ordering::SeqCst);
+        transfers.insert(id.into(), PendingTransfer::new(seq, switch, done));
+        Ok(seq)
+    }
+
+    pub(crate) fn take_transfer(&self, id: &str) -> Option<PendingTransfer> {
+        self.transfers_lock().remove(id)
+    }
+
+    pub(crate) fn transfer_is(&self, id: &str, seq: u64) -> bool {
+        self.transfers_lock()
+            .get(id)
+            .is_some_and(|t| t.seq() == seq)
+    }
+
+    /// `None` without a pending transfer, else whether to kill the worker.
+    pub(crate) fn pending_transfer_kill(&self, id: &str) -> Option<bool> {
+        self.transfers_lock().get(id).map(|t| t.kill)
+    }
+
+    pub(crate) fn force_transfer(&self, id: &str, seq: u64) {
+        if let Some(t) = self.transfers_lock().get_mut(id) {
+            if t.seq() == seq {
+                t.kill = true;
+            }
+        }
+    }
+
     fn stop_agent_only(&self, id: &str) -> Result<(), String> {
+        // A stop wins over a pending transfer.
+        self.take_transfer(id);
         let pid = {
             let entries = self.lock();
             let Some(e) = entries.iter().find(|e| e.id == id) else {
@@ -1142,6 +1198,10 @@ impl AgentRegistry {
         if let Err(e) = archive::set_agent_state(&dir, state.as_str()) {
             crate::note!("nanopi: debug: set_agent_state({}): {e}", dir.display());
         }
+        if state.is_terminal() {
+            // Dropping it tells the caller the agent ended first.
+            self.take_transfer(id);
+        }
         if first_terminal {
             record_outcome_in_background(dir, route);
         }
@@ -1341,6 +1401,78 @@ impl AgentRegistry {
 #[cfg(test)]
 pub(crate) fn store_outcome_for_test(dir: &Path, path: &Path, route: &RouteRecord) {
     store_outcome(dir, path, route);
+}
+
+/// Ask a worker to stop as Ctrl-C would, so it still reports its usage.
+pub(crate) fn interrupt_group(pgid: u32) {
+    #[cfg(unix)]
+    if let Ok(pgid) = i32::try_from(pgid) {
+        if pgid > 1 {
+            // SAFETY: plain signal to a process group this process started.
+            unsafe { libc::killpg(pgid, libc::SIGINT) };
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = pgid;
+}
+
+/// A capability transfer counts as a failure of the model it left. The row
+/// has its own key, so the agent's final outcome (the last model's) is not
+/// counted twice.
+pub(crate) fn record_transfer_outcome(dir: &Path, account: &str, model: &str, n: usize) {
+    if cfg!(test) && crate::paths::base_override().is_none() {
+        return;
+    }
+    #[cfg(test)]
+    if !crate::owns_test_home() {
+        return;
+    }
+    let Some(path) = crate::stats::db_path() else {
+        return;
+    };
+    let name = |p: Option<&Path>| {
+        p.and_then(Path::file_name)
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default()
+    };
+    let brief = std::fs::read_to_string(dir.join("brief.md")).unwrap_or_default();
+    let plan = crate::agent::brief::load_plan(dir);
+    let row = crate::stats::outcome::OutcomeRow {
+        run: name(dir.parent()),
+        agent: format!("{}#t{n}", name(Some(dir))),
+        at: chrono::Utc::now().timestamp_millis(),
+        account: account.into(),
+        model: model.into(),
+        difficulty: crate::agent::brief::front_matter_get(&brief, "difficulty").unwrap_or_default(),
+        steps_total: plan.as_ref().map_or(0, |p| p.steps.len() as u32),
+        steps_done: std::fs::read_dir(dir.join("steps")).map_or(0, |d| d.count() as u32),
+        state: "transferred".into(),
+        worktree_outcome: None,
+        checks_failed: 0,
+        stop_by: None,
+        provider_fault: false,
+        superseded_by: None,
+        score: Some(0.0),
+        turns: 0,
+        tokens: 0,
+        duration_ms: 0,
+        cache_hits: 0,
+        cache_input: 0,
+        tag: plan.and_then(|p| p.tag().map(str::to_owned)),
+    };
+    // Off the async runtime: a locked database must not stall it.
+    let writer = std::thread::spawn(move || {
+        let written =
+            crate::stats::tool_durations::Store::open_with_timeout(&path, Duration::from_secs(1))
+                .and_then(|mut store| store.record_outcome(&row));
+        if let Err(e) = written {
+            crate::note!("nanopi: debug: transfer outcome: {e}");
+        }
+    });
+    // Tests read the row back right away.
+    if cfg!(test) {
+        let _ = writer.join();
+    }
 }
 
 /// Parse the finished archive at `dir` (identity from the live `route` when

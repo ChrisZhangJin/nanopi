@@ -5160,8 +5160,9 @@ mod mcp_grants {
             .err()
             .unwrap()
             .contains("MCP grants are unavailable"));
-        let again = prepare_continue_with_channel(&w.l, "a1", &w.dir("a1"), Some(w.server.clone()))
-            .unwrap();
+        let again =
+            prepare_continue_with_channel(&w.l, "a1", &w.dir("a1"), None, Some(w.server.clone()))
+                .unwrap();
         assert_eq!(again.mcp.tools, vec![TOOL.to_string()]);
         one_run(&w, "a1", again).await;
 
@@ -6434,3 +6435,6 @@ async fn rotation_never_picks_a_busy_worker() {
         "{excluded}"
     );
 }
+
+#[cfg(unix)]
+mod transfer_cases;

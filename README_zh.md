@@ -617,7 +617,7 @@ nanopi 就能拿到新的内置模型，同时保住你自己加的条目。直�
 ## 编排模式（orchestrator）
 
 TUI 里主 agent 是一个**编排者**。除了四个派发工具（`agent`、`list_agents`、
-`stop_agent`、`send_message`），它还有 `read`、`grep`、`find`、`ls` 和 `bash`，用来：
+`stop_agent`、`send_message`）以及 `pause_agent`、`resume_agent`、`agent_transfer`，它还有 `read`、`grep`、`find`、`ls` 和 `bash`，用来：
 
 - **侦察**——先看一眼相关代码和环境，让每份 brief 写清该改哪些文件、哪些符号、
   有哪些约束；
@@ -647,6 +647,17 @@ agent 都在后台跑，所以编排者派完活就把这一轮还给你，而�
 `Ctrl+G` 会把完整详情——活动历史、turns/tokens、worktree/分支、report
 路径——打印到 scrollback。agent 结束后会在 strip 里短暂停留，它的 report 会
 注入到对话里，那才是看结果的地方。
+
+**把 agent 转交给另一个模型。** `agent_transfer {id, reason, model?, message?}`
+（或 `/agents transfer <id> [model]`）把运行中或已结束的 agent 交给 worker 池里的
+另一个模型，id、brief、会话记录、已提交步骤、工具、MCP 授权、worktree 和分支都不变。
+`reason` 取 `capability`、`billing`、`network` 或 `other`（命令固定用 `other`）。
+不指定 `model` 时按现有评分挑选，一定排除当前模型，`billing` 时还排除当前账号。
+目标必须通过模型池、健康、预算、能力和上下文窗口检查，否则什么都不动。运行中的
+agent 会先收到暂停请求，不响应则停止进程；链式任务和等待中的调用拿到的是新模型的
+结果。**新模型要在没有旧模型缓存的情况下重读全部上下文**，长会话会按完整输入
+token 计费。每个 agent 最多转交 3 次。干过活之后因欠费、认证或连接失败结束时，
+report 里会提示可以转交，但不会自动执行。
 
 **<kbd>Esc</kbd> 只停编排者这一轮，不会停 agent。** <kbd>Esc</kbd>（以及流式输出
 期间的 <kbd>Ctrl-C</kbd>）只打断编排者自己；所有已派出的 agent——后台的、前台的、

@@ -881,7 +881,8 @@ an existing entry is never dropped.
 ## Orchestrator mode
 
 In the TUI, the main agent is an **orchestrator**. Besides the four dispatch
-tools (`agent`, `list_agents`, `stop_agent`, `send_message`) it has `read`,
+tools (`agent`, `list_agents`, `stop_agent`, `send_message`), `pause_agent`,
+`resume_agent` and `agent_transfer`, it has `read`,
 `grep`, `find`, `ls`, `bash` and the read-only `session_recall`, which it uses to:
 
 - **scout** — look at the relevant code and environment first, so each brief
@@ -920,6 +921,20 @@ task and latest activity when there is room. `Ctrl+G` prints the full detail —
 history, turns/tokens, worktree/branch, report path — into scrollback. An
 agent stays briefly in the strip after it finishes; its report is delivered
 into the conversation, which is where you read results.
+
+**Moving an agent to another model.** `agent_transfer {id, reason, model?,
+message?}` (or `/agents transfer <id> [model]`) hands a running or ended agent
+to another model in the worker pool, with the same id, brief, transcript,
+submitted steps, tools, MCP grants, worktree and branch. `reason` is
+`capability`, `billing`, `network` or `other` (the command uses `other`).
+Without `model`, the usual scoring picks one, never the current model, and for
+`billing` never the current account. The target must pass the pool, health,
+budget, capability and context-window checks, else nothing is touched. A
+running agent is asked to pause and is killed if it does not; chains and
+waiting calls get the new model's result. **The new model re-reads the whole
+context without the old model's cache**, so a long transcript costs full input
+tokens. At most 3 transfers per agent. A billing, authentication or connection
+failure after work was done says so in the report; nothing moves by itself.
 
 **<kbd>Esc</kbd> stops the orchestrator's turn, not the agents.** <kbd>Esc</kbd>
 (and <kbd>Ctrl-C</kbd> during a streaming turn) interrupts only the orchestrator;

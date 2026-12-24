@@ -680,6 +680,7 @@ pub(in crate::mode::tui) async fn handle_action(
         | KeyAction::ListAgents
         | KeyAction::OpenAgentsPicker
         | KeyAction::ContinueAgent { .. }
+        | KeyAction::TransferAgent { .. }
         | KeyAction::MergeAgent(_)
         | KeyAction::ResolveAgent(_)
         | KeyAction::StopAgents(_)

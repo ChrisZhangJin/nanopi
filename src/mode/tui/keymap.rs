@@ -137,6 +137,11 @@ pub(super) enum KeyAction {
         query: String,
         message: Option<String>,
     },
+    /// `/agents transfer <agent> [model]`.
+    TransferAgent {
+        query: String,
+        model: Option<String>,
+    },
     /// `/agents merge <agent>` / `/agents resolve <agent>` (M5).
     MergeAgent(String),
     ResolveAgent(String),

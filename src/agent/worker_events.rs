@@ -37,6 +37,8 @@ pub enum Kind {
     AutoContinue,
     /// A provider attempt succeeded: the failure streak ends.
     Recovered,
+    /// The agent was moved to another model: earlier failures are the old one's.
+    Transfer,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]

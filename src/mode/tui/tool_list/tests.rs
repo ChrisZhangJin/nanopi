@@ -116,3 +116,17 @@ fn completes_tool_names_only_as_the_single_argument() {
     assert!(name_candidates("/tools", &sample()).is_none());
     assert!(name_candidates("/tools read x", &sample()).is_none());
 }
+
+#[test]
+fn agent_control_tools_are_listed_under_agents() {
+    let entries: Vec<Entry> = ["pause_agent", "resume_agent", "agent_transfer"]
+        .iter()
+        .map(|n| entry(n, "Control an agent.", ToolSource::Builtin))
+        .collect();
+    let out = text(&inventory_lines(&entries, 100));
+    let at = |needle: &str| out.iter().position(|l| l.contains(needle));
+    assert!(at("other").is_none(), "{out:#?}");
+    for name in ["pause_agent", "resume_agent", "agent_transfer"] {
+        assert!(at("agents") < at(name), "{out:#?}");
+    }
+}
