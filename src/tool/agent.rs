@@ -440,11 +440,31 @@ fn select_mode(args: &Value) -> Result<Mode, String> {
     }
 }
 
-/// Substitute the literal `{previous}` placeholder with the prior
-/// step's output. The first chain step sees an empty string. Pure so
-/// it can be unit-tested directly. Mirrors PI's `String.replace(/\{previous\}/g, ...)`.
+/// Substitute the `{previous}` placeholder with the prior step's output
+/// (empty for the first chain step); `{{previous}}` becomes the literal
+/// `{previous}`. One left-to-right pass over the task: the inserted output
+/// is never scanned. Pure so it can be unit-tested directly.
 fn substitute_previous(task: &str, previous: &str) -> String {
-    task.replace("{previous}", previous)
+    const PLACEHOLDER: &str = "{previous}";
+    const ESCAPED: &str = "{{previous}}";
+    let mut out = String::with_capacity(task.len());
+    let mut rest = task;
+    while let Some(at) = rest.find('{') {
+        out.push_str(&rest[..at]);
+        rest = &rest[at..];
+        if let Some(after) = rest.strip_prefix(ESCAPED) {
+            out.push_str(PLACEHOLDER);
+            rest = after;
+        } else if let Some(after) = rest.strip_prefix(PLACEHOLDER) {
+            out.push_str(previous);
+            rest = after;
+        } else {
+            out.push('{');
+            rest = &rest[1..];
+        }
+    }
+    out.push_str(rest);
+    out
 }
 
 /// Prefix an error-message key with `prefix` (`tasks[0]` etc.), or
@@ -696,7 +716,10 @@ impl Tool for AgentTool {
         let chain = batch_item(
             top,
             &[
-                ("task", Some("may use `{previous}`.")),
+                (
+                    "task",
+                    Some("may use `{previous}`; write `{{previous}}` for the literal text."),
+                ),
                 ("cwd", Some("working directory; default: the current one.")),
             ],
             json!({}),

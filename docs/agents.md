@@ -17,8 +17,9 @@ orchestrator's turn:
 - chain: `{chain: "cN", steps: [...]}`. A registry-tracked supervisor runs the
   steps in order; step k+1 is prepared (routing decision included) and started
   only after step k ended `done`, with `{previous}` replaced by step k's
-  report. The first step that does not end `done` ends the chain. Each step's
-  report is delivered as it finishes, then one
+  report (write `{{previous}}` for the literal text). The first step that does
+  not end `done` ends the chain. Each step's report is delivered as it
+  finishes, then one
   `[chain cN finished: done | failed at step k/N (...) | stopped at step k/N]`
   notice. `stop_agent` on a running step, or on the chain id, stops the chain:
   later steps never start and show as `skipped`. `list_agents` lists steps not

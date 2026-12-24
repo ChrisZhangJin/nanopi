@@ -915,6 +915,32 @@ fn substitute_previous_replaces_all_occurrences() {
     assert_eq!(substitute_previous("do {previous}", ""), "do ");
     // no placeholder: untouched
     assert_eq!(substitute_previous("plain", "X"), "plain");
+    // escaped: the literal text, whatever the previous report is
+    for previous in ["X", ""] {
+        assert_eq!(
+            substitute_previous("a {{previous}} b", previous),
+            "a {previous} b"
+        );
+    }
+    assert_eq!(
+        substitute_previous("{{previous}}{previous} {previous}{{previous}}", "X"),
+        "{previous}X X{previous}"
+    );
+    assert_eq!(
+        substitute_previous("{{previous}}: {previous}.", ""),
+        "{previous}: ."
+    );
+    // the inserted report is never rescanned
+    let report = "{previous} and {{previous}}";
+    assert_eq!(
+        substitute_previous("{previous}|{{previous}}|{previous}", report),
+        format!("{report}|{{previous}}|{report}")
+    );
+    // other braces and non-ASCII text stay
+    assert_eq!(
+        substitute_previous("{é} {{x}} {previous {{previous} {", "X"),
+        "{é} {{x}} {previous {X {"
+    );
 }
 
 #[test]
