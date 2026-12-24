@@ -161,15 +161,14 @@ pub(super) fn resolve_worker_model(
     agent: &AgentConfig,
     cwd: &Path,
     role: Option<&str>,
-    difficulty: Difficulty,
-    steps: usize,
+    task: TaskRating,
 ) -> Result<(Option<ResolvedEndpoint>, RouteRecord), ToolOutput> {
     if let (Some(routing), Some(parent)) = (&spec.routing, &spec.parent) {
         let restriction = crate::config::project_worker_pool(cwd).map_err(soft_error)?;
         let (ep, route) = routing
             .resolve(
                 parent,
-                difficulty,
+                task,
                 &agent.name,
                 role,
                 agent.model.as_deref(),
@@ -195,11 +194,11 @@ pub(super) fn resolve_worker_model(
             .map_or(crate::worker_routing::DEFAULT_MAX_DIFFICULTY, |home| {
                 crate::worker_routing::account_ceiling_in(home, account, model)
             });
-        if max < difficulty {
+        if max < task.effective() {
             return Err(soft_error(if agent.model.is_some() {
-                crate::worker_routing::pinned_difficulty_error(model, max, difficulty, steps)
+                crate::worker_routing::pinned_difficulty_error(model, max, task)
             } else {
-                crate::worker_routing::difficulty_error(difficulty, steps, Some(max))
+                crate::worker_routing::difficulty_error(task, Some(max))
             }));
         }
     }
@@ -820,11 +819,11 @@ pub(super) fn select_profile_worker(
     parent: &ResolvedEndpoint,
     needs: BriefNeeds,
     additional: Option<&crate::config::WorkersSection>,
-    difficulty: Difficulty,
-    steps: usize,
+    task: TaskRating,
     task_tag: Option<&str>,
     diagnostics: &mut crate::agent::brief::RouteDiagnostics,
 ) -> Result<(ResolvedEndpoint, RouteRecord, Vec<WorkerModel>), ToolOutput> {
+    let difficulty = task.effective();
     let ranked = routing.eligible(additional, difficulty);
     let latency = routing.latency();
     // Pool baseline and hard gates (design §4–§5) before any ranking; each
@@ -850,7 +849,7 @@ pub(super) fn select_profile_worker(
                 && worker_block(&l.registry, &l.spec, &m.account, &m.model).is_none()
         });
         return Err(soft_error(crate::worker_routing::difficulty_error(
-            difficulty, steps, best,
+            task, best,
         )));
     }
     // Availability is a hard gate: unavailable matches must not constrain
@@ -1010,10 +1009,14 @@ pub(super) fn select_profile_worker(
     Err(soft_error(msg))
 }
 
-/// The task difficulty and step count of a dispatch: from its plan, else
-/// (internal dispatches without a plan) easy.
-pub(super) fn dispatch_difficulty(
-    plan: Option<&crate::agent::brief::DispatchPlan>,
-) -> (Difficulty, usize) {
-    plan.map_or((Difficulty::Easy, 0), |p| (p.difficulty(), p.steps.len()))
+/// The rating of a dispatch: from its plan, else (internal dispatches
+/// without a plan) easy.
+pub(super) fn dispatch_difficulty(plan: Option<&crate::agent::brief::DispatchPlan>) -> TaskRating {
+    plan.map_or(
+        TaskRating {
+            steps: 0,
+            declared: None,
+        },
+        |p| p.rating(),
+    )
 }

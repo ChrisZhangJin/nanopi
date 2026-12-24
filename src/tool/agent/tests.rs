@@ -19,6 +19,9 @@ fn with_contract(mut v: Value) -> Value {
                 .or_insert_with(|| json!([{"goal": "do the task", "acceptance": "it is done"}]));
             o.entry("plan")
                 .or_insert_with(|| json!({"steps": [{"text": "do it", "goal": 1}]}));
+            if let Some(plan) = o.get_mut("plan").and_then(Value::as_object_mut) {
+                plan.entry("difficulty").or_insert_with(|| json!("easy"));
+            }
         }
     }
     if v.get("task").is_some() {
@@ -226,7 +229,7 @@ fn dispatch_plan_is_written_and_survives_continuation() {
     };
     let plan = crate::agent::brief::plan_from_value(&json!({
         "goals": [{"goal": "fix the bug", "acceptance": "tests pass"}],
-        "plan": {"steps": (["inspect", "fix", "test", "lint", "report"].map(|t| json!({"text": t, "goal": 1}))),
+        "plan": {"difficulty": "easy", "steps": (["inspect", "fix", "test", "lint", "report"].map(|t| json!({"text": t, "goal": 1}))),
                  "estimated_calls": {"min": 3, "max": 6}}
     }), "").unwrap();
     let p = prepare_routed_run(
@@ -292,7 +295,7 @@ fn dispatch_plan_is_written_and_survives_continuation() {
 fn contract(steps: usize) -> crate::agent::brief::DispatchPlan {
     crate::agent::brief::plan_from_value(&json!({
         "goals": [{"goal": "g", "acceptance": "a"}],
-        "plan": {"steps": (0..steps).map(|i| json!({"text": format!("s{i}"), "goal": 1})).collect::<Vec<_>>()}
+        "plan": {"difficulty": "easy", "steps": (0..steps).map(|i| json!({"text": format!("s{i}"), "goal": 1})).collect::<Vec<_>>()}
     }), "").unwrap()
 }
 
@@ -418,7 +421,7 @@ fn ensure_report_stitches_partial_steps_and_cap_still_applies() {
         let plan = crate::agent::brief::plan_from_value(
             &json!({
                 "goals": [{"goal": "g", "acceptance": "a"}],
-                "plan": {"steps": [{"text": "one", "goal": 1}, {"text": "two", "goal": 1}]}
+                "plan": {"difficulty": "easy", "steps": [{"text": "one", "goal": 1}, {"text": "two", "goal": 1}]}
             }),
             "",
         )
@@ -865,7 +868,7 @@ fn ok_output(content: &str) -> ToolOutput {
 fn a_nested_mode_field_is_named_with_its_location() {
     let err = |args| select_mode(&args).unwrap_err();
     assert_eq!(
-        err(json!({"goals": [], "plan": {"steps": [], "task": "x"}})),
+        err(json!({"goals": [], "plan": {"difficulty": "easy", "steps": [], "task": "x"}})),
         "`task` is inside `plan`; move it to the top level, next to `goals` and `plan`"
     );
     assert_eq!(
@@ -970,7 +973,7 @@ fn parse_item_requires_goals_and_plan_in_every_mode() {
     let item = parse_item(&json!({
         "task": "t",
         "goals": [{"goal": "fix", "acceptance": "tests pass"}],
-        "plan": {"steps": [{"text": "read", "goal": 1}, {"text": "test", "goal": 1}], "estimated_calls": {"min": 2, "max": 4}}
+        "plan": {"difficulty": "easy", "steps": [{"text": "read", "goal": 1}, {"text": "test", "goal": 1}], "estimated_calls": {"min": 2, "max": 4}}
     }), "").unwrap();
     assert_eq!(item.plan.step_texts(), ["read", "test"]);
     assert_eq!(
@@ -1008,17 +1011,17 @@ fn parse_item_requires_goals_and_plan_in_every_mode() {
     )
     .unwrap_err();
     assert!(
-        err.contains("tasks[1].difficulty") && err.contains("plan steps"),
+        err.contains("tasks[1].difficulty") && err.contains("`plan.difficulty`"),
         "{err}"
     );
     let err = parse_item(
-        &with_contract(json!({"task": "t", "plan": {"steps": []}})),
+        &with_contract(json!({"task": "t", "plan": {"difficulty": "easy", "steps": []}})),
         "tasks[1]",
     )
     .unwrap_err();
     assert!(err.starts_with("`tasks[1].plan.steps`"), "{err}");
     let err = parse_item(
-        &with_contract(json!({"task": "t", "plan": {"steps": [{"text": "a", "goal": 1}], "estimated_calls": {"min": 0}}})),
+        &with_contract(json!({"task": "t", "plan": {"difficulty": "easy", "steps": [{"text": "a", "goal": 1}], "estimated_calls": {"min": 0}}})),
         "",
     )
     .unwrap_err();
@@ -1043,7 +1046,7 @@ fn contract_takes_exactly_one_goal_and_an_optional_step_goal() {
     let it = parse_item(
         &with_contract(json!({
             "task": "t",
-            "plan": {"steps": [{"text": "a"}, {"text": "b", "goal": 1}]}
+            "plan": {"difficulty": "easy", "steps": [{"text": "a"}, {"text": "b", "goal": 1}]}
         })),
         "",
     )
@@ -1074,7 +1077,7 @@ async fn the_tool_refuses_over_limit_contracts() {
             .map(|i| json!({"goal": format!("g{i}"), "acceptance": "a"}))
             .collect::<Vec<_>>())
     };
-    let steps = |n: usize, g: usize| json!({"steps": (0..n).map(|i| json!({"text": format!("s{i}"), "goal": g})).collect::<Vec<_>>()});
+    let steps = |n: usize, g: usize| json!({"difficulty": "easy", "steps": (0..n).map(|i| json!({"text": format!("s{i}"), "goal": g})).collect::<Vec<_>>()});
     for (args, want) in [
         (
             json!({"task": "t", "goals": goals(0), "plan": steps(1, 1)}),
@@ -2201,8 +2204,7 @@ pool = ['alpha/gpt-5.4', 'beta/org/fallback', 'alpha/gpt-5.4-mini']
         &parent,
         needs,
         Some(&project),
-        Difficulty::Easy,
-        0,
+        Difficulty::Easy.into(),
         None,
         &mut diagnostics,
     )
@@ -2229,8 +2231,7 @@ pool = ['alpha/gpt-5.4', 'beta/org/fallback', 'alpha/gpt-5.4-mini']
         &parent,
         BriefNeeds::new("", ""),
         None,
-        Difficulty::Easy,
-        0,
+        Difficulty::Easy.into(),
         Some("coding"),
         &mut diagnostics,
     )
@@ -2372,8 +2373,7 @@ async fn auto_is_deterministic_and_yields_when_overloaded() {
             &parent,
             BriefNeeds::new("", ""),
             None,
-            Difficulty::Easy,
-            0,
+            Difficulty::Easy.into(),
             None,
             &mut diagnostics,
         )
@@ -6216,8 +6216,7 @@ async fn rotation_ignores_previews_refusals_redos_pins_and_hard_tasks() {
         l.spec.parent.as_ref().unwrap(),
         BriefNeeds::new("", ""),
         None,
-        Difficulty::Easy,
-        0,
+        Difficulty::Easy.into(),
         None,
         &mut diagnostics,
     )
@@ -6254,7 +6253,7 @@ async fn rotation_ignores_previews_refusals_redos_pins_and_hard_tasks() {
     let mut item = auto_item();
     item.plan = crate::agent::brief::plan_from_value(
         &json!({"goals": [{"goal": "g", "acceptance": "a"}],
-            "plan": {"steps": (0..12).map(|i| json!({"text": format!("s{i}"), "goal": 1}))
+            "plan": {"difficulty": "easy", "steps": (0..12).map(|i| json!({"text": format!("s{i}"), "goal": 1}))
                 .collect::<Vec<_>>()}}),
         "",
     )
@@ -6501,3 +6500,68 @@ async fn rotation_never_picks_a_busy_worker() {
 
 #[cfg(unix)]
 pub(crate) mod transfer_cases;
+
+#[test]
+fn a_declared_hard_one_step_task_never_reaches_an_easy_only_model() {
+    use crate::agent::difficulty::Difficulty;
+    let plan = crate::agent::brief::plan_from_value(
+        &json!({"goals": [{"goal": "g", "acceptance": "a"}],
+            "plan": {"difficulty": "hard", "steps": [{"text": "review"}]}}),
+        "",
+    )
+    .unwrap();
+    assert_eq!(plan.difficulty(), Difficulty::Hard);
+    let tmp = tempfile::tempdir().unwrap();
+    std::fs::write(
+        tmp.path().join("accounts.toml"),
+        "[accounts.fixture]\nbase_url = \"http://127.0.0.1:1/v1\"\nkey_env = \"X\"\n",
+    )
+    .unwrap();
+    crate::account::AccountStore::set_model_max_difficulty(
+        tmp.path(),
+        "fixture",
+        "small-model",
+        Difficulty::Easy,
+    )
+    .unwrap();
+    let mut parent = endpoint_fixture("small-model");
+    parent.account_id = "fixture".into();
+    let l = Launcher {
+        registry: AgentRegistry::new(&crate::config::AgentConfig::default()),
+        spec: ChildLaunchSpec {
+            parent: Some(parent),
+            health_home: Some(tmp.path().to_path_buf()),
+            ..Default::default()
+        },
+        program: ChildProgram {
+            program: PathBuf::from("true"),
+            leading_args: Vec::new(),
+        },
+    };
+    for agent in [
+        agent_fixture(),
+        AgentConfig {
+            model: Some("small-model".into()),
+            ..agent_fixture()
+        },
+    ] {
+        let err = prepare_routed_run(
+            &l,
+            &agent,
+            "task",
+            tmp.path(),
+            None,
+            None,
+            None,
+            None,
+            Some(&plan),
+            false,
+        )
+        .err()
+        .expect("refused")
+        .content;
+        assert!(err.contains("declared hard"), "{err}");
+        assert!(err.contains("Do not declare a lower difficulty"), "{err}");
+        assert!(!err.contains("steps"), "{err}");
+    }
+}

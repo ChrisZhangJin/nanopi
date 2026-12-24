@@ -43,7 +43,7 @@ pub(super) fn parse_item(it: &Value, prefix: &str) -> Result<AgentItem, String> 
         .filter(|s| !s.is_empty());
     if it.get("difficulty").is_some() {
         return Err(format!(
-            "`{}` is not a parameter: difficulty follows from the number of plan steps",
+            "`{}` is not a parameter: declare it as `plan.difficulty`",
             errkey(prefix, "difficulty")
         ));
     }

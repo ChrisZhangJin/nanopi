@@ -118,7 +118,14 @@ worker timeouts still apply while paused.
 `report.md` always gets written — when the worker finishes, and also when it
 is stopped or fails (then nanopi writes a partial report from what was
 submitted). Every dispatch carries `goals` (`{goal, acceptance}`, at most two)
-and `plan.steps` (`{text, goal}`, 1–12). A worker started from such a brief
+and `plan.steps` (`{text, goal}`, 1–12). New dispatches also declare
+`plan.difficulty`, judged by content: `easy` (the change is already decided,
+local and mechanical), `medium` (some local judgement or several related files)
+or `hard` (design choices, cross-module coupling, concurrency, data safety, or
+an open investigation or review). The effective difficulty is the higher of that
+value and the step band (1–4 easy, 5–8 medium, 9–12 hard); only worker models
+whose ceiling covers it run the task. `plan.json` files without the field are
+rated by steps alone. A worker started from such a brief
 gets the worker-only `step_done` tool and calls it right after each step:
 `step_done({step, summary, files?, checks?})` writes `steps/NN.md` (step text,
 goal and acceptance, UTC completion time, summary, files, checks) and a `step`

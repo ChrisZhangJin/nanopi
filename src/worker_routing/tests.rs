@@ -495,7 +495,7 @@ fn routing_filters_by_difficulty_hard_medium_and_none() {
     );
     assert!(err.contains("chain") && err.contains("parallel"), "{err}");
     assert_eq!(
-        difficulty_error(Difficulty::Easy, 2, None),
+        difficulty_error(Difficulty::Easy, None),
         "No worker models are available in the active profile/project pool"
     );
 }

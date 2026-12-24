@@ -209,8 +209,8 @@ fn default_step_goal() -> usize {
 /// steps, each tied to a goal.
 /// Stored as `plan.json` beside the brief and rendered into the brief body
 /// (`## Goals`, `## Steps`), never into `timeline.jsonl` (the journal has no
-/// free-text fields by design). The step count decides the task's
-/// difficulty ([`DispatchPlan::difficulty`]).
+/// free-text fields by design). The declared difficulty and the step count
+/// rate the task ([`DispatchPlan::difficulty`]).
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct DispatchPlan {
     pub v: u8,
@@ -219,6 +219,13 @@ pub struct DispatchPlan {
     /// Steps in order, one short line each.
     #[serde(default)]
     pub steps: Vec<PlanStep>,
+    /// `plan.difficulty` as declared; absent in older `plan.json` files.
+    #[serde(
+        default,
+        rename = "difficulty",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub declared_difficulty: Option<crate::agent::difficulty::Difficulty>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub estimated_calls: Option<EstimatedCalls>,
     /// Scope fields (design §8). They only bound the task; routing gates
@@ -235,9 +242,19 @@ pub struct DispatchPlan {
 }
 
 impl DispatchPlan {
-    /// 1–4 steps easy, 5–8 medium, 9–12 hard.
+    /// The declared difficulty and step count of this plan.
+    pub fn rating(&self) -> crate::agent::difficulty::TaskRating {
+        crate::agent::difficulty::TaskRating {
+            steps: self.steps.len(),
+            declared: self.declared_difficulty,
+        }
+    }
+
+    /// The effective difficulty ([`TaskRating::effective`]).
+    ///
+    /// [`TaskRating::effective`]: crate::agent::difficulty::TaskRating::effective
     pub fn difficulty(&self) -> crate::agent::difficulty::Difficulty {
-        crate::agent::difficulty::Difficulty::from_steps(self.steps.len())
+        self.rating().effective()
     }
 
     /// The step lines, in order.
@@ -452,11 +469,22 @@ pub fn plan_from_value(item: &serde_json::Value, prefix: &str) -> Result<Dispatc
             Some(EstimatedCalls { min, max })
         }
     };
+    let Some(declared) = obj
+        .get("difficulty")
+        .and_then(Value::as_str)
+        .and_then(crate::agent::difficulty::Difficulty::parse)
+    else {
+        return err(
+            "plan.difficulty",
+            "is required: one of `easy`, `medium`, `hard`, judged by what the task needs".into(),
+        );
+    };
     let (intent, side_effects, max_actions, report) = scope_from_value(item, &key)?;
     Ok(DispatchPlan {
         v: PLAN_VERSION,
         goals,
         steps,
+        declared_difficulty: Some(declared),
         estimated_calls,
         intent,
         side_effects,

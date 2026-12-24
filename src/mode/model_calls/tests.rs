@@ -1232,6 +1232,7 @@ fn tool_labels_are_redacted() {
 
 fn plan(min: Option<u64>, max: Option<u64>) -> DispatchPlan {
     DispatchPlan {
+        declared_difficulty: None,
         v: 2,
         goals: vec![crate::agent::brief::DispatchGoal {
             goal: "g".into(),

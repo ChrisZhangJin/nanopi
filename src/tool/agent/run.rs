@@ -17,7 +17,8 @@ pub(super) fn prepare_routed_run(
 ) -> Result<PreparedRun, ToolOutput> {
     let reg = &*l.registry;
     let tools = agent.tools.clone().unwrap_or_default();
-    let (difficulty, steps) = dispatch_difficulty(dispatch_plan);
+    let task_rating = dispatch_difficulty(dispatch_plan);
+    let difficulty = task_rating.effective();
     let mut plan = None;
     let mut route_note = None;
     let mut diagnostics = crate::agent::brief::RouteDiagnostics {
@@ -74,8 +75,7 @@ pub(super) fn prepare_routed_run(
                 parent,
                 needs,
                 additional.as_ref(),
-                difficulty,
-                steps,
+                task_rating,
                 dispatch_plan.and_then(|p| p.tag()),
                 &mut diagnostics,
             )?;
@@ -92,7 +92,7 @@ pub(super) fn prepare_routed_run(
         } else {
             let (model, mut route) = routing
                 .select(
-                    difficulty,
+                    task_rating,
                     &agent.name,
                     role,
                     agent.model.as_deref(),
@@ -155,7 +155,7 @@ pub(super) fn prepare_routed_run(
             (Some(selected.0), selected.1)
         }
     } else {
-        let resolved = resolve_worker_model(&l.spec, agent, cwd, role, difficulty, steps)?;
+        let resolved = resolve_worker_model(&l.spec, agent, cwd, role, task_rating)?;
         if let Some(ep) = &resolved.0 {
             if let Some(block) = worker_block(reg, &l.spec, &ep.account_id, &ep.model) {
                 return Err(soft_error(format!("Cannot start worker: {block}")));
@@ -252,7 +252,7 @@ pub(super) fn prepare_routed_run(
             },
         );
         let brief = diagnostics.insert(&brief).unwrap_or(brief);
-        // The task's difficulty follows from its plan's step count; the brief
+        // The effective difficulty of the plan; the brief
         // records it for the panel and the archive.
         let brief = match dispatch_plan {
             Some(_) => crate::agent::brief::upsert_front_matter_field(

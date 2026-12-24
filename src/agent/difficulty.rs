@@ -1,6 +1,6 @@
-//! Dispatch task difficulty: how many plan steps a worker may be given.
-//! Ordered `Easy < Medium < Hard`; a dispatch's difficulty is decided by its
-//! plan's step count ([`Difficulty::from_steps`]). Worker models declare the
+//! Dispatch task difficulty. Ordered `Easy < Medium < Hard`; a dispatch's
+//! effective difficulty is the higher of its declared `plan.difficulty` and
+//! its step band ([`TaskRating::effective`]). Worker models declare the
 //! hardest difficulty they take (a ceiling set per model in `/account`,
 //! default Hard, narrowed by `[workers.max_difficulty]`; see
 //! `crate::worker_routing::effective_ceiling`), and routing refuses a
@@ -8,8 +8,7 @@
 
 use serde::{Deserialize, Serialize};
 
-/// Task difficulty. Ordered `Easy < Medium < Hard`; a dispatch's
-/// difficulty is decided by its plan's step count ([`Difficulty::from_steps`]).
+/// Task difficulty. Ordered `Easy < Medium < Hard`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Difficulty {
@@ -51,6 +50,33 @@ impl Difficulty {
             "medium" => Some(Difficulty::Medium),
             "hard" => Some(Difficulty::Hard),
             _ => None,
+        }
+    }
+}
+
+/// What rates one dispatch. Refusals need both parts to name the cause.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TaskRating {
+    pub steps: usize,
+    /// `plan.difficulty`; `None` for plans written before it existed.
+    pub declared: Option<Difficulty>,
+}
+
+impl TaskRating {
+    /// The effective difficulty: the higher of the declared value and the
+    /// step band.
+    pub fn effective(self) -> Difficulty {
+        let band = Difficulty::from_steps(self.steps);
+        self.declared.map_or(band, |d| d.max(band))
+    }
+}
+
+/// A bare difficulty, rated as the largest step count of its band.
+impl From<Difficulty> for TaskRating {
+    fn from(d: Difficulty) -> Self {
+        TaskRating {
+            steps: d.max_steps(),
+            declared: None,
         }
     }
 }

@@ -5,7 +5,7 @@ use std::{collections::BTreeMap, path::Path};
 
 use crate::{
     account::{AccountStore, ModelRef, ResolvedEndpoint},
-    agent::difficulty::Difficulty,
+    agent::difficulty::{Difficulty, TaskRating},
     config::{Config, RoutingPolicy, RoutingWeights, WorkPreference, WorkersSection},
     discovery,
     models::{Tags, Tier},
@@ -84,36 +84,73 @@ pub fn account_ceiling_in(home: &Path, account: &str, model: &str) -> Difficulty
 /// The refusal for a task harder than every eligible model takes. `best`
 /// is the highest difficulty some eligible model takes; `None` means no
 /// model is available at all (a plain error, nothing to split for).
-pub fn difficulty_error(task: Difficulty, steps: usize, best: Option<Difficulty>) -> String {
-    match best {
-        Some(best) => format!(
-            "No eligible worker model takes a {} task ({steps} plan steps). The highest difficulty \
-             available now is {} (at most {} steps per agent). Split the work into smaller tasks of \
-             at most {} steps each and dispatch them as a chain (one after another) or in parallel.",
-            task.as_str(), best.as_str(), best.max_steps(), best.max_steps()
-        ),
-        None => "No worker models are available in the active profile/project pool".into(),
+pub fn difficulty_error(task: impl Into<TaskRating>, best: Option<Difficulty>) -> String {
+    let task = task.into();
+    let Some(best) = best else {
+        return "No worker models are available in the active profile/project pool".into();
+    };
+    if let Some(declared) = task.declared.filter(|d| *d > best) {
+        return format!(
+            "No eligible worker model takes a {} task (declared {} in `plan.difficulty`). The \
+             highest difficulty available now is {}. Split off the easier parts into their own \
+             tasks (chain or parallel), or ask the user to enable a stronger worker model. Do not \
+             declare a lower difficulty to get past this.{}",
+            task.effective().as_str(),
+            declared.as_str(),
+            best.as_str(),
+            step_cap_note(task, best)
+        );
+    }
+    format!(
+        "No eligible worker model takes a {} task ({} plan steps). The highest difficulty \
+         available now is {} (at most {} steps per agent). Split the work into smaller tasks of \
+         at most {} steps each and dispatch them as a chain (one after another) or in parallel.",
+        task.effective().as_str(),
+        task.steps,
+        best.as_str(),
+        best.max_steps(),
+        best.max_steps()
+    )
+}
+
+/// For a declared-difficulty refusal whose step count is over the ceiling too.
+fn step_cap_note(task: TaskRating, max: Difficulty) -> String {
+    if task.steps > max.max_steps() {
+        format!(
+            " Each of those tasks takes at most {} steps.",
+            max.max_steps()
+        )
+    } else {
+        String::new()
     }
 }
 
 /// The refusal for an explicitly chosen model (inline `model`, override or
 /// agent file) below the task's difficulty.
-pub fn pinned_difficulty_error(
-    id: &str,
-    max: Difficulty,
-    task: Difficulty,
-    steps: usize,
-) -> String {
+pub fn pinned_difficulty_error(id: &str, max: Difficulty, task: impl Into<TaskRating>) -> String {
+    let task = task.into();
+    let need = task.effective().as_str();
+    let ceiling = "a model's ceiling is set in /account Models → Difficulty, and \
+                   `[workers.max_difficulty]` can only lower it";
+    if let Some(declared) = task.declared.filter(|d| *d > max) {
+        return format!(
+            "Worker model {id} takes at most {} tasks, but this task is {need} (declared {} in \
+             `plan.difficulty`). Split off the easier parts into their own tasks, or pin a model \
+             that takes {need} tasks ({ceiling}). Do not declare a lower difficulty to get past \
+             this.{}",
+            max.as_str(),
+            declared.as_str(),
+            step_cap_note(task, max)
+        );
+    }
     format!(
-        "Worker model {id} takes at most {} tasks (up to {} plan steps), but this task is {} \
-         ({steps} steps). Split the work into tasks of at most {} steps and dispatch them as a \
-         chain (one after another) or in parallel, or pin a model that takes {} tasks (a model's \
-         ceiling is set in /account Models → Difficulty, and `[workers.max_difficulty]` can only lower it).",
+        "Worker model {id} takes at most {} tasks (up to {} plan steps), but this task is {need} \
+         ({} steps). Split the work into tasks of at most {} steps and dispatch them as a \
+         chain (one after another) or in parallel, or pin a model that takes {need} tasks ({ceiling}).",
         max.as_str(),
         max.max_steps(),
-        task.as_str(),
-        max.max_steps(),
-        task.as_str()
+        task.steps,
+        max.max_steps()
     )
 }
 
@@ -304,14 +341,14 @@ impl WorkerRouting {
     pub fn resolve(
         &self,
         parent: &ResolvedEndpoint,
-        difficulty: Difficulty,
+        task: impl Into<TaskRating>,
         name: &str,
         role: Option<&str>,
         file: Option<&str>,
         additional: Option<&WorkersSection>,
         env: impl Fn(&str) -> Option<String>,
     ) -> Result<(ResolvedEndpoint, RouteRecord), String> {
-        let (model, route) = self.select(difficulty, name, role, file, additional)?;
+        let (model, route) = self.select(task, name, role, file, additional)?;
         Ok((self.endpoint(parent, model, env)?, route))
     }
 
@@ -321,12 +358,14 @@ impl WorkerRouting {
     /// A pin or default below `difficulty` is refused.
     pub(crate) fn select(
         &self,
-        difficulty: Difficulty,
+        task: impl Into<TaskRating>,
         name: &str,
         role: Option<&str>,
         file: Option<&str>,
         additional: Option<&WorkersSection>,
     ) -> Result<(&WorkerModel, RouteRecord), String> {
+        let task = task.into();
+        let difficulty = task.effective();
         if self.preference.is_some() && !self.pinned(name, role, file) {
             let (source, why) = self.preference_route();
             let candidates = self.eligible(additional, difficulty);
@@ -346,11 +385,7 @@ impl WorkerRouting {
                 .first()
                 .and_then(|s| candidates.iter().copied().find(|m| m.id == s.id))
                 .ok_or_else(|| {
-                    difficulty_error(
-                        difficulty,
-                        difficulty.max_steps(),
-                        self.highest_difficulty(additional, |_| true),
-                    )
+                    difficulty_error(task, self.highest_difficulty(additional, |_| true))
                 })?;
             return Ok((
                 m,
@@ -406,9 +441,9 @@ impl WorkerRouting {
             .ok_or_else(reject)?;
         if m.max_difficulty < difficulty {
             return Err(if source == "default" {
-                difficulty_error(difficulty, difficulty.max_steps(), Some(m.max_difficulty))
+                difficulty_error(task, Some(m.max_difficulty))
             } else {
-                pinned_difficulty_error(&m.id, m.max_difficulty, difficulty, difficulty.max_steps())
+                pinned_difficulty_error(&m.id, m.max_difficulty, task)
             });
         }
         Ok((

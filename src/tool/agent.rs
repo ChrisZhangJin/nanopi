@@ -43,7 +43,7 @@ use crate::agent::brief::{
     ReportMeta, POSTBATCH_TIMING, WORKER_TIMINGS, WORKTREE_TIMINGS,
 };
 use crate::agent::context::ToolSpec;
-use crate::agent::difficulty::Difficulty;
+use crate::agent::difficulty::{Difficulty, TaskRating};
 use crate::agent_registry::{self, AgentRegistry, AgentState, ChildGuard};
 use crate::archive;
 use crate::mode::print::JsonEnvelope;
@@ -400,13 +400,13 @@ struct AgentItem {
     /// The dispatch contract: exactly one goal and 1–12 steps (the
     /// optional step `goal` defaults to 1), carried into the brief's
     /// `## Goals`/`## Steps` and
-    /// `plan.json`. Its step count decides the task's difficulty.
+    /// `plan.json`. It rates the task's difficulty.
     plan: crate::agent::brief::DispatchPlan,
 }
 
 #[cfg(test)]
 impl AgentItem {
-    /// Decided by the plan's step count: 1–4 easy, 5–8 medium, 9–12 hard.
+    /// The plan's effective difficulty.
     fn difficulty(&self) -> crate::agent::difficulty::Difficulty {
         self.plan.difficulty()
     }
@@ -576,7 +576,7 @@ impl Tool for AgentTool {
         });
         let plan_schema = json!({
             "type": "object",
-            "description": "required: the agent's steps (1-12), each ending in a checkable result. Fold investigation and code reading into the step they serve; do not list them as steps. The step count sets the task's difficulty (1-4 easy, 5-8 medium, 9-12 hard), and only worker models that take that difficulty run it; a task harder than all of them is refused with the highest difficulty available. Too hard, or more than 12 steps: split into several smaller tasks (chain or parallel). `estimated_calls`: {min?, max?}, optional: your estimate of the model requests the worker will need, shown as an estimate, never a quota.",
+            "description": "required: the agent's steps (1-12), each ending in a checkable result. Fold investigation and code reading into the step they serve; do not list them as steps. Difficulty is the higher of `difficulty` and the step count (1-4 easy, 5-8 medium, 9-12 hard); only worker models that take it run the task, else it is refused. Too hard, or more than 12 steps: split into several smaller tasks (chain or parallel). `estimated_calls`: {min?, max?}, optional: your estimate of the model requests the worker will need, shown as an estimate, never a quota.",
             "properties": {
                 "steps": {
                     "type": "array",
@@ -592,6 +592,11 @@ impl Tool for AgentTool {
                     "maxItems": 12,
                     "description": "the steps, in order."
                 },
+                "difficulty": {
+                    "type": "string",
+                    "enum": ["easy", "medium", "hard"],
+                    "description": "by content, not step count. easy: change already decided, local, mechanical. medium: some local judgement or several related files. hard: design choices, cross-module coupling, concurrency, data safety, or open investigation or review."
+                },
                 "estimated_calls": {
                     "type": "object",
                     "properties": {
@@ -601,7 +606,7 @@ impl Tool for AgentTool {
                     "description": "estimated model calls; at least one of min/max; omit entirely when unknown."
                 }
             },
-            "required": ["steps"]
+            "required": ["steps", "difficulty"]
         });
         let mut spec = ToolSpec {
             name: "agent".into(),

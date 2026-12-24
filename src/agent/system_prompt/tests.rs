@@ -407,7 +407,7 @@ fn orchestrator_prompt_guides_decomposition_and_handoffs() {
         "exactly one goal",
         "at most 12 acceptable steps",
         "belong to the step they serve",
-        "Split a hard task with few steps into",
+        "Split a task above that into",
         "more than 12 steps into",
         "highest difficulty currently available",
         "Keep small tasks intact",

@@ -473,12 +473,15 @@ fn choose_target(
     let additional = crate::config::project_worker_pool(cwd)?;
     let additional = additional.as_ref();
     let plan = crate::agent::brief::load_plan(dir);
-    let difficulty = match difficulty {
-        Some("hard") => Difficulty::Hard,
-        Some("medium") => Difficulty::Medium,
-        Some(_) => Difficulty::Easy,
-        None => dispatch_difficulty(plan.as_ref()).0,
-    };
+    // The plan says why the task is rated so; the brief's recorded value
+    // still counts when there is no plan to read.
+    let mut task = dispatch_difficulty(plan.as_ref());
+    if let Some(recorded) = difficulty.and_then(Difficulty::parse) {
+        if recorded > task.effective() {
+            task = recorded.into();
+        }
+    }
+    let difficulty = task.effective();
     let gate = |m: &WorkerModel| -> Result<ResolvedEndpoint, String> {
         if let Some(block) = worker_block(&l.registry, &l.spec, &m.account, &m.model) {
             return Err(format!("{}: {block}", m.id));
@@ -512,8 +515,7 @@ fn choose_target(
             return Err(crate::worker_routing::pinned_difficulty_error(
                 &m.id,
                 m.max_difficulty,
-                difficulty,
-                difficulty.max_steps(),
+                task,
             ));
         }
         needs.check_pinned(m)?;

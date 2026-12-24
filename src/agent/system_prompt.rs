@@ -250,10 +250,10 @@ Workflow:
          Every agent gets at most 12 acceptable steps (`plan.steps`, each ending in a \
          result that serves the goal). Investigation \
          and code reading belong to the step they serve; never list them as \
-         steps of their own. The step count is the task's difficulty: 1-4 \
-         easy, 5-8 medium, 9-12 hard, and a task only runs on a worker model \
-         that takes its difficulty. Split a hard task with few steps into \
-         finer steps or smaller tasks; split work of more than 12 steps into \
+         steps of their own. The task's difficulty is the higher of the declared \
+         `plan.difficulty` and the step count (1-4 easy, 5-8 medium, 9-12 hard), and a \
+         task only runs on a worker model that takes it. Split a task above that into \
+         easier tasks; split work of more than 12 steps into \
          several tasks handed on in a chain or run in parallel. Size the split \
          by the highest difficulty currently available (stated with the worker \
          models below and in any refused dispatch): when only medium is \

@@ -374,6 +374,7 @@ fn report_section_order() {
 fn stepped_archive() -> tempfile::TempDir {
     let dir = tempfile::tempdir().unwrap();
     let plan = DispatchPlan {
+        declared_difficulty: None,
         v: PLAN_VERSION,
         goals: vec![
             DispatchGoal {
@@ -700,6 +701,7 @@ fn role_and_model_cannot_inject_amendments() {
 
 fn plan(steps: &[&str], min: Option<u64>, max: Option<u64>) -> DispatchPlan {
     DispatchPlan {
+        declared_difficulty: None,
         v: PLAN_VERSION,
         goals: vec![DispatchGoal {
             goal: "fix the bug".into(),
@@ -723,7 +725,7 @@ fn plan(steps: &[&str], min: Option<u64>, max: Option<u64>) -> DispatchPlan {
 }
 
 fn item(goals: serde_json::Value, steps: serde_json::Value) -> serde_json::Value {
-    serde_json::json!({"task": "t", "goals": goals, "plan": {"steps": steps}})
+    serde_json::json!({"task": "t", "goals": goals, "plan": {"difficulty": "easy", "steps": steps}})
 }
 
 fn goal(n: usize) -> serde_json::Value {
@@ -854,7 +856,7 @@ fn goals_zero_or_two_are_refused() {
             "{n}: {err}"
         );
     }
-    let missing = json!({"task": "t", "plan": {"steps": steps(1, 1)}});
+    let missing = json!({"task": "t", "plan": {"difficulty": "easy", "steps": steps(1, 1)}});
     assert!(plan_from_value(&missing, "")
         .unwrap_err()
         .contains("`goals` is required"));
@@ -1029,7 +1031,11 @@ fn archived_plan_accepts_max_size_escaped_text_but_rejects_oversized_files() {
         GOALS_MAX
     ];
     let steps = vec![json!({"text": "\0".repeat(PLAN_STEP_CHARS), "goal": 1}); PLAN_MAX_STEPS];
-    let plan = plan_from_value(&json!({"goals": goals, "plan": {"steps": steps}}), "").unwrap();
+    let plan = plan_from_value(
+        &json!({"goals": goals, "plan": {"difficulty": "easy", "steps": steps}}),
+        "",
+    )
+    .unwrap();
     write_plan(dir.path(), &plan).unwrap();
     assert_eq!(load_plan(dir.path()), Some(plan));
     let path = dir.path().join(PLAN_FILE);
@@ -1110,25 +1116,25 @@ fn goal_tags_are_normalised_and_rendered() {
     assert_eq!(normalize_tag("   "), None);
     let v = serde_json::json!({"task": "t", "goals": [
         {"goal": "g", "acceptance": "ok", "tag": " Data  Fix "}],
-        "plan": {"steps": [{"text": "s", "goal": 1}]}});
+        "plan": {"difficulty": "easy", "steps": [{"text": "s", "goal": 1}]}});
     let p = plan_from_value(&v, "").unwrap();
     assert_eq!(p.tag(), Some("data-fix"));
     assert!(render_plan_section(&p).contains("   Tag: data-fix\n"));
     let long = serde_json::json!({"task": "t", "goals": [
         {"goal": "g", "acceptance": "ok", "tag": "x".repeat(41)}],
-        "plan": {"steps": [{"text": "s", "goal": 1}]}});
+        "plan": {"difficulty": "easy", "steps": [{"text": "s", "goal": 1}]}});
     assert!(plan_from_value(&long, "")
         .unwrap_err()
         .contains("goals[0].tag"));
     let none = serde_json::json!({"task": "t", "goals": [{"goal": "g", "acceptance": "ok"}],
-        "plan": {"steps": [{"text": "s", "goal": 1}]}});
+        "plan": {"difficulty": "easy", "steps": [{"text": "s", "goal": 1}]}});
     assert_eq!(plan_from_value(&none, "").unwrap().tag(), None);
 }
 
 fn scoped(extra: serde_json::Value) -> serde_json::Value {
     let mut v = serde_json::json!({"task": "t", "goals": [
         {"goal": "g", "acceptance": "ok"}],
-        "plan": {"steps": [{"text": "s", "goal": 1}]}});
+        "plan": {"difficulty": "easy", "steps": [{"text": "s", "goal": 1}]}});
     v.as_object_mut()
         .unwrap()
         .extend(extra.as_object().unwrap().clone());
@@ -1216,4 +1222,43 @@ fn invalid_scope_values_name_the_field_and_choices() {
     }
     let err = plan_from_value(&scoped(serde_json::json!({"intent": "x"})), "tasks[1]").unwrap_err();
     assert!(err.starts_with("`tasks[1].intent`"), "{err}");
+}
+
+#[test]
+fn declared_difficulty_is_required_and_the_higher_of_it_and_the_band_wins() {
+    use crate::agent::difficulty::Difficulty;
+    let with = |declared: serde_json::Value, n: usize| {
+        let mut v = item(goal(1), steps(n, 1));
+        v["plan"]["difficulty"] = declared;
+        plan_from_value(&v, "chain[0]")
+    };
+    for bad in [serde_json::Value::Null, "trivial".into(), 2.into()] {
+        let err = with(bad, 1).unwrap_err();
+        assert!(
+            err.starts_with("`chain[0].plan.difficulty` is required"),
+            "{err}"
+        );
+    }
+    for (declared, n, want) in [
+        ("hard", 1, Difficulty::Hard),
+        ("medium", 4, Difficulty::Medium),
+        ("easy", 5, Difficulty::Medium),
+        ("medium", 9, Difficulty::Hard),
+    ] {
+        assert_eq!(with(declared.into(), n).unwrap().difficulty(), want);
+    }
+
+    // The declared value is stored; a file without it still loads by steps.
+    let dir = tempfile::tempdir().unwrap();
+    write_plan(dir.path(), &with("hard".into(), 1).unwrap()).unwrap();
+    let loaded = load_plan(dir.path()).unwrap();
+    assert_eq!(loaded.declared_difficulty, Some(Difficulty::Hard));
+    std::fs::write(
+        dir.path().join(PLAN_FILE),
+        r#"{"v":2,"goals":[{"goal":"g","acceptance":"a"}],"steps":[{"text":"s"}]}"#,
+    )
+    .unwrap();
+    let old = load_plan(dir.path()).unwrap();
+    assert_eq!(old.declared_difficulty, None);
+    assert_eq!(old.difficulty(), Difficulty::Easy);
 }
