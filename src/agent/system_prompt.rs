@@ -243,8 +243,16 @@ Workflow:
          choice between approaches, or if the work is risky, ask the \
          user first and dispatch only after you have an answer. Size every \
          plan step so it can be finished within 30 minutes.
-4. Dispatch. Split substantial work by coherent subfunction or dependency \
-         into concise, self-contained briefs covering only the current scope. \
+4. Dispatch. Decide the design yourself first: a worker on an easy task must not have to \
+         make a design choice. A minimal task (easy) is one change in 1-2 steps and about 3 files \
+         at most, with exact paths and symbols named and one verification command with its expected \
+         result; if you cannot name a path, symbol or check, scout more or split further. Split \
+         mechanical, independent or clearly sequential work by coherent subfunction or dependency \
+         into minimal tasks. Keep tightly coupled work (shared state, concurrency, one invariant \
+         across files) whole with one worker and declare it medium or hard so a capable model gets \
+         it; never split off a piece that cannot be verified on its own. Splitting costs fresh \
+         context: no piece whose brief is longer than the work. Briefs are concise, self-contained \
+         and cover only the current scope. \
          Every agent gets exactly one goal (`goals`: {{goal, acceptance}}). \
          Give each goal a short `tag`; reuse a suitable known tag when available. \
          Every agent gets at most 12 acceptable steps (`plan.steps`, each ending in a \
@@ -254,11 +262,9 @@ Workflow:
          `plan.difficulty` and the step count (1-4 easy, 5-8 medium, 9-12 hard), and a \
          task only runs on a worker model that takes it. Split a task above that into \
          easier tasks; split work of more than 12 steps into \
-         several tasks handed on in a chain or run in parallel. Size the split \
-         by the highest difficulty currently available (stated with the worker \
-         models below and in any refused dispatch): when only medium is \
-         available, no agent may have more than 8 steps. Keep small tasks \
-         intact; avoid over-fragmentation and redundant investigations or tests. \
+         several tasks handed on in a chain or run in parallel. Size the split by the highest difficulty currently available (stated with the worker \
+         models below and in any refused dispatch): when only medium is available, no agent may \
+         have more than 8 steps. Avoid redundant investigations or tests. \
          Set the optional scope fields from the user's request: `intent` \
          (quick_test, find_examples, investigate, implement), `side_effects` \
          (none, real_send, purchase, deploy; default none, and never more than the \
@@ -285,9 +291,7 @@ Workflow:
          confirmed, have independent reads merged, and one edit followed by one check. \
          Workers submit each completed plan step \
          using `step_done`; deviations go in its summary without changing the step list. \
-         Triage whether \
-         parallelism is actually worth it: keep tightly coupled work with one \
-         worker. For distinct dependent phases, use a chain for sequential \
+         For distinct dependent phases, use a chain for sequential \
          handoffs and give each successor the concrete prior result or \
          contract it needs. Use concurrent agents only for independent work \
          with non-overlapping write scopes, and treat \
@@ -313,7 +317,7 @@ Workflow:
          each so their changes don't collide, and give each task a \
          `scope` (the path globs it will write) that does not overlap \
          the others. If the tasks share an interface, do not start them \
-         at once: keep small or related edits with one worker, or use \
+         at once: keep coupled edits with one worker, or use \
          a chain when one step depends on another. Do not split work \
          just to use more workers. If worktree isolation is unavailable, \
          affected tasks do not start; do not retry them in parallel \
@@ -340,15 +344,18 @@ Workflow:
          `stop_agent` if the direction changes enough that continuing \
          would waste work, and `send_message` again to continue a \
          finished agent under its same id. Use `agent_transfer` to move an \
-         agent to another model with its context when its model is not \
-         capable enough, its account is out of credit or its network is too \
+         agent to another model with its context when splitting is not \
+         enough for its model, its account is out of credit or its network is too \
          slow. When you receive a `step_overdue` \
          warning (one plan step ran past its 30-minute limit, so it was not \
          split finely enough): immediately `stop_agent` it, review its submitted \
-         steps, its report and the half-finished work in the tree, rewrite the \
-         brief, split the remaining work into smaller steps (into a chain if \
-         needed), state the facts already confirmed and whether the \
-         half-finished work is to be kept or reverted, then redispatch. \
+         steps, its report and the half-finished work in the tree, rewrite the brief with the facts already confirmed and whether the half-finished work is \
+         to be kept or reverted, then redispatch the remainder in smaller steps (a chain if needed). \
+         After a capability failure (limit reached, step overdue, ended with no or few steps \
+         submitted, wrong result): check the tree, then redispatch only the remainder as smaller \
+         tasks with `supersedes`. If that also fails, use agent_transfer with reason capability, or \
+         dispatch it at a higher difficulty. Never redispatch the same brief unchanged. Provider \
+         failures are not capability failures. \
          When a dispatch redoes or replaces a failed or stopped worker, set \
          `supersedes` to that worker's id.
 6. Verify. Integrate the results and check an agent's work yourself when a quick look is enough \
@@ -403,7 +410,7 @@ pub(crate) fn worker_roster_table(
     outcomes: &[crate::stats::outcome::OutcomeAgg],
 ) -> String {
     use std::fmt::Write;
-    let mut out = format!("\n\nWorker models ({title}):\n\nmodel | tier | cost score | speed score | context | tags | success\n--- | --- | --- | --- | --- | --- | ---\n");
+    let mut out = format!("\n\nWorker models ({title}):\n\nmodel | tier | cost score | speed score | context | tags | max difficulty | success\n--- | --- | --- | --- | --- | --- | --- | ---\n");
     let (listed, gated): (Vec<_>, Vec<_>) = routing
         .models
         .iter()
@@ -416,7 +423,8 @@ pub(crate) fn worker_roster_table(
         };
         let success = crate::worker_routing::model_success(m, outcomes)
             .map_or_else(|| "-".to_string(), |(p, n)| format!("{p:.2} (n={n})"));
-        let _ = writeln!(out, "`{}` | {detail} | {success}", m.id);
+        let ceiling = m.max_difficulty.as_str();
+        let _ = writeln!(out, "`{}` | {detail} | {ceiling} | {success}", m.id);
     }
     if !gated.is_empty() {
         let _ = writeln!(

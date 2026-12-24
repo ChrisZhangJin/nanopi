@@ -860,9 +860,69 @@ fn drop_partial_line(path: &Path) -> std::io::Result<()> {
     }
 }
 
-/// The line a failed report carries when the agent can be moved: a billing,
-/// authentication or connection failure after work was done.
-pub(super) fn transfer_hint(
+/// The one next-step line a finished worker's report may carry: moving it
+/// after a provider failure ([`transfer_hint`]), or else, after a capability
+/// failure, splitting the remainder (moving it once it was itself a redo).
+pub(super) fn failure_hint(
+    id: &str,
+    dir: &Path,
+    status: &str,
+    kind: Option<ErrorKind>,
+    endpoint: Option<&ResolvedEndpoint>,
+) -> Option<String> {
+    let moved = kind
+        .zip(endpoint)
+        .and_then(|(kind, ep)| transfer_hint(id, dir, kind, ep));
+    if moved.is_some() {
+        return moved;
+    }
+    let brief = std::fs::read_to_string(dir.join("brief.md")).unwrap_or_default();
+    let front = |key| crate::agent::brief::front_matter_get(&brief, key);
+    if front("stop_by").as_deref() == Some("user") {
+        return None;
+    }
+    let unsubmitted = || {
+        crate::agent::brief::load_plan(dir).is_some_and(|p| {
+            let done = crate::agent::brief::submitted_steps(dir, p.steps.len());
+            (done.count_ones() as usize) < p.steps.len()
+        })
+    };
+    let provider_fault = || {
+        kind.is_some_and(|k| k != ErrorKind::Other)
+            || crate::stats::outcome_archive::had_provider_failure(dir)
+    };
+    let incapable = match status {
+        "limit_reached" => true,
+        "completed" => !provider_fault() && unsubmitted(),
+        // A worker that never started has shown nothing about its ability.
+        "failed" => !provider_fault() && worked(dir) && unsubmitted(),
+        _ => false,
+    };
+    if !incapable {
+        return None;
+    }
+    Some(if front("supersedes").is_some_and(|v| !v.is_empty()) {
+        format!(
+            "This agent already redid another one and did not finish either. Move it to a \
+             stronger model: agent_transfer {{\"id\": \"{id}\", \"reason\": \"{}\"}}. Nothing \
+             was transferred automatically.",
+            TransferReason::Capability.as_str()
+        )
+    } else {
+        format!(
+            "Check the tree, then split the remaining steps into smaller tasks and redispatch \
+             them with \"supersedes\": \"{id}\". Nothing was redispatched automatically."
+        )
+    })
+}
+
+fn worked(dir: &Path) -> bool {
+    std::fs::metadata(dir.join("transcript.jsonl")).is_ok_and(|m| m.len() > 0)
+}
+
+/// The provider case: a billing, authentication or connection failure after
+/// work was done.
+fn transfer_hint(
     id: &str,
     dir: &Path,
     kind: ErrorKind,
@@ -874,9 +934,7 @@ pub(super) fn transfer_hint(
         ErrorKind::Network | ErrorKind::Connect => TransferReason::Network,
         _ => return None,
     };
-    let worked = std::fs::metadata(dir.join("transcript.jsonl")).is_ok_and(|m| m.len() > 0)
-        && replay_check(dir, endpoint).is_err();
-    worked.then(|| {
+    (worked(dir) && replay_check(dir, endpoint).is_err()).then(|| {
         format!(
             "This agent did work before it failed. It can be moved to another model with its \
              context: agent_transfer {{\"id\": \"{id}\", \"reason\": \"{}\"}} (or /agents \

@@ -1097,3 +1097,79 @@ async fn a_switch_prepared_for_an_older_route_is_refused() {
     assert!(out.is_error);
     assert!(transfer_records(&agent_dir(&l)).is_empty());
 }
+
+/// The capability hint: split first, move a redo, say nothing when the
+/// provider or the user ended the run.
+#[test]
+fn one_failure_hint_matches_how_the_worker_ended() {
+    use crate::tool::agent::transfer::failure_hint;
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let plan = crate::agent::brief::plan_from_value(
+        &json!({
+            "goals": [{"goal": "g", "acceptance": "a"}],
+            "plan": {"difficulty": "easy", "steps": [{"do": "one", "how": "h", "verify": "v"}]}
+        }),
+        "",
+    )
+    .unwrap();
+    crate::agent::brief::write_plan(d, &plan).unwrap();
+    std::fs::write(d.join("transcript.jsonl"), "x\n").unwrap();
+    let brief = |extra: &str| {
+        std::fs::write(d.join("brief.md"), format!("---\nid: a1\n{extra}---\n")).unwrap()
+    };
+    let hint = |status: &str, kind| failure_hint("a1", d, status, kind, None);
+    brief("");
+    for status in ["limit_reached", "completed", "failed"] {
+        let h = hint(status, None).unwrap();
+        assert!(h.contains("split the remaining steps") && h.contains("\"supersedes\": \"a1\""));
+        assert!(!h.contains("agent_transfer"), "{h}");
+    }
+    assert!(hint("failed", Some(ErrorKind::Other)).is_some());
+    for kind in [ErrorKind::Server, ErrorKind::RateLimit, ErrorKind::Billing] {
+        assert_eq!(hint("failed", Some(kind)), None);
+    }
+
+    brief("supersedes: a0\n");
+    let h = hint("limit_reached", None).unwrap();
+    assert!(h.contains("agent_transfer") && h.contains("\"reason\": \"capability\""));
+    assert!(!h.contains("split"), "{h}");
+
+    brief("stop_by: user\n");
+    assert_eq!(hint("limit_reached", None), None);
+
+    brief("");
+    std::fs::write(d.join("events.jsonl"), "{\"kind\":\"provider_failure\"}\n").unwrap();
+    assert_eq!(hint("completed", None), None);
+    std::fs::remove_file(d.join("events.jsonl")).unwrap();
+    std::fs::create_dir(d.join("steps")).unwrap();
+    std::fs::write(d.join("steps/01.md"), "done").unwrap();
+    assert_eq!(hint("completed", None), None);
+}
+
+#[tokio::test]
+async fn a_limit_reached_report_carries_the_hint_once() {
+    let limit = json!({"session_id":"s","model":"m","finish_reason":"stop","duration_ms":1,
+        "usage":{},"messages":[],"status":"limit_reached"});
+    let limit = format!("echo '{limit}'");
+    let (cwd, l) = setup(&worker(&limit, &limit));
+    let out = run(&l, cwd.path(), None).await;
+    let needle = "split the remaining steps";
+    assert_eq!(out.content.matches(needle).count(), 1, "{}", out.content);
+    assert_eq!(read(&l, "report.md").matches(needle).count(), 1);
+
+    // A redo records what it replaced, so its own failure says to move it.
+    let tool = AgentTool::with_parts(l.registry.clone(), l.spec.clone(), l.program.clone());
+    let ctx = ToolContext {
+        cwd: cwd.path().to_path_buf(),
+    };
+    let args = with_contract(json!({"task": "rest", "supersedes": "a1", "background": false}));
+    let out = tool.execute(args, &ctx).await.unwrap();
+    assert!(!out.content.contains(needle), "{}", out.content);
+    assert_eq!(
+        out.content.matches("agent_transfer {").count(),
+        1,
+        "{}",
+        out.content
+    );
+}

@@ -1089,9 +1089,7 @@ pub(super) async fn finalize_run(
         );
     }
 
-    let hint = failed_error_kind(&out)
-        .zip(endpoint.as_ref())
-        .and_then(|(kind, ep)| transfer_hint(id, dir, kind, ep));
+    let kind = failed_error_kind(&out);
     let status = out_status(&out).unwrap_or("failed").to_string();
     let state = match status.as_str() {
         "completed" => AgentState::Completed,
@@ -1106,15 +1104,7 @@ pub(super) async fn finalize_run(
         String::new()
     };
     ensure_report(&dir, &id, state, &error_text);
-    if let Some(hint) = hint {
-        let path = dir.join("report.md");
-        if let Ok(text) = std::fs::read_to_string(&path) {
-            if let Err(e) = write_private(&path, &format!("{text}\n\n{hint}\n")) {
-                crate::note!("nanopi: debug: cannot add the transfer hint: {e}");
-            }
-        }
-        notes.push(hint);
-    }
+    let hint = failure_hint(id, dir, &status, kind, endpoint.as_ref());
     // ISO-02: finish the worktree (commit/remove/merge/conflict) for
     // every terminal state, including failed/limit_reached — partial
     // work is never discarded. Blocking (shells out to `git`), so it
@@ -1163,6 +1153,16 @@ pub(super) async fn finalize_run(
         if let Some(m) = out.metadata.as_mut() {
             m["report_path"] = json!(report.to_string_lossy());
         }
+    }
+    // Added to the file only now, so the result text built above and the
+    // note below carry the hint once between them.
+    if let Some(hint) = hint {
+        if let Ok(text) = std::fs::read_to_string(&report) {
+            if let Err(e) = write_private(&report, &format!("{text}\n\n{hint}\n")) {
+                crate::note!("nanopi: debug: cannot add the failure hint: {e}");
+            }
+        }
+        notes.push(hint);
     }
     if let Some(m) = out.metadata.as_mut() {
         m["agent_id"] = json!(id);

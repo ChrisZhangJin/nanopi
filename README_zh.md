@@ -416,6 +416,10 @@ period = "month"            # day | week | month | total；默认 month
 
 ### Profile 与跨账号模型池
 
+每个模型都有难度上限，在 `/account`（Models 页，展开模型）里设置；**所有模型默认是 `hard`**。
+弱模型需要手动设为 `easy`，否则仍会接到困难任务。编排者能看到这些上限，会为弱模型拆出可验证的小任务；
+遇到能力不足导致的失败时，先把剩余工作拆得更小，仍失败再转交给更强的模型。
+
 使用 `/profile create <名字>` 或 `/profile edit [名字]` 选择固定的编排者模型、可多选的
 worker 模型池和工作偏好。TUI 中会打开编辑面板：首页列出各项及当前值，
 Enter 进入某项，"Review changes" 显示旧值 → 新值和警告，再选 `Back`/`Cancel`/`Save`。

@@ -130,7 +130,14 @@ or `hard` (design choices, cross-module coupling, concurrency, data safety, or
 an open investigation or review). The effective difficulty is the higher of that
 value and the step band (1–4 easy, 5–8 medium, 9–12 hard); only worker models
 whose ceiling covers it run the task. `plan.json` files without the field are
-rated by steps alone. A worker started from such a brief
+rated by steps alone. Each model's ceiling is set in `/account` and defaults to
+`hard`; set a weak model to `easy` so that it only receives minimal tasks (one
+change, 1–2 steps, about 3 files, one verification). The orchestrator sees the
+ceilings in its worker table. When a worker fails for lack of capability
+(limit reached, or ended with unsubmitted steps and no provider fault), its
+report suggests splitting the remainder and redispatching with `supersedes`, or,
+for an agent that was itself such a redo, `agent_transfer` with reason
+`capability`. Nothing happens automatically. A worker started from such a brief
 gets the worker-only `step_done` tool and calls it right after each step:
 `step_done({step, summary, files?, checks?})` writes `steps/NN.md` (the step's `do` line,
 goal and acceptance, UTC completion time, summary, files, checks) and a `step`

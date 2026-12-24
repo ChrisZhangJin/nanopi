@@ -91,7 +91,7 @@ pub fn count_failed_checks(step_md: &str) -> u32 {
 
 /// Any `provider_failure` event in `events.jsonl` (approximation of an
 /// account-level provider fault).
-fn had_provider_failure(dir: &Path) -> bool {
+pub(crate) fn had_provider_failure(dir: &Path) -> bool {
     let Ok(text) = std::fs::read_to_string(dir.join("events.jsonl")) else {
         return false;
     };

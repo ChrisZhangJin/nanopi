@@ -95,6 +95,11 @@ pub(super) fn note_supersedes(reg: &AgentRegistry, item: &AgentItem, prepared: &
         crate::note!("nanopi: debug: supersedes: {old} cannot supersede itself");
         return;
     }
+    // Read by the failure hint: a redo that fails again is moved, not split.
+    if let Err(e) = crate::agent::brief::update_front_matter(&prepared.dir, &[("supersedes", old)])
+    {
+        crate::note!("nanopi: debug: supersedes: {e}");
+    }
     if !reg.snapshot().iter().any(|e| e.id == old) {
         crate::note!("nanopi: debug: supersedes: unknown agent {old} in this run");
     }

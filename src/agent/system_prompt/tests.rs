@@ -31,7 +31,9 @@ fn worker_roster_shows_success_column() {
     };
     let t = worker_roster_table(&r, "default", &[row]);
     assert!(
-        t.contains("| tags | success\n--- | --- | --- | --- | --- | --- | ---\n"),
+        t.contains(
+            "| tags | max difficulty | success\n--- | --- | --- | --- | --- | --- | --- | ---\n"
+        ),
         "{t}"
     );
     let line = |id: &str| {
@@ -46,7 +48,15 @@ fn worker_roster_shows_success_column() {
         custom.ends_with(" (n=10)") && custom.contains(" | 0.8"),
         "{custom}"
     );
-    assert!(worker_roster(&r).contains("| tags | success\n"));
+    assert!(worker_roster(&r).contains("| tags | max difficulty | success\n"));
+    // Every row has the header's column count and its effective ceiling.
+    let mut capped = r.clone();
+    capped.models[0].max_difficulty = crate::agent::difficulty::Difficulty::Easy;
+    let t = worker_roster_table(&capped, "default", &[]);
+    let rows: Vec<_> = t.lines().filter(|l| l.starts_with('`')).collect();
+    assert!(rows.iter().all(|l| l.matches(" | ").count() == 7), "{t}");
+    assert!(rows[0].ends_with(" | easy | -"), "{t}");
+    assert!(rows[1..].iter().all(|l| l.ends_with(" | hard | -")), "{t}");
 }
 
 #[test]
@@ -410,9 +420,22 @@ fn orchestrator_prompt_guides_decomposition_and_handoffs() {
         "Split a task above that into",
         "more than 12 steps into",
         "highest difficulty currently available",
-        "Keep small tasks intact",
-        "avoid over-fragmentation and redundant investigations or tests",
-        "keep tightly coupled work with one worker",
+        "Decide the design yourself first",
+        "one change in 1-2 steps and about 3 files at most",
+        "exact paths and symbols named",
+        "one verification command with its expected result",
+        "scout more or split further",
+        "into minimal tasks",
+        "Keep tightly coupled work",
+        "declare it medium or hard",
+        "cannot be verified on its own",
+        "no piece whose brief is longer than the work",
+        "redispatch only the remainder as smaller tasks with `supersedes`",
+        "agent_transfer with reason capability",
+        "at a higher difficulty",
+        "Never redispatch the same brief unchanged",
+        "Provider failures are not capability failures",
+        "Avoid redundant investigations or tests",
         "use a chain for sequential handoffs",
         "concrete prior result or contract",
         "non-overlapping write scopes",
@@ -420,6 +443,13 @@ fn orchestrator_prompt_guides_decomposition_and_handoffs() {
         "Integrate the results",
     ] {
         assert!(p.contains(phrase), "missing {phrase:?}: {p}");
+    }
+    for gone in [
+        "Keep small tasks intact",
+        "over-fragmentation",
+        "Triage whether",
+    ] {
+        assert!(!p.contains(gone), "unexpected {gone:?}: {p}");
     }
     assert!(!p.contains("update its plan file"));
     assert!(!p.contains("plan.json"));

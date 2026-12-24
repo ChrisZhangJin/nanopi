@@ -558,6 +558,12 @@ vision = true   # remove the key for automatic
 
 ### Worker routing
 
+Each model has a difficulty ceiling, set in `/account` (Models tab, expanded
+model); **every model defaults to `hard`**. Set a weak model to `easy`, or it
+still receives hard tasks. The orchestrator sees the ceilings, splits work into
+small verifiable tasks for weak models, and after a capability failure splits
+the remainder further before transferring it to a stronger model.
+
 Use `/profile create <name>` or `/profile edit [name]` to pick an
 **Orchestrator**, a multiselect **Workers** roster, and a work preference. In the TUI this opens an editor
 overlay: a home screen lists each section with its current value; Enter opens
