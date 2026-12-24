@@ -454,6 +454,56 @@ fn opt_str_field(it: &Value, prefix: &str, key: &str) -> Result<Option<String>, 
     }
 }
 
+/// Fields a `tasks`/`chain` item takes from the top-level schema.
+const BATCH_FIELDS: [&str; 13] = [
+    "agent",
+    "role",
+    "tools",
+    "model",
+    "goals",
+    "intent",
+    "side_effects",
+    "max_actions",
+    "report",
+    "plan",
+    "description",
+    "name",
+    "supersedes",
+];
+
+/// One `tasks`/`chain` item: [`BATCH_FIELDS`] and `differing` copied from the
+/// top-level properties without their descriptions (so the structure cannot
+/// drift), then `differing`'s own short text and the `extra` fields.
+fn batch_item(top: &Value, differing: &[(&str, Option<&str>)], extra: Value) -> Value {
+    let shared = BATCH_FIELDS.iter().map(|key| (*key, None));
+    let mut props = serde_json::Map::new();
+    for (key, text) in shared.chain(differing.iter().copied()) {
+        let mut field = top[key].clone();
+        strip_descriptions(&mut field);
+        if let Some(text) = text {
+            field["description"] = text.into();
+        }
+        props.insert(key.into(), field);
+    }
+    if let Value::Object(extra) = extra {
+        props.extend(extra);
+    }
+    json!({"type": "object", "properties": props, "required": ["task", "goals", "plan"]})
+}
+
+/// Remove the `description` annotations; a property *named* `description`
+/// holds an object and stays.
+fn strip_descriptions(schema: &mut Value) {
+    match schema {
+        Value::Object(map) => {
+            map.retain(|key, value| key != "description" || !value.is_string());
+            map.values_mut().for_each(strip_descriptions);
+        }
+        Value::Array(items) => items.iter_mut().for_each(strip_descriptions),
+        _ => {}
+    }
+}
+
 #[async_trait]
 impl Tool for AgentTool {
     // An agent spawns a whole `nanopi` process; like `bash`, what it
@@ -463,6 +513,8 @@ impl Tool for AgentTool {
     }
 
     fn spec(&self) -> ToolSpec {
+        // Each field is explained once, on the top-level (single mode) schema;
+        // `batch_item` derives the `tasks`/`chain` copies from it.
         let routing = self
             .spec
             .as_ref()
@@ -492,7 +544,7 @@ impl Tool for AgentTool {
         });
         let plan_schema = json!({
             "type": "object",
-            "description": "required: the agent's steps (1-12), each ending in a checkable result. Fold investigation and code reading into the step they serve; do not list them as steps. The step count sets the task's difficulty (1-4 easy, 5-8 medium, 9-12 hard), and only worker models that take that difficulty run it. More than 12 steps: split into several tasks (chain or parallel). `estimated_calls`: {min?, max?}, optional: your estimate of the model requests the worker will need, shown as an estimate, never a quota.",
+            "description": "required: the agent's steps (1-12), each ending in a checkable result. Fold investigation and code reading into the step they serve; do not list them as steps. The step count sets the task's difficulty (1-4 easy, 5-8 medium, 9-12 hard), and only worker models that take that difficulty run it; a task harder than all of them is refused with the highest difficulty available. Too hard, or more than 12 steps: split into several smaller tasks (chain or parallel). `estimated_calls`: {min?, max?}, optional: your estimate of the model requests the worker will need, shown as an estimate, never a quota.",
             "properties": {
                 "steps": {
                     "type": "array",
@@ -527,18 +579,9 @@ impl Tool for AgentTool {
                 "agent that runs in an isolated context window (a separate nanopi ",
                 "process). Give it a complete, self-contained task: the agent sees ",
                 "none of your conversation. It returns a capped report, not its ",
-                "transcript. `agent` is optional — omit it to use the built-in ",
-                "general-purpose agent; name one of the markdown files in ",
-                "~/.nanopi/agents (user) or .nanopi/agents (project) to use a ",
-                "predefined agent instead. The default agent_scope is \"user\"; ",
-                "\"project\"/\"both\" require a trusted project. Prefer one agent ",
+                "transcript. Prefer one agent ",
                 "working through a sequence of dependent steps (chain mode) over ",
                 "several short, separate dispatches.\n\n",
-                "Every agent gets a contract: `goals` (exactly one, {goal, acceptance}) and ",
-                "`plan.steps` (1-12, each {text}). The step count is the task's ",
-                "difficulty: 1-4 easy, 5-8 medium, 9-12 hard. A task harder than every ",
-                "available worker model takes is refused with the highest difficulty ",
-                "available; split it into smaller tasks (chain or parallel) to fit. ",
                 "Put repeated verification (builds, tests, lint, diff --check, packaging) ",
                 "only in the last step; earlier steps only read and edit locally. Keep a ",
                 "small task's brief short: give the facts already confirmed, merge ",
@@ -563,12 +606,9 @@ impl Tool for AgentTool {
                 "- chain: {chain: [{task, goals, plan, agent?, role?, tools?, model?, ",
                 "description?, cwd?}, ...]} — runs sequentially; the literal ",
                 "`{previous}` in each task is replaced by the prior step's output ",
-                "(empty for the first step); stops at the first failed step.\n\n",
-                "`background` works in every mode. In the background the call returns ",
-                "at once (single: the agent id; parallel: one id per task; chain: a chain ",
-                "id with its queued steps), and each agent's report arrives in the ",
-                "conversation when it finishes (a chain also ends with one ",
-                "[chain cN finished: ...] notice)."
+                "(empty for the first step); stops at the first failed step.\n",
+                "Fields inside `tasks`/`chain` items mean the same as the top-level ",
+                "fields of the same name."
             )
             .into(),
             parameters: json!({
@@ -576,11 +616,11 @@ impl Tool for AgentTool {
                 "properties": {
                     "agent": {
                         "type": "string",
-                        "description": "optional: name of a predefined agent file; omit to use the built-in general-purpose agent."
+                        "description": "optional: name of a predefined agent, a markdown file in ~/.nanopi/agents (user) or .nanopi/agents (project); omit to use the built-in general-purpose agent."
                     },
                     "task": {
                         "type": "string",
-                        "description": "single mode: the task to delegate. Be specific and self-contained: the agent shares none of your context."
+                        "description": "single mode: the task to delegate, beside `goals` and `plan`."
                     },
                     "role": {
                         "type": "string",
@@ -615,62 +655,10 @@ impl Tool for AgentTool {
                         "type": "string",
                         "description": "id of an earlier agent in this run that this dispatch redoes (its outcome counts against its model)"
                     },
-                    "tasks": {
-                        "type": "array",
-                        "description": "parallel mode: run these agents concurrently (max 8; up to 4 at a time).",
-                        "items": {
-                            "type": "object",
-                            "properties": {
-                                "agent": {"type": "string", "description": "optional: name of a predefined agent file; omit to use the built-in general-purpose agent."},
-                                "task": {"type": "string", "description": "Task to delegate to the agent."},
-                                "cwd": {"type": "string", "description": "Optional working directory for this agent."},
-                                "role": {"type": "string", "description": "optional: role prompt for this agent (added to the general-purpose prompt, or replacing a named agent's prompt)."},
-                                "tools": {"type": "array", "items": {"type": "string"}, "description": "optional: exactly these tools (by name); `agent` is never allowed. `step_done` is automatic; do not list it."},
-                                "model": model,
-                                "goals": goals_schema,
-                    "intent": intent,
-                    "side_effects": side_effects,
-                    "max_actions": max_actions,
-                    "report": report,
-                                "plan": plan_schema,
-                                "description": {"type": "string", "description": "optional: short label (aim for 3-6 words; may be truncated if longer), shown in listings."},
-                                "name": {"type": "string", "description": "optional: the agent's name, shown to the user in place of its id: pick the one that suits the task from this session's agent names in your instructions; never reuse one."},
-                                "isolation": {"type": "string", "enum": ["worktree"], "description": "optional: run this task in its own git worktree/branch; merged into the main tree through a serialized queue when it finishes. The task is not dispatched if isolation is unavailable."},
-                                "scope": {"type": "array", "items": {"type": "string"}, "description": "optional: path globs this task will write (e.g. [\"src/net/**\"]). Advisory: told to the agent, and overlapping scopes across the batch produce a warning."},
-                                "supersedes": {"type": "string", "description": "id of an earlier agent in this run that this dispatch redoes (its outcome counts against its model)"}
-                            },
-                            "required": ["task", "goals", "plan"]
-                        }
-                    },
-                    "chain": {
-                        "type": "array",
-                        "description": "chain mode: run these agents in order. Use the literal `{previous}` in a task to inject the prior step's output.",
-                        "items": {
-                            "type": "object",
-                            "properties": {
-                                "agent": {"type": "string", "description": "optional: name of a predefined agent file; omit to use the built-in general-purpose agent."},
-                                "task": {"type": "string", "description": "Task with optional {previous} placeholder for prior output."},
-                                "cwd": {"type": "string", "description": "Optional working directory for this agent."},
-                                "role": {"type": "string", "description": "optional: role prompt for this agent (added to the general-purpose prompt, or replacing a named agent's prompt)."},
-                                "tools": {"type": "array", "items": {"type": "string"}, "description": "optional: exactly these tools (by name); `agent` is never allowed. `step_done` is automatic; do not list it."},
-                                "model": model,
-                                "goals": goals_schema,
-                    "intent": intent,
-                    "side_effects": side_effects,
-                    "max_actions": max_actions,
-                    "report": report,
-                                "plan": plan_schema,
-                                "description": {"type": "string", "description": "optional: short label (aim for 3-6 words; may be truncated if longer), shown in listings."},
-                                "name": {"type": "string", "description": "optional: the agent's name, shown to the user in place of its id: pick the one that suits the task from this session's agent names in your instructions; never reuse one."},
-                                "supersedes": {"type": "string", "description": "id of an earlier agent in this run that this dispatch redoes (its outcome counts against its model)"}
-                            },
-                            "required": ["task", "goals", "plan"]
-                        }
-                    },
                     "agent_scope": {
                         "type": "string",
                         "enum": ["user", "project", "both"],
-                        "description": "Which agent directories to search. Default \"user\"."
+                        "description": "Which agent directories to search. Default \"user\"; \"project\"/\"both\" require a trusted project."
                     },
                     "cwd": {
                         "type": "string",
@@ -678,11 +666,31 @@ impl Tool for AgentTool {
                     },
                     "background": {
                         "type": "boolean",
-                        "description": "any mode: if true, return immediately (single: {id, state, archive_path}; parallel: one {id, name, state, archive_path} per task; chain: a chain id and its queued steps) and run the agents in the background; each report is injected into your context when that agent finishes, and a chain ends with a final chain notice. Default true in the interactive TUI, false otherwise; pass false to wait for the result. Never poll or sleep waiting for background agents."
+                        "description": "any mode: if true, return immediately (single: {id, state, archive_path}; parallel: one {id, name, state, archive_path} per task; chain: a chain id and its queued steps) and run the agents in the background; each report is injected into your context when that agent finishes, and a chain also ends with one [chain cN finished: ...] notice. Default true in the interactive TUI, false otherwise; pass false to wait for the result. Never poll or sleep waiting for background agents."
                     }
                 }
             }),
         };
+        let top = &mut spec.parameters["properties"];
+        let tasks = batch_item(
+            top,
+            &[
+                ("task", None),
+                ("cwd", Some("working directory; default: the current one.")),
+                ("isolation", Some("own git worktree/branch, merged into the main tree through a serialized queue on finish; not dispatched if unavailable.")),
+            ],
+            json!({"scope": {"type": "array", "items": {"type": "string"}, "description": "optional: path globs this task will write (e.g. [\"src/net/**\"]). Advisory: told to the agent, and overlapping scopes across the batch produce a warning."}}),
+        );
+        let chain = batch_item(
+            top,
+            &[
+                ("task", Some("may use `{previous}`.")),
+                ("cwd", Some("working directory; default: the current one.")),
+            ],
+            json!({}),
+        );
+        top["tasks"] = json!({"type": "array", "items": tasks});
+        top["chain"] = json!({"type": "array", "items": chain});
         if routing.is_some() {
             // Profile routing chooses worker models in code; the orchestrator
             // has no model field to fill in.

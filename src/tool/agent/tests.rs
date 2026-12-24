@@ -764,8 +764,45 @@ fn spec_schema_exposes_inline_overrides_and_optional_agent() {
     }
 
     let desc = spec.description;
-    assert!(desc.contains("optional"));
+    assert!(props["agent"]["description"]
+        .as_str()
+        .unwrap()
+        .contains("optional"));
     assert!(desc.contains("sequence of dependent steps"));
+}
+
+/// `tasks`/`chain` items repeat the top-level fields without repeating their
+/// text, and differ from them in nothing but that text.
+#[test]
+fn batch_item_fields_match_the_top_level_structure() {
+    let params = AgentTool::default().spec().parameters;
+    let top = &params["properties"];
+    for (list, extra) in [("tasks", vec!["scope"]), ("chain", vec![])] {
+        let props = top[list]["items"]["properties"].as_object().unwrap();
+        for key in BATCH_FIELDS {
+            assert!(props.contains_key(key), "{list} lacks {key}");
+        }
+        for (key, field) in props {
+            if extra.contains(&key.as_str()) {
+                continue;
+            }
+            let (mut nested, mut shared) = (field.clone(), top[key].clone());
+            strip_descriptions(&mut nested);
+            strip_descriptions(&mut shared);
+            assert_eq!(nested, shared, "{list}.{key}");
+            if BATCH_FIELDS.contains(&key.as_str()) {
+                assert_eq!(*field, nested, "{list}.{key} repeats its text");
+            }
+        }
+    }
+}
+
+/// The spec goes out with every request: keep it from growing back.
+#[test]
+fn spec_stays_under_its_size_ceiling() {
+    let spec = AgentTool::default().spec();
+    let size = spec.description.len() + spec.parameters.to_string().len();
+    assert!(size <= 11_500, "agent spec is {size} bytes");
 }
 
 #[test]
