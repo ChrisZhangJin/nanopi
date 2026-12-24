@@ -21,12 +21,14 @@ fn build_returns_well_formed_html() {
             timestamp: "2026-08-08T10:00:00Z".into(),
             role: "user".into(),
             content: "hi".into(),
+            model: None,
         },
         SessionEntry::Message {
             id: "2".into(),
             timestamp: "2026-08-08T10:00:05Z".into(),
             role: "assistant".into(),
             content: "hello there".into(),
+            model: None,
         },
     ];
     let html = build(&hdr(), &entries);
@@ -45,6 +47,7 @@ fn build_escapes_html_content() {
         timestamp: "".into(),
         role: "user".into(),
         content: "<script>alert('x')</script>".into(),
+        model: None,
     }];
     let html = build(&hdr(), &entries);
     assert!(!html.contains("<script>alert"));
@@ -59,6 +62,7 @@ fn build_renders_all_entry_kinds() {
             timestamp: "".into(),
             role: "user".into(),
             content: "u".into(),
+            model: None,
         },
         SessionEntry::ToolCall {
             id: "2".into(),

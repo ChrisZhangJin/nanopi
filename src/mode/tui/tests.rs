@@ -11816,81 +11816,181 @@ fn turn_stamp_converts_offsets_and_rejects_bad_dates() {
     }
 }
 
-/// The time reuses the top padding row: same row count with, without and
-/// with an invalid time, for multi-line prompts and narrow screens too.
+/// The header reuses the top padding row: same row count with, without
+/// and with an invalid time, for multi-line prompts and narrow screens.
 #[test]
-fn user_card_stamp_adds_no_rows() {
+fn user_card_header_adds_no_rows() {
     let msg = "first line\nsecond line";
-    let rows = user_echo_rows(msg, Some(SENT_AT), 80);
+    let rows = user_echo_rows(msg, true, Some(SENT_AT), 80);
     let text: Vec<String> = rows.iter().map(|(l, _)| row_text(l)).collect();
-    let stamp = format!("  {}", local_sent_at());
+    let header = you_header();
     assert_eq!(
         text,
-        ["", stamp.as_str(), "  first line", "  second line", "", ""]
+        ["", header.as_str(), "  first line", "  second line", "", ""]
     );
     assert!(rows[1].1.is_some(), "inside the card");
-    assert_ne!(
-        rows[1].0.spans[0].style.fg, rows[2].0.spans[1].style.fg,
-        "muted next to the prompt"
-    );
+    let (you, time) = (rows[1].0.spans[0].style, rows[1].0.spans[1].style);
+    assert!(you.add_modifier.contains(Modifier::BOLD));
+    assert_ne!(you.fg, time.fg, "muted time");
+    assert_eq!(you.bg, rows[2].0.spans[1].style.bg, "on the card");
+    let exact = header_cols(&header);
     assert_eq!(
-        row_text(&user_echo_rows(msg, Some(SENT_AT), 21)[1].0),
-        stamp
+        row_text(&user_echo_rows(msg, true, Some(SENT_AT), exact)[1].0),
+        header
     );
-    for (sent_at, width) in [
-        (None, 80),
-        (Some(""), 80),
-        (Some("t"), 80),
-        (Some(SENT_AT), 20),
+    for (sent_at, width, want) in [
+        (None, 80, "  You"),
+        (Some(""), 80, "  You"),
+        (Some("t"), 80, "  You"),
+        (Some(SENT_AT), exact - 1, "  You"),
+        (Some(SENT_AT), 4, "  Y…"),
+        (Some(SENT_AT), 2, ""),
     ] {
-        let blank = user_echo_rows(msg, sent_at, width);
-        assert_eq!(blank.len(), rows.len());
-        assert_eq!(row_text(&blank[1].0), "", "{sent_at:?} at {width}");
+        let got = user_echo_rows(msg, true, sent_at, width);
+        assert_eq!(got.len(), rows.len());
+        assert_eq!(row_text(&got[1].0), want, "{sent_at:?} at {width}");
+    }
+    let report = user_echo_rows(msg, false, None, 80);
+    assert_eq!(row_text(&report[1].0), "");
+}
+
+#[test]
+fn reply_header_names_model_and_fits_narrow_screens() {
+    let time = local_sent_at();
+    let full = format!("◆ glm-5 · {time}");
+    let line = reply_header(Some("glm-5"), Some(SENT_AT), 80);
+    assert_eq!(row_text(&line), full);
+    let (name, stamp) = (line.spans[0].style, line.spans[1].style);
+    assert!(name.add_modifier.contains(Modifier::BOLD));
+    assert_ne!(name.fg, stamp.fg);
+    assert_ne!(
+        Some(name.fg),
+        Some(user_echo_rows("", true, None, 80)[1].0.spans[0].style.fg)
+    );
+    let exact = header_cols(&full);
+    for (model, sent_at, width, want) in [
+        (Some("glm-5"), Some(SENT_AT), exact, full.as_str()),
+        (Some("glm-5"), Some(SENT_AT), exact - 1, "◆ glm-5"),
+        (Some("glm-5"), Some("bad"), 80, "◆ glm-5"),
+        (None, None, 80, "◆ Assistant"),
+        (Some(""), None, 80, "◆ Assistant"),
+        (Some("模型模型"), None, 7, "◆ 模型…"),
+    ] {
+        let got = reply_header(model, sent_at, width);
+        assert_eq!(row_text(&got), want, "{model:?} at {width}");
+        assert!(got.width() <= width);
     }
 }
 
-/// A late first reply shows the send time, once; the reply adds none.
+fn header_cols(s: &str) -> usize {
+    Line::from(s.to_owned()).width()
+}
+
+fn you_header() -> String {
+    format!("  You · {}", local_sent_at())
+}
+
+fn replay_message(role: &str, content: &str, model: Option<&str>) -> session::SessionEntry {
+    session::SessionEntry::Message {
+        id: "m".into(),
+        timestamp: SENT_AT.into(),
+        role: role.into(),
+        content: content.into(),
+        model: model.map(str::to_owned),
+    }
+}
+
+/// A late first reply shows one header per message, live and replayed.
 #[test]
-fn delayed_echo_and_replay_show_the_original_time_once() {
+fn delayed_echo_and_replay_show_one_header_per_message() {
     let _g = crate::test_lock();
-    let stamp = format!("  {}", local_sent_at());
+    let you = you_header();
+    let model = format!("◆ m1 · {}", local_sent_at());
     let mut app = mkapp();
     app.pending_chat = Some(PendingChat {
         gate: ChatCommit::new(SENT_AT.into()),
         ..pending_chat("one\ntwo")
     });
-    let reply = || AgentEvent::TextDelta {
+    let delta = |text: &str| AgentEvent::TextDelta {
         content_index: 0,
-        text: "answer\n".into(),
+        text: text.into(),
+    };
+    let start = || AgentEvent::ReplyStart {
+        model: "m1".into(),
+        sent_at: SENT_AT.into(),
     };
     let live = held_rows(|term| {
-        on_agent_event(term, &mut app, AgentEvent::ChatCommitted).unwrap();
-        on_agent_event(term, &mut app, reply()).unwrap();
+        for ev in [
+            AgentEvent::ChatCommitted,
+            start(),
+            delta("ans"),
+            delta("wer\nmore\n"),
+            start(),
+            delta("second reply\n"),
+        ] {
+            on_agent_event(term, &mut app, ev).unwrap();
+        }
     });
-    assert_eq!(live[..6], ["", stamp.as_str(), "  one", "  two", "", ""]);
-    assert_eq!(live.iter().filter(|r| **r == stamp).count(), 1);
+    assert_eq!(live[..6], ["", you.as_str(), "  one", "  two", "", ""]);
+    assert_eq!(
+        live[6..],
+        [model.as_str(), "answer", "more", &model, "second reply"]
+    );
 
-    let message = |role: &str, content: &str, timestamp: &str| session::SessionEntry::Message {
-        id: "m".into(),
-        timestamp: timestamp.into(),
-        role: role.into(),
-        content: content.into(),
-    };
     let replayed = held_rows(|term| {
         let entries = [
-            message("user", "one\ntwo", SENT_AT),
-            message("assistant", "answer", SENT_AT),
-            message("user", "undated", ""),
-            message("user", "[agent a1 finished: done] ok", SENT_AT),
+            replay_message("user", "one\ntwo", None),
+            replay_message("assistant", "answer", Some("m1")),
+            replay_message("user", "[agent a1 finished: done] ok", None),
+            replay_message("assistant", session::ABORTED_REPLY, None),
         ];
-        replay_history(term, &mut app, &entries).unwrap();
+        replay_history(term, &mut app, &entries, "old").unwrap();
     });
     assert_eq!(replayed[..6], live[..6], "replay draws the live card");
-    assert_eq!(replayed.iter().filter(|r| **r == stamp).count(), 1);
+    assert_eq!(replayed[6..8], [model.as_str(), "answer"]);
     assert_eq!(
         replayed.iter().filter(|r| r.contains(":04:05")).count(),
-        1,
-        "no time on replies, undated prompts or reports: {replayed:#?}"
+        2,
+        "no header on reports or the abort marker: {replayed:#?}"
+    );
+}
+
+/// Sessions without a per-message model use the header model and recorded
+/// switches, including switches older than the repaint cap.
+#[test]
+fn replay_names_old_replies_from_recorded_model_changes() {
+    let _g = crate::test_lock();
+    let change = |to: &str| session::SessionEntry::ModelChange {
+        timestamp: SENT_AT.into(),
+        from: "x".into(),
+        to: to.into(),
+    };
+    let reply = || replay_message("assistant", "a", None);
+    let old: session::SessionEntry = serde_json::from_str(
+        r#"{"type":"message","id":"m","timestamp":"t","role":"assistant","content":"a"}"#,
+    )
+    .unwrap();
+    assert!(!serde_json::to_string(&old).unwrap().contains("model"));
+    let time = local_sent_at();
+    let names = |app: &mut App, entries: &[session::SessionEntry], header: &str| {
+        held_rows(|term| replay_history(term, app, entries, header).unwrap())
+            .into_iter()
+            .filter(|r| r.starts_with('◆'))
+            .collect::<Vec<_>>()
+    };
+    let mut app = mkapp();
+    assert_eq!(
+        names(&mut app, &[reply(), change("b"), reply()], "a"),
+        [format!("◆ a · {time}"), format!("◆ b · {time}")]
+    );
+    assert_eq!(
+        names(&mut app, &[reply()], ""),
+        [format!("◆ Assistant · {time}")]
+    );
+    app.max_replay_entries = 1;
+    assert_eq!(
+        names(&mut app, &[change("b"), reply(), reply()], "a"),
+        [format!("◆ b · {time}")]
     );
 }
 
@@ -11916,7 +12016,7 @@ fn queued_and_taken_steers_keep_their_send_time() {
         };
         on_agent_event(term, &mut app, taken).unwrap();
     });
-    assert_eq!(rows[1], format!("  {}", local_sent_at()));
+    assert_eq!(rows[1], you_header());
 }
 
 /// Resume replay draws the same one line per call (no duration) and leaves
@@ -11937,7 +12037,7 @@ fn replayed_tool_calls_draw_one_line_and_no_panes() {
     .map(|v| serde_json::from_value(v).expect("session entry"))
     .collect();
     crate::mode::agent_panel::hold();
-    replay_history(&mut term, &mut app, &entries).unwrap();
+    replay_history(&mut term, &mut app, &entries, "m").unwrap();
     let held = crate::mode::agent_panel::release();
     assert!(held.is_empty(), "{} rows held", held.len());
     assert!(app.panes.think.is_empty());
@@ -12137,7 +12237,7 @@ fn trace_is_filled_by_replay_without_thinking() {
         },
     ];
     crate::mode::agent_panel::hold();
-    replay_history(&mut term, &mut app, &entries).unwrap();
+    replay_history(&mut term, &mut app, &entries, "m").unwrap();
     crate::mode::agent_panel::release();
     assert_eq!(app.trace.calls.len(), 1);
     assert_eq!(app.trace.calls[0].output, ["hi"]);

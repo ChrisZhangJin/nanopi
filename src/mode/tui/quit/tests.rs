@@ -411,6 +411,7 @@ fn msg(role: &str) -> session::SessionEntry {
         timestamp: "t".into(),
         role: role.into(),
         content: "x".into(),
+        model: None,
     }
 }
 

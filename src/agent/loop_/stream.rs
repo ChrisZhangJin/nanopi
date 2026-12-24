@@ -6,7 +6,8 @@ use super::*;
 /// through a collector task that also accumulates tool calls, text and
 /// the `Done` record, racing the stream against `cancel`.
 ///
-/// Returns `(cancelled, stream_result, calls, done, assistant_text)`.
+/// Returns `(cancelled, stream_result, calls, done, reply)`, where `reply`
+/// is the text and the time its first non-blank part arrived.
 ///
 /// Split out of `run_turn_inner` so its state lives behind a `Box::pin`
 /// rather than in the turn loop's frame: the `select!` over the stream
@@ -16,6 +17,7 @@ use super::*;
 /// the inline block's.
 pub(super) async fn stream_one_round(
     provider: &dyn Provider,
+    model: &str,
     context: &Context,
     tx: &mpsc::Sender<AgentEvent>,
     cancel: Option<&tokio_util::sync::CancellationToken>,
@@ -26,7 +28,7 @@ pub(super) async fn stream_one_round(
         Result<Usage, String>,
         Vec<ToolCall>,
         Option<(FinishReason, Usage)>,
-        String,
+        (String, Option<String>),
     ),
     AgentError,
 > {
@@ -43,10 +45,12 @@ pub(super) async fn stream_one_round(
             crate::diagnostics::provider_label(provider.id()),
         )
     });
+    let model = model.to_owned();
     let collect_task = tokio::spawn(async move {
         let mut calls: Vec<ToolCall> = Vec::new();
         let mut done: Option<(FinishReason, Usage)> = None;
         let mut assistant_text = String::new();
+        let mut reply_at: Option<String> = None;
         let mut thinking = Vec::new();
         let mut thinking_bytes = 0usize;
         while let Some(ev) = forward_rx.recv().await {
@@ -110,6 +114,16 @@ pub(super) async fn stream_one_round(
             match &ev {
                 AgentEvent::TextDelta { text, .. } => {
                     assistant_text.push_str(text);
+                    if reply_at.is_none() && !text.trim().is_empty() {
+                        let sent_at = time::now_iso8601();
+                        reply_at = Some(sent_at.clone());
+                        let _ = collector_tx
+                            .send(AgentEvent::ReplyStart {
+                                model: model.clone(),
+                                sent_at,
+                            })
+                            .await;
+                    }
                 }
                 AgentEvent::ToolCall { call, .. } => {
                     calls.push(call.clone());
@@ -124,7 +138,7 @@ pub(super) async fn stream_one_round(
             }
             let _ = collector_tx.send(ev).await;
         }
-        Ok::<_, AgentError>((calls, done, assistant_text))
+        Ok::<_, AgentError>((calls, done, (assistant_text, reply_at)))
     });
 
     // Run one streaming assistant turn. To make Esc interrupt
@@ -152,8 +166,8 @@ pub(super) async fn stream_one_round(
         r = provider.stream_turn(context, forward_tx) => (false, r),
     };
 
-    let (calls, done, assistant_text) = collect_task
+    let (calls, done, reply) = collect_task
         .await
         .map_err(|e| AgentError::Provider(format!("collect task: {e}")))??;
-    Ok((cancelled, stream_result, calls, done, assistant_text))
+    Ok((cancelled, stream_result, calls, done, reply))
 }

@@ -94,6 +94,14 @@ pub(super) fn on_agent_event(term: &mut Term, app: &mut App, ev: AgentEvent) -> 
             // display), and it must not be shown again later.
             render_prompt_echo(term, app, &text, sent_at.as_deref())?;
         }
+        AgentEvent::ReplyStart { model, sent_at } => {
+            // A blank partial line is the reply's own indentation.
+            if !app.stream_buf.trim().is_empty() {
+                flush_stream_buf(term, app)?;
+            }
+            end_thinking(app);
+            render_reply_header(term, Some(&model), Some(&sent_at))?;
+        }
         AgentEvent::TextDelta { text, .. } => {
             // Real assistant text → thinking is over, then accumulate + emit full lines through the
             // markdown parser.

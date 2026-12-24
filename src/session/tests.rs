@@ -36,6 +36,7 @@ fn roundtrip_all_entry_types() {
             timestamp: time::now_iso8601(),
             role: "user".into(),
             content: "hi".into(),
+            model: None,
         },
     )
     .unwrap();
@@ -67,6 +68,7 @@ fn roundtrip_all_entry_types() {
             timestamp: time::now_iso8601(),
             role: "assistant".into(),
             content: "ran ls".into(),
+            model: None,
         },
     )
     .unwrap();
@@ -252,6 +254,7 @@ fn fork_session_copies_history() {
             timestamp: time::now_iso8601(),
             role: "user".into(),
             content: "hi".into(),
+            model: None,
         },
     )
     .unwrap();
@@ -262,6 +265,7 @@ fn fork_session_copies_history() {
             timestamp: time::now_iso8601(),
             role: "assistant".into(),
             content: "hello".into(),
+            model: None,
         },
     )
     .unwrap();
@@ -305,6 +309,7 @@ fn fork_session_at_truncates_prefix_and_returns_selected_text() {
                 timestamp: time::now_iso8601(),
                 role: role.into(),
                 content: text.into(),
+                model: None,
             },
         )
         .unwrap();
@@ -351,12 +356,14 @@ fn tree_items_shows_all_display_types_with_role_labels() {
             timestamp: "".into(),
             role: "user".into(),
             content: "hi   there  \n friend".into(),
+            model: None,
         },
         SessionEntry::Message {
             id: "2".into(),
             timestamp: "".into(),
             role: "assistant".into(),
             content: "hello".into(),
+            model: None,
         },
         SessionEntry::ToolCall {
             id: "3".into(),
@@ -504,6 +511,7 @@ fn set_session_name_roundtrips() {
             timestamp: "".into(),
             role: "user".into(),
             content: "hello".into(),
+            model: None,
         },
     )
     .unwrap();
@@ -726,6 +734,7 @@ fn set_session_name_is_atomic_and_keeps_mode() {
                 timestamp: "".into(),
                 role: "user".into(),
                 content: format!("msg {i}"),
+                model: None,
             },
         )
         .unwrap();
@@ -831,6 +840,7 @@ fn preview_reader_matches_full_parse() {
         timestamp: "".into(),
         role: role.into(),
         content: content.into(),
+        model: None,
     };
     // 1: empty session.
     let (empty, _) = new_session(&cwd, "m", "http://x").unwrap();
@@ -965,6 +975,7 @@ fn idle_compact_attempts_replay_the_last_version_and_activity() {
             timestamp: "2026-12-01T00:00:00Z".into(),
             role: "user".into(),
             content: "hi".into(),
+            model: None,
         },
     )
     .unwrap();

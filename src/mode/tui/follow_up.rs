@@ -428,7 +428,7 @@ pub(super) async fn steer_or_queue(
     };
     match delivered {
         // Marked so it reads differently from a normal turn.
-        Ok(landed) => render_user_echo(term, &format!("[steer] {landed}"), None)?,
+        Ok(landed) => render_user_echo(term, &format!("[steer] {landed}"), false, None)?,
         Err(missed) => {
             crate::diagnostics::emit(
                 crate::diagnostics::Metric::SteerQueued,
@@ -444,7 +444,7 @@ pub(super) async fn steer_or_queue(
             // turn-completion handler starts it. Echoed as queued, not
             // as a steer, so the distinction is visible. The time comes
             // with the echo of the turn it starts, not twice.
-            render_user_echo(term, &format!("[queued] {missed}"), None)?;
+            render_user_echo(term, &format!("[queued] {missed}"), false, None)?;
             follow_up.push_back(QueuedTurn::Other(missed));
         }
     }

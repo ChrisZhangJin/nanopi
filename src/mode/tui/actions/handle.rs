@@ -533,7 +533,7 @@ pub(in crate::mode::tui) async fn handle_action(
         }
         KeyAction::ToggleAgentsStrip if !app.collapsed_reports.is_empty() => {
             while let Some(report) = app.collapsed_reports.pop_front() {
-                render_user_echo(term, &expand_agent_report(&report), None)?;
+                render_user_echo(term, &expand_agent_report(&report), false, None)?;
             }
         }
         KeyAction::ToggleAgentsStrip => {

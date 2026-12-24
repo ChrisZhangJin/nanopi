@@ -287,7 +287,7 @@ pub(super) fn collapsed_report_preview(term: &Term, app: &mut App, report: &str)
 }
 
 /// Echo a prompt; `sent_at` is its original send time. Agent reports
-/// are not user turns and carry no time.
+/// are not user turns and carry no header.
 pub(super) fn render_prompt_echo(
     term: &mut Term,
     app: &mut App,
@@ -296,9 +296,9 @@ pub(super) fn render_prompt_echo(
 ) -> Result<()> {
     if is_agent_report(msg) {
         let preview = collapsed_report_preview(term, app, msg);
-        render_user_echo(term, &preview, None)
+        render_user_echo(term, &preview, false, None)
     } else {
-        render_user_echo(term, msg, sent_at)
+        render_user_echo(term, msg, true, sent_at)
     }
 }
 
@@ -312,11 +312,75 @@ where
     Some(t.with_timezone(tz).format("%Y-%m-%d %H:%M:%S").to_string())
 }
 
-/// Rows of the user card as `(line, row_background)` pairs. The send
-/// time sits in the top padding row; it stays blank when the time is
-/// missing or invalid, or when `width` would wrap it into another row.
+/// `{lead}{name} · {time}` in one row of at most `width` columns: the time
+/// is left out when unknown or when it does not fit, then the name is cut
+/// with `…`, so a header never wraps.
+fn header_spans(
+    lead: &str,
+    name: &str,
+    sent_at: Option<&str>,
+    width: usize,
+    name_style: Style,
+    time_style: Style,
+) -> Vec<Span<'static>> {
+    let cols = |s: &str| Span::raw(s).width();
+    let room = width.saturating_sub(cols(lead));
+    let mut name = name.to_owned();
+    if cols(&name) > room {
+        while !name.is_empty() && cols(&name) + 1 > room {
+            name.pop();
+        }
+        if room > 0 {
+            name.push('…');
+        }
+    }
+    if name.is_empty() {
+        return Vec::new();
+    }
+    let time = sent_at
+        .and_then(|t| turn_stamp(t, &chrono::Local))
+        .map(|t| format!(" · {t}"))
+        .filter(|t| cols(&name) + cols(t) <= room);
+    let mut spans = vec![Span::styled(format!("{lead}{name}"), name_style)];
+    spans.extend(time.map(|t| Span::styled(t, time_style)));
+    spans
+}
+
+/// `◆ model · time` above a model reply; `Assistant` when the model was
+/// not recorded.
+pub(super) fn reply_header(
+    model: Option<&str>,
+    sent_at: Option<&str>,
+    width: usize,
+) -> Line<'static> {
+    let model = model.filter(|m| !m.is_empty()).unwrap_or("Assistant");
+    Line::from(header_spans(
+        "◆ ",
+        model,
+        sent_at,
+        width,
+        Style::default()
+            .fg(Color::Indexed(37))
+            .add_modifier(Modifier::BOLD),
+        Style::default().fg(Color::Indexed(66)),
+    ))
+}
+
+pub(super) fn render_reply_header(
+    term: &mut Term,
+    model: Option<&str>,
+    sent_at: Option<&str>,
+) -> Result<()> {
+    let width = usize::from(term.size()?.width);
+    insert_line(term, reply_header(model, sent_at, width))
+}
+
+/// Rows of the user card as `(line, row_background)` pairs. The `You`
+/// header sits in the top padding row, which stays blank for cards that
+/// are not a user turn (`you` false).
 pub(super) fn user_echo_rows(
     msg: &str,
+    you: bool,
     sent_at: Option<&str>,
     width: usize,
 ) -> Vec<(Line<'static>, Option<Style>)> {
@@ -325,18 +389,19 @@ pub(super) fn user_echo_rows(
     let user_bg = Style::default()
         .bg(Color::Indexed(238))
         .fg(Color::Indexed(255));
-    let stamp = sent_at
-        .and_then(|t| turn_stamp(t, &chrono::Local))
-        .map(|t| format!("  {t}"))
-        .filter(|t| t.len() <= width)
-        .unwrap_or_default();
-    let mut rows = vec![
-        (Line::from(""), None),
-        (
-            Line::from(vec![Span::styled(stamp, user_bg.fg(Color::Indexed(248)))]),
-            Some(user_bg),
-        ),
-    ];
+    let header = if you {
+        header_spans(
+            "  ",
+            "You",
+            sent_at,
+            width,
+            user_bg.fg(Color::Indexed(117)).add_modifier(Modifier::BOLD),
+            user_bg.fg(Color::Indexed(103)),
+        )
+    } else {
+        Vec::new()
+    };
+    let mut rows = vec![(Line::from(""), None), (Line::from(header), Some(user_bg))];
     rows.extend(msg.lines().map(|line| {
         (
             Line::from(vec![
@@ -352,9 +417,14 @@ pub(super) fn user_echo_rows(
 }
 
 /// Insert a PI-style gray card into scrollback.
-pub(super) fn render_user_echo(term: &mut Term, msg: &str, sent_at: Option<&str>) -> Result<()> {
+pub(super) fn render_user_echo(
+    term: &mut Term,
+    msg: &str,
+    you: bool,
+    sent_at: Option<&str>,
+) -> Result<()> {
     let width = usize::from(term.size()?.width);
-    for (line, bg) in user_echo_rows(msg, sent_at, width) {
+    for (line, bg) in user_echo_rows(msg, you, sent_at, width) {
         insert_line_bg(term, line, bg)?;
     }
     Ok(())
@@ -382,6 +452,7 @@ pub(super) fn replay_history(
     term: &mut Term,
     app: &mut App,
     entries: &[session::SessionEntry],
+    header_model: &str,
 ) -> Result<()> {
     // Ensure any live-streaming state is fresh (fenced-block toggle etc).
     app.md_state = crate::render::markdown::MdState::default();
@@ -398,6 +469,13 @@ pub(super) fn replay_history(
     // knows the screen isn't the whole story. `max_replay_entries` (from
     // config.toml) tunes the cap; 0 shows only the summary line.
     let cap = app.max_replay_entries;
+    // The recorded model in force where the repaint starts.
+    let mut model = header_model.to_owned();
+    for entry in &entries[..entries.len().saturating_sub(cap)] {
+        if let session::SessionEntry::ModelChange { to, .. } = entry {
+            model.clone_from(to);
+        }
+    }
     let entries: &[session::SessionEntry] = if entries.len() > cap {
         let hidden = entries.len() - cap;
         insert_line(
@@ -423,6 +501,7 @@ pub(super) fn replay_history(
                 role,
                 content,
                 timestamp,
+                model: reply_model,
                 ..
             } => match role.as_str() {
                 "user" => render_prompt_echo(term, app, content, Some(timestamp))?,
@@ -430,6 +509,14 @@ pub(super) fn replay_history(
                     // Feed a single big TextDelta so on_agent_event
                     // splits on newlines + renders through markdown
                     // exactly like the live streaming path.
+                    if !content.trim().is_empty() && content != session::ABORTED_REPLY {
+                        flush_stream_buf(term, app)?;
+                        render_reply_header(
+                            term,
+                            Some(reply_model.as_deref().unwrap_or(&model)),
+                            Some(timestamp),
+                        )?;
+                    }
                     let mut text = content.clone();
                     if !text.ends_with('\n') {
                         text.push('\n');
@@ -447,6 +534,7 @@ pub(super) fn replay_history(
                 }
                 _ => {}
             },
+            session::SessionEntry::ModelChange { to, .. } => model.clone_from(to),
             session::SessionEntry::ToolCall {
                 id,
                 tool_name,

@@ -164,12 +164,12 @@ impl StdoutRenderer {
         // once here rather than trusting nine arms to each remember.
         if !matches!(
             event,
-            AgentEvent::Start { .. } | AgentEvent::TextDelta { .. }
+            AgentEvent::Start { .. } | AgentEvent::ReplyStart { .. } | AgentEvent::TextDelta { .. }
         ) {
             self.color_armed = false;
         }
         match event {
-            AgentEvent::ChatCommitted => {}
+            AgentEvent::ChatCommitted | AgentEvent::ReplyStart { .. } => {}
             // Print mode never sends a `ManualSteer` marker (there is
             // no keyboard), so there is no pending area to redraw
             // from — and the text is already in the transcript the

@@ -144,6 +144,7 @@ fn session_fixture(
                 timestamp: crate::util::time::now_iso8601(),
                 role: role.into(),
                 content,
+                model: None,
             },
         )
         .unwrap();
@@ -708,6 +709,7 @@ fn append_exchange(agent: &Agent, answer_chars: usize) {
                 timestamp: crate::util::time::now_iso8601(),
                 role: role.into(),
                 content,
+                model: None,
             },
         )
         .unwrap();
@@ -846,6 +848,7 @@ fn append_user(agent: &Agent, user: &str, answer_chars: usize) {
                 timestamp: crate::util::time::now_iso8601(),
                 role: role.into(),
                 content,
+                model: None,
             },
         )
         .unwrap();

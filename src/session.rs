@@ -54,6 +54,11 @@ pub enum SessionError {
     IdAlreadyExists { id: String },
 }
 
+/// Stored in place of a reply the user interrupted; not model output.
+pub(crate) const ABORTED_REPLY: &str = "[Previous response was aborted by the user \
+     before completion. Ignore this turn and \
+     respond only to the next user message.]";
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type")]
 pub enum SessionEntry {
@@ -78,6 +83,10 @@ pub enum SessionEntry {
         timestamp: String,
         role: String, // "user" | "assistant"
         content: String,
+        /// Model that wrote an assistant reply. Absent for user turns and
+        /// in older sessions.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model: Option<String>,
     },
     #[serde(rename = "tool_call")]
     ToolCall {

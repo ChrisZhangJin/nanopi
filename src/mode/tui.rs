@@ -1235,7 +1235,7 @@ pub async fn run_tui_mode(
                 )]),
             )?;
             insert_line(&mut terminal, Line::from(""))?;
-            replay_history(&mut terminal, &mut app, &entries)?;
+            replay_history(&mut terminal, &mut app, &entries, &header.model)?;
             show_quit_resume_hint(&mut terminal, &entries)?;
             reattach::reattach_on_resume(&mut terminal, &mut app, &entries)?;
         }

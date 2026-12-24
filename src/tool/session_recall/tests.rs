@@ -19,6 +19,7 @@ fn message(role: &str, content: &str) -> SessionEntry {
         timestamp: "now".into(),
         role: role.into(),
         content: content.into(),
+        model: None,
     }
 }
 

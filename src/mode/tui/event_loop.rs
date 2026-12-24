@@ -257,7 +257,7 @@ pub(super) async fn run_app(
                 // must look like one. The attribution says whose.
                 for p in crate::plugin_send::take_echoes() {
                     // No time: it joins a running turn, not a new one.
-                    render_user_echo(term, &format!("[steer from {}] {}", p.plugin, p.text), None)?;
+                    render_user_echo(term, &format!("[steer from {}] {}", p.plugin, p.text), false, None)?;
                 }
                 // Watch sidecar events: notices are queued (one per
                 // watch) and only ever start a turn at a boundary pick

@@ -79,6 +79,7 @@ fn chat_fixture() -> (Agent, crate::ScratchPath) {
             timestamp: time::now_iso8601(),
             role: "user".into(),
             content: "older".into(),
+            model: None,
         },
     )
     .unwrap();
@@ -152,6 +153,21 @@ async fn manual_chat_withdraw_after_start_leaves_session_and_next_request_clean(
     assert!(!next.contains("withdraw-this") && !next.contains("aborted"));
     let (_, entries) = session::read_session(&path).unwrap();
     assert_eq!(entries.len(), 3);
+    // The shown header and the stored reply share one time and model.
+    let mut shown = Vec::new();
+    while let Ok(event) = rx.try_recv() {
+        if let AgentEvent::ReplyStart { model, sent_at } = event {
+            shown.push((model, sent_at));
+        }
+    }
+    let SessionEntry::Message {
+        timestamp, model, ..
+    } = &entries[2]
+    else {
+        panic!("reply not stored: {entries:?}");
+    };
+    assert_eq!(model.as_deref(), Some(agent.model.as_str()));
+    assert_eq!(shown, [(agent.model.clone(), timestamp.clone())]);
 }
 
 #[tokio::test]
@@ -200,6 +216,12 @@ async fn manual_chat_text_or_tool_commits_before_reply_and_preserves_interrupt()
                 rx.recv().await,
                 Some(AgentEvent::ThinkingDelta { .. })
             ));
+            if matches!(first, AgentEvent::TextDelta { .. }) {
+                assert!(matches!(
+                    rx.recv().await,
+                    Some(AgentEvent::ReplyStart { .. })
+                ));
+            }
             assert_eq!(
                 serde_json::to_value(rx.recv().await.unwrap()).unwrap(),
                 serde_json::to_value(&first).unwrap()
@@ -1158,6 +1180,7 @@ async fn session_recall_reads_the_running_session_only() {
         timestamp: "now".into(),
         role: "user".into(),
         content: text.into(),
+        model: None,
     };
     std::fs::write(&mine, "").unwrap();
     std::fs::write(&other, "").unwrap();
@@ -2204,6 +2227,7 @@ fn append_compaction_message(agent: &Agent, role: &str, content: String) {
             timestamp: time::now_iso8601(),
             role: role.into(),
             content,
+            model: None,
         },
     )
     .unwrap();
@@ -2922,6 +2946,7 @@ fn load_session_replays_compaction() {
                 timestamp: time::now_iso8601(),
                 role: (if i % 2 == 0 { "assistant" } else { "user" }).into(),
                 content: format!("m{i}"),
+                model: None,
             },
         )
         .unwrap();
@@ -2942,6 +2967,7 @@ fn load_session_replays_compaction() {
             timestamp: time::now_iso8601(),
             role: "user".into(),
             content: "after".into(),
+            model: None,
         },
     )
     .unwrap();
@@ -3306,6 +3332,7 @@ fn load_session_replays_tool_calls() {
             timestamp: time::now_iso8601(),
             role: "user".into(),
             content: "count folders in /home".into(),
+            model: None,
         },
     )
     .unwrap();
@@ -3316,6 +3343,7 @@ fn load_session_replays_tool_calls() {
             timestamp: time::now_iso8601(),
             role: "assistant".into(),
             content: "checking".into(),
+            model: None,
         },
     )
     .unwrap();
@@ -3347,6 +3375,7 @@ fn load_session_replays_tool_calls() {
             timestamp: time::now_iso8601(),
             role: "assistant".into(),
             content: "44 folders".into(),
+            model: None,
         },
     )
     .unwrap();
@@ -3403,6 +3432,7 @@ fn load_session_replays_tool_calls() {
             timestamp: time::now_iso8601(),
             role: "user".into(),
             content: "run it".into(),
+            model: None,
         },
     )
     .unwrap();

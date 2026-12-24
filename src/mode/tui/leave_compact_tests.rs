@@ -122,6 +122,7 @@ fn session(app: &mut App, dir: &std::path::Path, base: &str) -> Agent {
                 timestamp: crate::util::time::now_iso8601(),
                 role: role.into(),
                 content,
+                model: None,
             },
         )
         .unwrap();

@@ -342,6 +342,7 @@ fn resumed_session_outgoing_request_has_tools() {
             timestamp: time::now_iso8601(),
             role: "user".into(),
             content: "list this folder".into(),
+            model: None,
         },
     )
     .unwrap();

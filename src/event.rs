@@ -31,6 +31,10 @@ pub enum AgentEvent {
     /// Stream started; carries the empty assistant message skeleton id.
     Start { message_id: String },
 
+    /// The model's reply text begins: emitted once per provider round,
+    /// before its first non-blank `TextDelta`. Display metadata only.
+    ReplyStart { model: String, sent_at: String },
+
     /// Incremental text content (the model's words).
     TextDelta { content_index: u32, text: String },
 

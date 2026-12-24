@@ -303,9 +303,9 @@ pub(in crate::mode::tui) async fn session_actions(
             // so users see the full history they're picking up on
             // (matches PI's /resume — the whole conversation gets
             // repainted, not just a "resumed" marker).
-            let entries = match session::read_session(&path) {
-                Ok((_, e)) => e,
-                Err(_) => Vec::new(),
+            let (header_model, entries) = match session::read_session(&path) {
+                Ok((h, e)) => (h.model, e),
+                Err(_) => Default::default(),
             };
             // Clear visible screen first so the replay starts at the
             // top of the view. Scrollback stays; ESC[2J only clears
@@ -329,7 +329,7 @@ pub(in crate::mode::tui) async fn session_actions(
                 )]),
             )?;
             insert_line(term, Line::from(""))?;
-            replay_history(term, app, &entries)?;
+            replay_history(term, app, &entries, &header_model)?;
             show_quit_resume_hint(term, &entries)?;
             reattach::reattach_on_resume(term, app, &entries)?;
         }

@@ -195,6 +195,7 @@ impl Agent {
                 timestamp: time::now_iso8601(),
                 role: "user".into(),
                 content: content.clone(),
+                model: None,
             },
         )?;
         self.context.push_user_text(content);
@@ -291,6 +292,7 @@ impl Agent {
             timestamp: prompt.sent_at.map_or_else(time::now_iso8601, str::to_owned),
             role: "user".into(),
             content: effective_msg.clone(),
+            model: None,
         };
         let mut submission = if let Some(gate) = chat {
             Some(ChatSubmission {

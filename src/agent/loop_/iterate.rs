@@ -109,6 +109,7 @@ impl Agent {
                                     timestamp: time::now_iso8601(),
                                     role: "user".into(),
                                     content: text,
+                                    model: None,
                                 },
                             );
                         }
@@ -168,6 +169,7 @@ impl Agent {
                                         timestamp: sent_at.clone(),
                                         role: "user".into(),
                                         content: text.clone(),
+                                        model: None,
                                     },
                                 );
                                 let _ = tx
@@ -254,6 +256,7 @@ impl Agent {
                 .map(|_| (request_context.estimate_chars(), std::time::Instant::now()));
             let response = Box::pin(stream_one_round(
                 self.provider.as_ref(),
+                &self.model,
                 request_context,
                 tx,
                 cancel.as_ref(),
@@ -274,7 +277,8 @@ impl Agent {
                     usage,
                 });
             }
-            let (mut cancelled, stream_result, mut calls, done, assistant_text) = response?;
+            let (mut cancelled, stream_result, mut calls, done, reply) = response?;
+            let (assistant_text, reply_at) = reply;
             let round_req = crate::agent::worker_timeline::take_completed_request();
 
             if let Err(error) = &stream_result {
@@ -344,10 +348,7 @@ impl Agent {
                 // to reason about.
                 let _ = assistant_text;
                 let _ = calls;
-                let marker = "[Previous response was aborted by the user \
-                              before completion. Ignore this turn and \
-                              respond only to the next user message.]"
-                    .to_string();
+                let marker = session::ABORTED_REPLY.to_string();
                 session::append_entry(
                     &self.session_path,
                     &SessionEntry::Message {
@@ -355,6 +356,7 @@ impl Agent {
                         timestamp: time::now_iso8601(),
                         role: "assistant".into(),
                         content: marker.clone(),
+                        model: None,
                     },
                 )?;
                 self.context.push_assistant_text(marker);
@@ -490,7 +492,8 @@ impl Agent {
                         &self.session_path,
                         &SessionEntry::Message {
                             id: uuid::v7().to_string(),
-                            timestamp: time::now_iso8601(),
+                            timestamp: reply_at.unwrap_or_else(time::now_iso8601),
+                            model: Some(self.model.clone()),
                             role: "assistant".into(),
                             content: assistant_text.clone(),
                         },
