@@ -1429,3 +1429,54 @@ fn post_end_job_amend_raises_no_tool_overrun() {
     let tool = crate::watchdog::baseline::active_tool(&view).expect("the open job");
     assert_eq!((tool.id, tool.ph), (93, Phase::Job));
 }
+
+#[test]
+fn no_edits_warns_at_the_threshold_and_advises_a_stop_at_twice_it() {
+    use crate::agent::worker_timeline::{LiveView, Liveness};
+    use crate::watchdog::notifier::{Notice, WatchdogNotifier};
+    let evidence = |calls| {
+        let mut e = ev(LiveView {
+            has_worker: true,
+            liveness: Liveness::Alive,
+            ..LiveView::default()
+        });
+        e.calls_without_edit = calls;
+        e
+    };
+    let t = Thresholds::default();
+    let found = |calls, t: &Thresholds| {
+        evaluate(&evidence(calls), t)
+            .into_iter()
+            .filter(|f| f.rule == Rule::NoEdits)
+            .collect::<Vec<_>>()
+    };
+    assert!(found(None, &t).is_empty());
+    assert!(found(Some(39), &t).is_empty());
+    let off = Thresholds {
+        no_edit_calls: 0,
+        ..t.clone()
+    };
+    assert!(found(Some(500), &off).is_empty());
+
+    let mut notifier = WatchdogNotifier::default();
+    let now = std::time::Instant::now();
+    let mut reports = Vec::new();
+    for calls in [40, 41, 79, 80, 81] {
+        for n in notifier.observe("watchdog", &found(Some(calls), &t), now) {
+            if let Notice::Report {
+                message,
+                first,
+                escalated,
+                ..
+            } = n
+            {
+                reports.push((message, first, escalated));
+            }
+        }
+    }
+    assert_eq!(reports.len(), 2, "{reports:?}");
+    assert!(reports[0].0.contains("40 tool calls") && reports[0].0.contains("apply"));
+    assert!(reports[0].1 && !reports[0].2);
+    assert!(reports[1].0.contains("80 tool calls") && reports[1].0.contains("stop it"));
+    assert!(!reports[1].1 && reports[1].2);
+}

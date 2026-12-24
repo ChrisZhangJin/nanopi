@@ -11,6 +11,8 @@ use crate::agent_registry::AgentEntry;
 
 use super::baseline::RunKey;
 
+pub mod edits;
+
 /// One live agent as the warning scan sees it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AgentStatus {

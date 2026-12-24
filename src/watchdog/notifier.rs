@@ -108,6 +108,9 @@ pub enum Notice {
         severity: Severity,
         message: String,
         first: bool,
+        /// `no_edits` reached its second stage, whose advice differs: the
+        /// orchestrator is told again.
+        escalated: bool,
         observed: u64,
     },
     /// A reported warning has cleared: one scrollback line, nothing more.
@@ -197,6 +200,11 @@ impl WatchdogNotifier {
                 });
                 continue;
             }
+            let escalated = f.rule == Rule::NoEdits
+                && self
+                    .active
+                    .get(&key)
+                    .is_some_and(|p| p.warned && f.observed > p.observed);
             let (report, first) = match self.active.get(&key) {
                 None => (true, true),
                 Some(prev) if !prev.warned => (true, true),
@@ -253,6 +261,7 @@ impl WatchdogNotifier {
                     severity: f.severity,
                     message: f.message.clone(),
                     first,
+                    escalated,
                     observed: f.observed,
                 });
             }

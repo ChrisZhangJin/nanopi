@@ -43,6 +43,8 @@ fn with_view(state: &mut WatchdogState, entry: &AgentEntry, view: LiveView) {
             unknown_cache: UnknownCache::default(),
             planned_steps: None,
             terminal_steps: None,
+            edits: Default::default(),
+            calls_without_edit: None,
         },
     );
 }

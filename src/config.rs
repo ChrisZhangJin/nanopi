@@ -1026,6 +1026,9 @@ pub struct WatchdogSection {
     pub step_max_minutes: Option<u64>,
     pub unknown_pct: Option<u64>,
     pub unknown_min_secs: Option<u64>,
+    /// `no_edits`: tool calls of a task to change files with no file change;
+    /// 0 disables.
+    pub no_edit_calls: Option<u64>,
 }
 
 impl WatchdogSection {
@@ -1053,6 +1056,7 @@ impl WatchdogSection {
             step_max_minutes: b.step_max_minutes.or(a.step_max_minutes),
             unknown_pct: b.unknown_pct.or(a.unknown_pct),
             unknown_min_secs: b.unknown_min_secs.or(a.unknown_min_secs),
+            no_edit_calls: b.no_edit_calls.or(a.no_edit_calls),
         }
     }
 
@@ -1088,6 +1092,7 @@ impl WatchdogSection {
                 .map_or(d.step_max_ms, |m| m.saturating_mul(60_000)),
             unknown_pct: self.unknown_pct.unwrap_or(d.unknown_pct),
             unknown_min_ms: ms(self.unknown_min_secs, d.unknown_min_ms),
+            no_edit_calls: self.no_edit_calls.unwrap_or(d.no_edit_calls),
         }
     }
 }
@@ -1120,6 +1125,8 @@ pub struct WatchdogConfig {
     pub step_max_ms: u64,
     pub unknown_pct: u64,
     pub unknown_min_ms: u64,
+    /// `no_edits` threshold in tool calls; 0 disables.
+    pub no_edit_calls: u64,
 }
 
 impl Default for WatchdogConfig {
@@ -1150,6 +1157,7 @@ impl Default for WatchdogConfig {
             step_max_ms: 30 * 60_000,
             unknown_pct: 10,
             unknown_min_ms: 60_000,
+            no_edit_calls: 40,
         }
     }
 }

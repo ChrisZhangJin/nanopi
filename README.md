@@ -1029,7 +1029,10 @@ step that runs past 30 minutes (`[watchdog] step_max_minutes`) is a
 `step_overdue` warning, reported once per step, telling the orchestrator to
 stop the agent, review the brief and redispatch the rest in smaller steps; it
 is skipped while the agent is queued, paused, waiting to retry or between
-auto-continuations. A step submission
+auto-continuations. A worker whose task is
+to change files and has made 40 tool calls (`[watchdog] no_edit_calls`, 0
+disables) with no file change and no submitted step is a `no_edits` warning, and
+at twice that the advice is to stop it. A step submission
 also resets `no_progress`. General watchdog thresholds live in `[watchdog]`
 in `config.toml`.
 A finding is printed between turns (`⊙ a3: …`, warnings in yellow) and sent

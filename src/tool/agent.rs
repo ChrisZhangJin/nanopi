@@ -665,7 +665,7 @@ impl Tool for AgentTool {
                 "an interruption still requires the full report. Size ",
                 "each step to finish within 30 minutes; on a `step_overdue` warning stop ",
                 "the agent, review its work, split the rest into smaller steps and ",
-                "redispatch.\n\n",
+                "redispatch. On `no_edits`, message it to edit now; again: stop it.\n\n",
                 "Provide EXACTLY ONE of three modes:\n",
                 "- single: top-level `task`, `goals`, `plan` — one agent, returns its ",
                 "final answer.\n",

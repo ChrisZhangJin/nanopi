@@ -21,6 +21,7 @@ pub enum Rule {
     StepOverdue,
     StepsUnreported,
     UnknownHigh,
+    NoEdits,
 }
 
 impl Rule {
@@ -40,6 +41,7 @@ impl Rule {
             Self::StepOverdue => "step_overdue",
             Self::StepsUnreported => "steps_unreported",
             Self::UnknownHigh => "unknown_high",
+            Self::NoEdits => "no_edits",
         }
     }
 }
@@ -104,6 +106,8 @@ pub struct Thresholds {
     pub step_max_ms: u64,
     pub unknown_pct: u64,
     pub unknown_min_ms: u64,
+    /// `no_edits`: tool calls without a file change; 0 disables.
+    pub no_edit_calls: u64,
 }
 
 impl Default for Thresholds {
@@ -133,6 +137,7 @@ impl Thresholds {
             step_max_ms: c.step_max_ms,
             unknown_pct: c.unknown_pct,
             unknown_min_ms: c.unknown_min_ms,
+            no_edit_calls: c.no_edit_calls,
         }
     }
 }
@@ -175,6 +180,9 @@ pub struct Evidence {
     pub auto_continuing: bool,
     /// Step count of the archived `plan.json`; `None` without a valid plan.
     pub planned_steps: Option<u64>,
+    /// Tool calls of a task to change files that has changed none and
+    /// submitted no step (`evidence::edits`); `None` otherwise.
+    pub calls_without_edit: Option<u64>,
 }
 
 /// Expected time for the first step, before any step gives a pace.
@@ -587,6 +595,41 @@ pub fn evaluate(e: &Evidence, t: &Thresholds) -> Vec<Finding> {
             format!("{agent}/{proc}"),
             render(agent, "worker process exited without a final state".into()),
         );
+    }
+    // no_edits: a running worker whose task is to change files has made many
+    // calls and no change. `observed` is the stage reached, not the call
+    // count, so the notifier's doubling rule fires exactly at the second.
+    if let Some(calls) = e.calls_without_edit {
+        let limit = t.no_edit_calls;
+        if limit > 0 && calls >= limit && v.steps_done == 0 && v.liveness != Liveness::Dead {
+            let second = limit.saturating_mul(2);
+            let (stage, body) = if calls >= second {
+                (
+                    second,
+                    format!(
+                        "{calls} tool calls and still no file change — stop it, check the brief \
+                         and redispatch smaller, or transfer it"
+                    ),
+                )
+            } else {
+                (
+                    limit,
+                    format!(
+                        "{calls} tool calls and no file change yet — send it a message to apply \
+                         the decided approach now"
+                    ),
+                )
+            };
+            push(
+                Rule::NoEdits,
+                Severity::Warn,
+                stage,
+                limit,
+                Unit::Count,
+                agent.to_string(),
+                render(agent, body),
+            );
+        }
     }
     drop(push);
     push_counters(e, t, agent, &dispatch, &mut out);

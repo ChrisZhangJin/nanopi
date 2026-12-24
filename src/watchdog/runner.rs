@@ -16,6 +16,7 @@ use super::baseline::{
     active_baseline_key, active_tool, lookup_expect, repo_name, submit_samples, RecordedCalls,
     RunKey, ToolExpect, TranscriptDurations,
 };
+use super::evidence::edits::EditWatch;
 use super::evidence::{
     deterministic_warning, failure_runs, read_timeline, retry_counters, snapshot,
     timeline_scan_due, tool_has_output, unknown_share, warning_scan_due, UnknownCache,
@@ -58,6 +59,10 @@ pub struct AgentTimelineCache {
     /// Step count of `plan.json`, read once on the blocking pool.
     planned_steps: Option<Option<u64>>,
     terminal_steps: Option<(u64, u64)>,
+    /// The `no_edits` counter; travels with the read like `recorded`.
+    edits: EditWatch,
+    /// Tool calls without a file change (`None`: the rule does not apply).
+    pub calls_without_edit: Option<u64>,
 }
 
 /// What one blocking timeline read hands back to the UI tick.
@@ -74,6 +79,7 @@ type TimelineRead = (
     UnknownCache,
     Option<u64>,
     Option<(u64, u64)>,
+    (EditWatch, Option<u64>),
 );
 
 /// `(process, span id)` of the active tool call a [`ToolExpect`] is for.
@@ -351,6 +357,8 @@ pub fn poll_timelines(
                 unknown_cache: UnknownCache::default(),
                 planned_steps: None,
                 terminal_steps: None,
+                edits: EditWatch::default(),
+                calls_without_edit: None,
             });
         // Collect a finished read first: it hands back the reader and lines.
         if cache.pending.as_ref().is_some_and(|h| h.is_finished()) {
@@ -369,7 +377,10 @@ pub fn poll_timelines(
                         unknown_cache,
                         planned,
                         terminal_steps,
+                        (edits, calls_without_edit),
                     ))) => {
+                        cache.edits = edits;
+                        cache.calls_without_edit = calls_without_edit;
                         cache.planned_steps = Some(planned);
                         cache.terminal_steps = terminal_steps;
                         cache.recorded = seen;
@@ -414,6 +425,7 @@ pub fn poll_timelines(
         let mut unknown_cache = std::mem::take(&mut cache.unknown_cache);
         let prev_expect = cache.expect.clone();
         let known_plan = cache.planned_steps;
+        let mut edits = std::mem::take(&mut cache.edits);
         cache.pending = Some(tokio::task::spawn_blocking(move || {
             let view = read_timeline(&dir, &mut reader, &mut lines, now_mono);
             let counters = retry_counters(&lines, now_mono);
@@ -451,6 +463,7 @@ pub fn poll_timelines(
                 let done = crate::agent::brief::submitted_steps(&dir, total as usize).count_ones();
                 (u64::from(done), total)
             });
+            let calls_without_edit = edits.poll(&dir);
             (
                 reader,
                 lines,
@@ -464,6 +477,7 @@ pub fn poll_timelines(
                 unknown_cache,
                 planned,
                 terminal_steps,
+                (edits, calls_without_edit),
             )
         }));
     }
@@ -560,6 +574,7 @@ pub fn scan(
                             .find(|e| e.id == st.id)
                             .is_some_and(|e| report_is_terminal(&e.dir)),
                     planned_steps: cache.and_then(|c| c.planned_steps.flatten()),
+                    calls_without_edit: cache.and_then(|c| c.calls_without_edit),
                     // Same: only a dead process can be mistaken for a lost one.
                     auto_continuing: view_dead
                         && snap.iter().find(|e| e.id == st.id).is_some_and(|e| {
@@ -625,6 +640,7 @@ pub fn scan(
                 message,
                 severity,
                 first,
+                escalated,
                 agent,
                 key,
                 observed,
@@ -655,7 +671,7 @@ pub fn scan(
                 };
                 out.lines.push((format!("⊙ {message}"), tone));
                 out.line_agents.push(agent);
-                if first && severity == Severity::Warn {
+                if (first || escalated) && severity == Severity::Warn {
                     out.registry.push(format!("[watchdog] {message}"));
                 }
             }

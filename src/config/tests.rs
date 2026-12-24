@@ -1235,3 +1235,11 @@ fn compaction_resume_min_tokens_defaults_parses_and_merges() {
     let merged = merge(low, parse("[compaction]\nresume_min_tokens = 0"));
     assert_eq!(merged.resume_min_tokens(), 0);
 }
+
+#[test]
+fn no_edit_calls_defaults_to_40_and_zero_is_kept() {
+    let unset: Config = toml::from_str("").unwrap();
+    assert_eq!(unset.watchdog_config().no_edit_calls, 40);
+    let off: Config = toml::from_str("[watchdog]\nno_edit_calls = 0\n").unwrap();
+    assert_eq!(off.watchdog_config().no_edit_calls, 0);
+}

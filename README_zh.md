@@ -710,6 +710,8 @@ job 结束时高亮几秒，失败显示红色，红色 `!` 会一直保留到 `
 距上次提交（或开始）超过 max(预期×3, 20 分钟) 为 info（不再升为 warn）。单个计划步骤运行超过 30 分钟
 （`[watchdog] step_max_minutes`）为 `step_overdue` warn，每步只通知一次，提示编排者停止该 agent、审视 brief、
 把剩余工作拆成更细步骤后重新下发；排队、暂停、重试等待与自动续跑间隙不计。
+以改文件为任务的 worker 调用工具 40 次（`[watchdog] no_edit_calls`，0 为关闭）仍未改任何文件、
+也未提交步骤时，报 `no_edits` warn；到两倍次数时建议停掉它。
 步骤提交也算 `no_progress` 的进展。
 
 并行写代码的 agent 可以各自用一个 git worktree（`isolation: "worktree"`），
