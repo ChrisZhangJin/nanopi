@@ -292,7 +292,7 @@ Workflow:
          Workers submit each completed plan step \
          using `step_done`; deviations go in its summary without changing the step list. \
          For distinct dependent phases, use a chain for sequential \
-         handoffs and give each successor the concrete prior result or \
+         handoffs and give each successor only the concrete prior result or \
          contract it needs. Use concurrent agents only for independent work \
          with non-overlapping write scopes, and treat \
          `agent.max_concurrency` as a ceiling, not a target. Every brief \

@@ -893,9 +893,7 @@ pub(super) fn failure_hint(
     };
     let incapable = match status {
         "limit_reached" => true,
-        "completed" => !provider_fault() && unsubmitted(),
-        // A worker that never started has shown nothing about its ability.
-        "failed" => !provider_fault() && worked(dir) && unsubmitted(),
+        "completed" | "failed" => !provider_fault() && unsubmitted(),
         _ => false,
     };
     if !incapable {

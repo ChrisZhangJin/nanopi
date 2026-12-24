@@ -1130,6 +1130,9 @@ fn one_failure_hint_matches_how_the_worker_ended() {
         assert_eq!(hint("failed", Some(kind)), None);
     }
 
+    std::fs::remove_file(d.join("transcript.jsonl")).unwrap();
+    assert!(hint("failed", None).is_some());
+
     brief("supersedes: a0\n");
     let h = hint("limit_reached", None).unwrap();
     assert!(h.contains("agent_transfer") && h.contains("\"reason\": \"capability\""));
