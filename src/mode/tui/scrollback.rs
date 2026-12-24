@@ -82,7 +82,7 @@ pub(super) fn on_agent_event(term: &mut Term, app: &mut App, ev: AgentEvent) -> 
     match ev {
         AgentEvent::ChatCommitted => {
             if let Some((text, sent_at)) = commit_pending_chat(app) {
-                render_prompt_echo(term, app, &text, sent_at.as_deref())?;
+                render_prompt_echo(term, app, &text, sent_at.as_deref(), false)?;
             }
         }
         AgentEvent::SteerTaken { text, sent_at } => {
@@ -92,7 +92,7 @@ pub(super) fn on_agent_event(term: &mut Term, app: &mut App, ev: AgentEvent) -> 
             // allowed into scrollback — before this it existed only in
             // the dock's `Queued` area (sending it was never a
             // display), and it must not be shown again later.
-            render_prompt_echo(term, app, &text, sent_at.as_deref())?;
+            render_prompt_echo(term, app, &text, sent_at.as_deref(), false)?;
         }
         AgentEvent::ReplyStart { model, sent_at } => {
             // A blank partial line is the reply's own indentation.

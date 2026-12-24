@@ -2121,6 +2121,8 @@ impl PendingChat {
 #[derive(Debug, PartialEq, Eq)]
 enum QueuedTurn {
     Other(String),
+    /// Text the user did not type.
+    Notice(String),
     Chat {
         text: String,
         draft: String,
@@ -2132,13 +2134,14 @@ enum QueuedTurn {
 impl QueuedTurn {
     fn text(&self) -> &str {
         match self {
-            Self::Other(text) | Self::Chat { text, .. } => text,
+            Self::Other(text) | Self::Notice(text) | Self::Chat { text, .. } => text,
         }
     }
 
     fn into_action(self) -> KeyAction {
         match self {
             Self::Other(text) => KeyAction::StartTurn(text),
+            Self::Notice(text) => KeyAction::NoticeTurn(text),
             Self::Chat {
                 text,
                 draft,

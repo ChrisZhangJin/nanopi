@@ -22,6 +22,7 @@ fn build_returns_well_formed_html() {
             role: "user".into(),
             content: "hi".into(),
             model: None,
+            origin: None,
         },
         SessionEntry::Message {
             id: "2".into(),
@@ -29,6 +30,7 @@ fn build_returns_well_formed_html() {
             role: "assistant".into(),
             content: "hello there".into(),
             model: None,
+            origin: None,
         },
     ];
     let html = build(&hdr(), &entries);
@@ -48,6 +50,7 @@ fn build_escapes_html_content() {
         role: "user".into(),
         content: "<script>alert('x')</script>".into(),
         model: None,
+        origin: None,
     }];
     let html = build(&hdr(), &entries);
     assert!(!html.contains("<script>alert"));
@@ -63,6 +66,7 @@ fn build_renders_all_entry_kinds() {
             role: "user".into(),
             content: "u".into(),
             model: None,
+            origin: None,
         },
         SessionEntry::ToolCall {
             id: "2".into(),

@@ -31,6 +31,8 @@ pub(super) fn writer_loop(inner: Arc<Inner>, rx: mpsc::Receiver<Msg>) {
     let mut last_live = Instant::now() - LIVE_INTERVAL - HEARTBEAT;
     let mut dirty = false;
     let mut last_msg = Instant::now();
+    let mut close: Option<mpsc::Sender<()>> = None;
+    let mut closed = false;
     loop {
         let idle = if track.spans.is_empty() {
             Duration::from_millis(1000)
@@ -88,7 +90,7 @@ pub(super) fn writer_loop(inner: Arc<Inner>, rx: mpsc::Receiver<Msg>) {
         };
         let mut out: Vec<String> = Vec::new();
         if let Some(msg) = first {
-            take_msg(
+            close = take_msg(
                 &inner,
                 msg,
                 &mut out,
@@ -102,16 +104,18 @@ pub(super) fn writer_loop(inner: Arc<Inner>, rx: mpsc::Receiver<Msg>) {
         // Coalesce a burst into one append and one lock acquisition.
         for _ in 0..256 {
             match rx.try_recv() {
-                Ok(msg) => take_msg(
-                    &inner,
-                    msg,
-                    &mut out,
-                    &mut len,
-                    &mut soft,
-                    &mut cap_sent,
-                    &mut track,
-                    &mut dirty,
-                ),
+                Ok(msg) => {
+                    close = close.take().or(take_msg(
+                        &inner,
+                        msg,
+                        &mut out,
+                        &mut len,
+                        &mut soft,
+                        &mut cap_sent,
+                        &mut track,
+                        &mut dirty,
+                    ))
+                }
                 Err(_) => break,
             }
         }
@@ -123,13 +127,22 @@ pub(super) fn writer_loop(inner: Arc<Inner>, rx: mpsc::Receiver<Msg>) {
         // one atomic file replace per burst. `dirty` stays set, so the
         // change still lands on a later pass.
         let since = last_live.elapsed();
-        if (dirty && since >= LIVE_INTERVAL) || since >= HEARTBEAT {
+        if let Some(ack) = close.take() {
+            if dirty {
+                publish_live(&inner, &track, dirty);
+            }
+            closed = true;
+            let _ = ack.send(());
+        }
+        if !closed && ((dirty && since >= LIVE_INTERVAL) || since >= HEARTBEAT) {
             publish_live(&inner, &track, dirty);
             dirty = false;
             last_live = Instant::now();
         }
     }
-    publish_live(&inner, &track, true);
+    if !closed {
+        publish_live(&inner, &track, true);
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -142,7 +155,7 @@ pub(super) fn take_msg(
     cap_sent: &mut bool,
     track: &mut LiveTrack,
     dirty: &mut bool,
-) {
+) -> Option<mpsc::Sender<()>> {
     match msg {
         Msg::Flush(ack) => {
             if !out.is_empty() {
@@ -153,13 +166,14 @@ pub(super) fn take_msg(
             }
             let _ = ack.send(());
         }
+        Msg::Close(ack) => return Some(ack),
         Msg::Line(line) => {
             track.observe(&line);
             *dirty = true;
             if !admit(*len, *soft, *cap_sent, &line, &inner.caps) {
                 // A deliberate cap skip, not a queue/disk loss (finding 9).
                 inner.cap_rejected.fetch_add(1, Ordering::Relaxed);
-                return;
+                return None;
             }
             if *len >= inner.caps.soft {
                 *soft = true;
@@ -196,6 +210,7 @@ pub(super) fn take_msg(
             }
         }
     }
+    None
 }
 
 /// Cap policy (design §1.4): past the soft threshold `progress` samples and

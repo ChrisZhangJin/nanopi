@@ -204,6 +204,7 @@ fn last_keep_quit_needs_keep_and_no_later_message() {
         role: "user".into(),
         content: "hi".into(),
         model: None,
+        origin: None,
     };
     assert!(last_keep_quit(&[keep, msg]).is_none());
 }

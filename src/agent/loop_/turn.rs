@@ -13,6 +13,7 @@ impl Agent {
         let prompt = Prompt {
             text: user_msg,
             sent_at: None,
+            origin: None,
         };
         self.run_turn_observed(prompt, tx, cancel, steer_rx, None, None)
             .await
@@ -24,6 +25,7 @@ impl Agent {
         &mut self,
         user_msg: &str,
         sent_at: &str,
+        auto: bool,
         tx: &mpsc::Sender<AgentEvent>,
         cancel: tokio_util::sync::CancellationToken,
         steer_rx: mpsc::Receiver<SteerMessage>,
@@ -31,6 +33,7 @@ impl Agent {
         let prompt = Prompt {
             text: user_msg,
             sent_at: Some(sent_at),
+            origin: Some(if auto { "auto" } else { "user" }),
         };
         self.run_turn_observed(prompt, tx, Some(cancel), Some(steer_rx), None, None)
             .await
@@ -48,6 +51,7 @@ impl Agent {
         let prompt = Prompt {
             text: user_msg,
             sent_at: sent_at.as_deref(),
+            origin: Some("user"),
         };
         self.run_turn_observed(prompt, tx, Some(cancel), Some(steer_rx), None, Some(gate))
             .await
@@ -150,6 +154,7 @@ impl Agent {
         let prompt = Prompt {
             text: user_msg,
             sent_at: None,
+            origin: None,
         };
         self.run_turn_observed(prompt, tx, Some(cancel), Some(steer_rx), Some(pause), None)
             .await
@@ -196,6 +201,7 @@ impl Agent {
                 role: "user".into(),
                 content: content.clone(),
                 model: None,
+                origin: Some("auto".into()),
             },
         )?;
         self.context.push_user_text(content);
@@ -293,6 +299,7 @@ impl Agent {
             role: "user".into(),
             content: effective_msg.clone(),
             model: None,
+            origin: prompt.origin.map(str::to_owned),
         };
         let mut submission = if let Some(gate) = chat {
             Some(ChatSubmission {

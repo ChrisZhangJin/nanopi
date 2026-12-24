@@ -606,6 +606,7 @@ async fn a_blocked_or_too_small_target_leaves_a_running_agent_alone() {
                 role: "user".into(),
                 content: "x".repeat(8_000_000),
                 model: None,
+                origin: None,
             },
         )
         .unwrap();

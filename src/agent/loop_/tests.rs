@@ -80,6 +80,7 @@ fn chat_fixture() -> (Agent, crate::ScratchPath) {
             role: "user".into(),
             content: "older".into(),
             model: None,
+            origin: None,
         },
     )
     .unwrap();
@@ -1181,6 +1182,7 @@ async fn session_recall_reads_the_running_session_only() {
         role: "user".into(),
         content: text.into(),
         model: None,
+        origin: None,
     };
     std::fs::write(&mine, "").unwrap();
     std::fs::write(&other, "").unwrap();
@@ -2228,6 +2230,7 @@ fn append_compaction_message(agent: &Agent, role: &str, content: String) {
             role: role.into(),
             content,
             model: None,
+            origin: None,
         },
     )
     .unwrap();
@@ -2947,6 +2950,7 @@ fn load_session_replays_compaction() {
                 role: (if i % 2 == 0 { "assistant" } else { "user" }).into(),
                 content: format!("m{i}"),
                 model: None,
+                origin: None,
             },
         )
         .unwrap();
@@ -2968,6 +2972,7 @@ fn load_session_replays_compaction() {
             role: "user".into(),
             content: "after".into(),
             model: None,
+            origin: None,
         },
     )
     .unwrap();
@@ -3333,6 +3338,7 @@ fn load_session_replays_tool_calls() {
             role: "user".into(),
             content: "count folders in /home".into(),
             model: None,
+            origin: None,
         },
     )
     .unwrap();
@@ -3344,6 +3350,7 @@ fn load_session_replays_tool_calls() {
             role: "assistant".into(),
             content: "checking".into(),
             model: None,
+            origin: None,
         },
     )
     .unwrap();
@@ -3376,6 +3383,7 @@ fn load_session_replays_tool_calls() {
             role: "assistant".into(),
             content: "44 folders".into(),
             model: None,
+            origin: None,
         },
     )
     .unwrap();
@@ -3433,6 +3441,7 @@ fn load_session_replays_tool_calls() {
             role: "user".into(),
             content: "run it".into(),
             model: None,
+            origin: None,
         },
     )
     .unwrap();

@@ -110,6 +110,7 @@ impl Agent {
                                     role: "user".into(),
                                     content: text,
                                     model: None,
+                                    origin: Some("auto".into()),
                                 },
                             );
                         }
@@ -170,6 +171,7 @@ impl Agent {
                                         role: "user".into(),
                                         content: text.clone(),
                                         model: None,
+                                        origin: Some("user".into()),
                                     },
                                 );
                                 let _ = tx
@@ -357,6 +359,7 @@ impl Agent {
                         role: "assistant".into(),
                         content: marker.clone(),
                         model: None,
+                        origin: None,
                     },
                 )?;
                 self.context.push_assistant_text(marker);
@@ -496,6 +499,7 @@ impl Agent {
                             model: Some(self.model.clone()),
                             role: "assistant".into(),
                             content: assistant_text.clone(),
+                            origin: None,
                         },
                     )?;
                 }

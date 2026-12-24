@@ -20,6 +20,7 @@ fn message(role: &str, content: &str) -> SessionEntry {
         role: role.into(),
         content: content.into(),
         model: None,
+        origin: None,
     }
 }
 

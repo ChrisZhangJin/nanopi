@@ -143,7 +143,7 @@ fn the_plugin_overflow_is_drained_last_of_the_three_sources() {
 fn the_send_sink_is_republished_on_every_turn_not_once_at_startup() {
     let src = include_str!("actions/handle.rs");
     let arm = src
-        .split_once("start @ (KeyAction::StartTurn(_) | KeyAction::ChatTurn { .. }) => {")
+        .split_once("let auto = matches!(start, KeyAction::NoticeTurn(_));")
         .expect("the turn-start arm must exist")
         .1
         .split_once("KeyAction::RunPluginCommand {")
@@ -10338,7 +10338,7 @@ fn job_notice_opens_a_turn_when_idle() {
     )
     .expect("a turn");
     match next.into_action() {
-        KeyAction::StartTurn(text) => assert_eq!(text, notice),
+        KeyAction::NoticeTurn(text) => assert_eq!(text, notice),
         other => panic!("{other:?}"),
     }
 }
@@ -11921,6 +11921,7 @@ fn replay_message(role: &str, content: &str, model: Option<&str>) -> session::Se
         role: role.into(),
         content: content.into(),
         model: model.map(str::to_owned),
+        origin: None,
     }
 }
 
@@ -12389,4 +12390,97 @@ async fn agents_transfer_moves_the_agent_or_says_why_not() {
     let agent = l.registry.snapshot().remove(0);
     assert_eq!(agent.state, crate::agent_registry::AgentState::Completed);
     assert_eq!(agent.route.model.as_deref(), Some("org/fallback"));
+}
+
+// ── Who said it: `You` for typed text, `Notice` for the rest ─────────
+
+const JOB_NOTICE: &str = "[job j-1a2b exited 0 after 2s · 3 B output · use job_output to read]";
+const WATCHDOG_NOTICE: &str = "[watchdog] a2: no file change yet";
+
+fn recorded_text() -> Vec<String> {
+    crate::mode::agent_panel::release()
+        .into_iter()
+        .map(|r| r.spans.into_iter().map(|(t, _)| t).collect::<String>())
+        .collect()
+}
+
+#[tokio::test]
+async fn live_notices_are_headed_notice_and_typed_lookalikes_you() {
+    let _g = crate::test_lock();
+    for notice in [JOB_NOTICE, WATCHDOG_NOTICE] {
+        for typed in [false, true] {
+            let mut app = mkapp();
+            let mut term = test_term();
+            let turn = if typed {
+                QueuedTurn::Other(notice.into())
+            } else {
+                pick_follow_up(
+                    None,
+                    &mut VecDeque::new(),
+                    &mut VecDeque::from([ReportBatch::from(notice.to_string())]),
+                    &Default::default(),
+                )
+                .expect("a queued report")
+            };
+            let agent_slot: Arc<Mutex<Option<Agent>>> = Arc::new(Mutex::new(None));
+            crate::mode::agent_panel::hold();
+            handle_action(
+                turn.into_action(),
+                &mut app,
+                &mut term,
+                &agent_slot,
+                &mut None,
+                &mut None,
+                &mut VecDeque::new(),
+                &mut None,
+                &mut None,
+            )
+            .await
+            .unwrap();
+            let text = recorded_text();
+            let (want, other) = if typed {
+                ("  You · ", "Notice")
+            } else {
+                ("  Notice · ", "You")
+            };
+            assert!(text.iter().any(|l| l.starts_with(want)), "{text:?}");
+            assert!(!text.iter().any(|l| l.contains(other)), "{text:?}");
+        }
+    }
+}
+
+#[test]
+fn replayed_notices_are_headed_notice_with_and_without_a_stored_origin() {
+    let _g = crate::test_lock();
+    let replay = |content: &str, origin: Option<&str>| {
+        let mut line = serde_json::json!({"type": "message", "id": "m",
+            "timestamp": SENT_AT, "role": "user", "content": content});
+        if let Some(origin) = origin {
+            line["origin"] = origin.into();
+        }
+        let entry: session::SessionEntry = serde_json::from_value(line).unwrap();
+        let mut app = mkapp();
+        let mut term = test_term();
+        crate::mode::agent_panel::hold();
+        replay_history(&mut term, &mut app, &[entry], "m").unwrap();
+        recorded_text()
+            .into_iter()
+            .find(|l| l.starts_with("  You") || l.starts_with("  Notice"))
+            .expect("a header")
+    };
+    let retry = crate::mode::tui::goal::TURN_RETRY_NUDGE;
+    for notice in [
+        JOB_NOTICE,
+        WATCHDOG_NOTICE,
+        "[/loop self-paced · iteration 1]",
+        retry,
+    ] {
+        assert!(replay(notice, None).starts_with("  Notice · "), "{notice}");
+        assert!(
+            replay(notice, Some("user")).starts_with("  You · "),
+            "{notice}"
+        );
+    }
+    assert!(replay("any text", Some("auto")).starts_with("  Notice · "));
+    assert!(replay("hello", None).starts_with("  You · "));
 }

@@ -37,6 +37,7 @@ fn user(content: &str) -> SessionEntry {
         role: "user".into(),
         content: content.into(),
         model: None,
+        origin: None,
     }
 }
 

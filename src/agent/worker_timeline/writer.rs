@@ -8,6 +8,8 @@ use super::*;
 pub(super) enum Msg {
     Line(Box<TimelineLine>),
     Flush(mpsc::Sender<()>),
+    /// The process is exiting: publish the last snapshot, then no more.
+    Close(mpsc::Sender<()>),
 }
 
 pub(super) struct Inner {
@@ -144,7 +146,7 @@ pub fn shutdown(budget: Duration) -> bool {
             return false;
         }
         // A full queue rejects the flush message: retry until the deadline.
-        if writer.flush_within(left) {
+        if writer.close_within(left) {
             return true;
         }
         std::thread::sleep(
@@ -562,11 +564,21 @@ impl TimelineWriter {
     }
 
     pub(super) fn flush_within(&self, wait: Duration) -> bool {
+        self.ask(Msg::Flush, wait)
+    }
+
+    /// Like [`Self::flush_within`], but also waits for the snapshot replace:
+    /// exiting during it would leave a `timeline.<uuid>.tmp` behind.
+    pub(super) fn close_within(&self, wait: Duration) -> bool {
+        self.ask(Msg::Close, wait)
+    }
+
+    fn ask(&self, msg: fn(mpsc::Sender<()>) -> Msg, wait: Duration) -> bool {
         let Some(inner) = &self.inner else {
             return true;
         };
         let (tx, rx) = mpsc::channel();
-        if inner.tx.try_send(Msg::Flush(tx)).is_err() {
+        if inner.tx.try_send(msg(tx)).is_err() {
             return false;
         }
         rx.recv_timeout(wait).is_ok()

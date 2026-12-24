@@ -2251,3 +2251,29 @@ fn old_lines_without_token_fields_still_parse() {
     let back = serde_json::to_string(&line).unwrap();
     assert!(!back.contains("_tok"));
 }
+
+/// Exit must not cut a snapshot replace in half: once `close_within`
+/// returns, `timeline.live` is in place and is never rewritten.
+#[test]
+fn close_finishes_the_snapshot_and_leaves_no_temporary_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let worker =
+        TimelineWriter::start_seeded(dir.path().to_path_buf(), Caps::default(), None, true);
+    worker.boot();
+    assert!(worker.close_within(Duration::from_secs(10)));
+    assert!(dir.path().join(LIVE_FILE).exists());
+    let writes = || {
+        let inner = worker.inner.as_ref().unwrap();
+        inner.live_writes.load(Ordering::Relaxed)
+    };
+    let before = writes();
+    std::thread::sleep(Duration::from_millis(1100));
+    worker.boot();
+    drain(&worker);
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(writes(), before);
+    for entry in fs::read_dir(dir.path()).unwrap() {
+        let name = entry.unwrap().file_name().into_string().unwrap();
+        assert!(!name.ends_with(".tmp"), "{name}");
+    }
+}

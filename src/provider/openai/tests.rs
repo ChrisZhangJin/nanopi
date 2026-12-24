@@ -343,6 +343,7 @@ fn resumed_session_outgoing_request_has_tools() {
             role: "user".into(),
             content: "list this folder".into(),
             model: None,
+            origin: None,
         },
     )
     .unwrap();

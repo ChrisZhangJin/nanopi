@@ -87,6 +87,10 @@ pub enum SessionEntry {
         /// in older sessions.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         model: Option<String>,
+        /// Who wrote a user turn: `user` or `auto` (nanopi or a plugin).
+        /// Display only. Absent in older sessions and print-mode turns.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        origin: Option<String>,
     },
     #[serde(rename = "tool_call")]
     ToolCall {

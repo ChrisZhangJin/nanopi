@@ -257,7 +257,8 @@ pub(super) async fn run_app(
                 // must look like one. The attribution says whose.
                 for p in crate::plugin_send::take_echoes() {
                     // No time: it joins a running turn, not a new one.
-                    render_user_echo(term, &format!("[steer from {}] {}", p.plugin, p.text), false, None)?;
+                    let text = format!("[steer from {}] {}", p.plugin, p.text);
+                    render_notice_echo(term, &text, None)?;
                 }
                 // Watch sidecar events: notices are queued (one per
                 // watch) and only ever start a turn at a boundary pick
@@ -346,7 +347,7 @@ pub(super) async fn run_app(
                         app.retry_turn_starting = true;
                         dim_line(term, &format!("↻ retrying the turn ({}/{MAX_TURN_RETRIES})", r.attempt))?;
                         handle_action(
-                            KeyAction::StartTurn(TURN_RETRY_NUDGE.into()),
+                            KeyAction::NoticeTurn(TURN_RETRY_NUDGE.into()),
                             app, term, &agent_slot,
                             &mut ag_rx, &mut steer_tx_slot, &mut follow_up_slot, &mut cancel, &mut turn_task,
                         ).await?;
@@ -356,7 +357,7 @@ pub(super) async fn run_app(
                 }
                 if let Some(text) = poll_goal_and_loop(term, app, &agent_slot, idle).await? {
                     handle_action(
-                        KeyAction::StartTurn(text),
+                        KeyAction::NoticeTurn(text),
                         app, term, &agent_slot,
                         &mut ag_rx, &mut steer_tx_slot, &mut follow_up_slot, &mut cancel, &mut turn_task,
                     ).await?;

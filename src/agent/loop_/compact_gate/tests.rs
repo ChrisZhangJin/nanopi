@@ -145,6 +145,7 @@ fn session_fixture(
                 role: role.into(),
                 content,
                 model: None,
+                origin: None,
             },
         )
         .unwrap();
@@ -710,6 +711,7 @@ fn append_exchange(agent: &Agent, answer_chars: usize) {
                 role: role.into(),
                 content,
                 model: None,
+                origin: None,
             },
         )
         .unwrap();
@@ -849,6 +851,7 @@ fn append_user(agent: &Agent, user: &str, answer_chars: usize) {
                 role: role.into(),
                 content,
                 model: None,
+                origin: None,
             },
         )
         .unwrap();

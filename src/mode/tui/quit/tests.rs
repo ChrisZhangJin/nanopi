@@ -353,6 +353,7 @@ fn msg(role: &str) -> session::SessionEntry {
         role: role.into(),
         content: "x".into(),
         model: None,
+        origin: None,
     }
 }
 

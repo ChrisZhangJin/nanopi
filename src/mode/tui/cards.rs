@@ -286,20 +286,69 @@ pub(super) fn collapsed_report_preview(term: &Term, app: &mut App, report: &str)
     report_preview(report, width, &key)
 }
 
-/// Echo a prompt; `sent_at` is its original send time. Agent reports
-/// are not user turns and carry no header.
+/// Whether a stored user turn was written by software. Entries without an
+/// `origin` (older sessions, print mode) are recognised by the fixed
+/// prefixes nanopi itself writes.
+fn replayed_auto(content: &str, origin: Option<&str>) -> bool {
+    if let Some(origin) = origin {
+        return origin == "auto";
+    }
+    is_agent_report(content)
+        || crate::agent::loop_::compact_gate::is_synthetic_user_text(content)
+        || ["[watch ", "[/loop ", "[goal: the last turn failed "]
+            .iter()
+            .any(|p| content.starts_with(p))
+        || (content.starts_with("Goal: ")
+            && content.contains("Work toward this goal until it is met."))
+        || content == goal::TURN_RETRY_NUDGE
+}
+
+/// Echo a prompt; `sent_at` is its original send time. `auto` marks text
+/// the user did not type; agent reports carry no header.
 pub(super) fn render_prompt_echo(
     term: &mut Term,
     app: &mut App,
     msg: &str,
     sent_at: Option<&str>,
+    auto: bool,
 ) -> Result<()> {
-    if is_agent_report(msg) {
+    if !auto {
+        render_user_echo(term, msg, true, sent_at)
+    } else if is_agent_report(msg) {
         let preview = collapsed_report_preview(term, app, msg);
         render_user_echo(term, &preview, false, None)
     } else {
-        render_user_echo(term, msg, true, sent_at)
+        render_notice_echo(term, msg, sent_at)
     }
+}
+
+/// Insert a card for text the user did not type.
+pub(super) fn render_notice_echo(term: &mut Term, msg: &str, sent_at: Option<&str>) -> Result<()> {
+    let width = usize::from(term.size()?.width);
+    for (line, bg) in notice_rows(msg, sent_at, width) {
+        insert_line_bg(term, line, bg)?;
+    }
+    Ok(())
+}
+
+/// The user card with a muted `Notice` header in place of `You`.
+pub(super) fn notice_rows(
+    msg: &str,
+    sent_at: Option<&str>,
+    width: usize,
+) -> Vec<(Line<'static>, Option<Style>)> {
+    let mut rows = user_echo_rows(msg, false, None, width);
+    let (line, bg) = &mut rows[1];
+    let base = bg.unwrap_or_default();
+    *line = Line::from(header_spans(
+        "  ",
+        "Notice",
+        sent_at,
+        width,
+        base.fg(Color::Indexed(246)),
+        base.fg(Color::Indexed(103)),
+    ));
+    rows
 }
 
 /// `YYYY-MM-DD HH:mm:ss` in `tz` for a stored RFC 3339 time; `None` when
@@ -502,9 +551,13 @@ pub(super) fn replay_history(
                 content,
                 timestamp,
                 model: reply_model,
+                origin,
                 ..
             } => match role.as_str() {
-                "user" => render_prompt_echo(term, app, content, Some(timestamp))?,
+                "user" => {
+                    let auto = replayed_auto(content, origin.as_deref());
+                    render_prompt_echo(term, app, content, Some(timestamp), auto)?
+                }
                 "assistant" => {
                     // Feed a single big TextDelta so on_agent_event
                     // splits on newlines + renders through markdown

@@ -129,6 +129,8 @@ pub(crate) struct ChatCommit {
 struct Prompt<'a> {
     text: &'a str,
     sent_at: Option<&'a str>,
+    /// Stored as the user entry's `origin`.
+    origin: Option<&'static str>,
 }
 
 impl ChatCommit {

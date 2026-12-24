@@ -33,6 +33,7 @@ pub(in crate::mode::tui) async fn handle_action(
     if matches!(
         action,
         KeyAction::StartTurn(_)
+            | KeyAction::NoticeTurn(_)
             | KeyAction::ChatTurn { .. }
             | KeyAction::SteerTurn(_)
             | KeyAction::NewSession
@@ -189,7 +190,7 @@ pub(in crate::mode::tui) async fn handle_action(
             if let Some(text) = handle_goal_cmd(term, app, agent_slot, cmd)? {
                 if app.status != Status::Streaming && turn_task.is_none() {
                     Box::pin(handle_action(
-                        KeyAction::StartTurn(text),
+                        KeyAction::NoticeTurn(text),
                         app,
                         term,
                         agent_slot,
@@ -939,6 +940,9 @@ pub(in crate::mode::tui) async fn handle_action(
         KeyAction::StartTurn(msg) if compacting(app) || !app.compact_queue.is_empty() => {
             app.compact_queue.push_back(QueuedTurn::Other(msg));
         }
+        KeyAction::NoticeTurn(msg) if compacting(app) || !app.compact_queue.is_empty() => {
+            app.compact_queue.push_back(QueuedTurn::Notice(msg));
+        }
         // A manual steer never waits in the compaction queue and never
         // echoes into scrollback: it goes straight to the pending
         // ledger, where the dock shows it and ↑ can take it back. The
@@ -960,9 +964,14 @@ pub(in crate::mode::tui) async fn handle_action(
                 sent_at,
             });
         }
-        start @ (KeyAction::StartTurn(_) | KeyAction::ChatTurn { .. }) => {
+        start @ (KeyAction::StartTurn(_)
+        | KeyAction::NoticeTurn(_)
+        | KeyAction::ChatTurn { .. }) => {
+            let auto = matches!(start, KeyAction::NoticeTurn(_));
             let (msg, draft, sent_at) = match start {
-                KeyAction::StartTurn(msg) => (msg, None, crate::util::time::now_iso8601()),
+                KeyAction::StartTurn(msg) | KeyAction::NoticeTurn(msg) => {
+                    (msg, None, crate::util::time::now_iso8601())
+                }
                 KeyAction::ChatTurn {
                     text,
                     draft,
@@ -1007,7 +1016,7 @@ pub(in crate::mode::tui) async fn handle_action(
                 cancel_turn_retry(app);
                 app.turn_retries = 0;
                 if draft.is_none() {
-                    render_prompt_echo(term, app, &msg, Some(&sent_at))?;
+                    render_prompt_echo(term, app, &msg, Some(&sent_at), auto)?;
                 }
             }
             let gate = draft.as_ref().map(|_| ChatCommit::new(sent_at.clone()));
@@ -1047,7 +1056,7 @@ pub(in crate::mode::tui) async fn handle_action(
                 let result = match gate {
                     Some(gate) => a.run_chat_turn(&msg, &tx, ct_task, steer_rx, gate).await,
                     None => {
-                        a.run_turn_sent(&msg, &sent_at, &tx, ct_task, steer_rx)
+                        a.run_turn_sent(&msg, &sent_at, auto, &tx, ct_task, steer_rx)
                             .await
                     }
                 };
@@ -1146,7 +1155,7 @@ pub(in crate::mode::tui) async fn handle_action(
                         // this is what would make the feature a
                         // security problem rather than a convenience.
                         Box::pin(handle_action(
-                            KeyAction::StartTurn(text),
+                            KeyAction::NoticeTurn(text),
                             app,
                             term,
                             agent_slot,

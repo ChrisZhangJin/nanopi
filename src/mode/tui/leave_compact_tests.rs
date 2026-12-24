@@ -123,6 +123,7 @@ fn session(app: &mut App, dir: &std::path::Path, base: &str) -> Agent {
                 role: role.into(),
                 content,
                 model: None,
+                origin: None,
             },
         )
         .unwrap();

@@ -15,7 +15,7 @@ pub(super) fn turn_busy(app: &App, turn_task_live: bool) -> bool {
 pub(super) fn classify(action: &KeyAction) -> TurnClass {
     use KeyAction::*;
     match action {
-        StartTurn(_) | ChatTurn { .. } | SteerTurn(_) => TurnClass::Prompt,
+        StartTurn(_) | NoticeTurn(_) | ChatTurn { .. } | SteerTurn(_) => TurnClass::Prompt,
         SwapModel(_)
         | CycleThinking
         | SetOrchestrator(_)

@@ -133,8 +133,10 @@ pub(super) fn pick_follow_up_with_registry_held(
     watch: &mut crate::watch::PendingNotices,
     hold: bool,
 ) -> Option<QueuedTurn> {
+    // `pending_follow_ups` holds only reports and plugin messages here:
+    // a manual steer stays in the ledger.
     from_agent
-        .map(QueuedTurn::Other)
+        .map(QueuedTurn::Notice)
         .or_else(|| slot.pop_front())
         // The oldest waiting manual steer, as a Chat turn: the text is
         // both the prompt and the draft, so Esc before the first reply
@@ -156,7 +158,7 @@ pub(super) fn pick_follow_up_with_registry_held(
             agent_reports
                 .pop_front()
                 .or_else(|| reg.and_then(|r| r.take_batch()))
-                .map(|batch| QueuedTurn::Other(batch.text()))
+                .map(|batch| QueuedTurn::Notice(batch.text()))
         })
         // A watch notice: software spending the user's money, so it
         // waits for the typing gate. `pop` stages the notice so the turn
@@ -165,7 +167,7 @@ pub(super) fn pick_follow_up_with_registry_held(
             if hold {
                 None
             } else {
-                watch.pop().map(|n| QueuedTurn::Other(n.text()))
+                watch.pop().map(|n| QueuedTurn::Notice(n.text()))
             }
         })
         // `take_pending` also stages the turn origin, which is what
@@ -176,7 +178,7 @@ pub(super) fn pick_follow_up_with_registry_held(
             if hold {
                 None
             } else {
-                crate::plugin_send::take_pending().map(|p| QueuedTurn::Other(p.text))
+                crate::plugin_send::take_pending().map(|p| QueuedTurn::Notice(p.text))
             }
         })
 }
@@ -433,7 +435,7 @@ pub(super) async fn steer_or_queue(
     };
     match delivered {
         // Marked so it reads differently from a normal turn.
-        Ok(landed) => render_user_echo(term, &format!("[steer] {landed}"), false, None)?,
+        Ok(landed) => render_notice_echo(term, &format!("[steer] {landed}"), None)?,
         Err(missed) => {
             crate::diagnostics::emit(
                 crate::diagnostics::Metric::SteerQueued,
@@ -449,8 +451,8 @@ pub(super) async fn steer_or_queue(
             // turn-completion handler starts it. Echoed as queued, not
             // as a steer, so the distinction is visible. The time comes
             // with the echo of the turn it starts, not twice.
-            render_user_echo(term, &format!("[queued] {missed}"), false, None)?;
-            follow_up.push_back(QueuedTurn::Other(missed));
+            render_notice_echo(term, &format!("[queued] {missed}"), None)?;
+            follow_up.push_back(QueuedTurn::Notice(missed));
         }
     }
     Ok(())

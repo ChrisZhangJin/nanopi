@@ -8,6 +8,9 @@ use super::*;
 pub(super) enum KeyAction {
     Nothing,
     StartTurn(String),
+    /// [`Self::StartTurn`] for text the user did not type: notices, `/goal`
+    /// and `/loop` prompts, retries and plugin messages.
+    NoticeTurn(String),
     ChatTurn {
         text: String,
         draft: String,
