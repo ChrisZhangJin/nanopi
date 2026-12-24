@@ -742,6 +742,19 @@ fn parse_agents_merge_and_resolve() {
 
 #[test]
 fn agents_continue_parses_target_and_optional_message() {
+    for (line, model) in [
+        ("transfer a1", None),
+        ("transfer a1 beta/m", Some("beta/m")),
+    ] {
+        match parse_agents_args(line) {
+            Ok(AgentsCmd::Transfer { query, model: m }) => {
+                assert_eq!((query.as_str(), m.as_deref()), ("a1", model))
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+    assert!(parse_agents_args("transfer").is_err());
+    assert!(parse_agents_args("transfer a1 m extra").is_err());
     match parse_agents_args("continue a1") {
         Ok(AgentsCmd::Continue { query, message }) => {
             assert_eq!((query.as_str(), message), ("a1", None))

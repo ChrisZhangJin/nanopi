@@ -106,7 +106,26 @@ pub fn sanitize_category(text: &str) -> String {
 /// Append one event. Never returns an error to the caller's flow: failures
 /// are reported only through the `Result` for tests and diagnostics.
 pub fn append(dir: &Path, event: &Event) -> io::Result<()> {
-    let line = serde_json::to_string(event).map_err(io::Error::other)?;
+    append_line(dir, serde_json::to_string(event).map_err(io::Error::other)?)
+}
+
+/// Append a [`Kind::Transfer`] event with the route change it stands for.
+/// The extra keys are the parent's own route labels; event readers skip them.
+pub fn append_transfer(
+    dir: &Path,
+    event: &Event,
+    from: &str,
+    to: &str,
+    reason: &str,
+) -> io::Result<()> {
+    let mut value = serde_json::to_value(event).map_err(io::Error::other)?;
+    value["from"] = from.into();
+    value["to"] = to.into();
+    value["reason"] = reason.into();
+    append_line(dir, value.to_string())
+}
+
+fn append_line(dir: &Path, line: String) -> io::Result<()> {
     fs::create_dir_all(dir)?;
     let lock = OpenOptions::new()
         .create(true)

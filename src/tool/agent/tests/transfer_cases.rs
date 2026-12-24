@@ -340,6 +340,190 @@ async fn only_a_capability_transfer_counts_against_the_old_model() {
     }
 }
 
+#[tokio::test]
+async fn a_paused_worker_is_interrupted_and_its_usage_stays_with_the_old_model() {
+    let report = json!({"session_id":"s","model":"m","finish_reason":"stop","duration_ms":1,
+        "usage":{"input_tokens":70,"output_tokens":7},"messages":[],"status":"interrupted"});
+    let first = format!(
+        r#"d="$(dirname "$4")"; trap 'echo '\''{report}'\''; exit 1' INT; touch "$d/ready"; while [ ! -e "$d/pause.request" ]; do sleep 0.02; done; touch "$d/pause.ack"; while :; do sleep 0.02; done"#
+    );
+    let (cwd, l) = setup(&worker(&first, &ok()));
+    let (out, ()) = tokio::join!(run(&l, cwd.path(), None), async {
+        running(&l).await;
+        let started = transfer(&l, cwd.path(), TransferReason::Network, None).unwrap();
+        started.done.unwrap().await.unwrap().unwrap();
+    });
+    assert!(!out.is_error, "{}", out.content);
+    assert_eq!(l.registry.worker_usage(&Default::default()).total, 77);
+    assert!(!agent_dir(&l).join("pause.ack").exists());
+    let events = read(&l, "events.jsonl");
+    for part in [
+        r#""from":"alpha/gpt-5.4""#,
+        r#""to":""#,
+        r#""reason":"network""#,
+        r#""at":"#,
+    ] {
+        assert!(events.contains(part), "{part}: {events}");
+    }
+    // The next message runs on the new route, with the same tools, and the
+    // submitted steps are still there.
+    let to = transfer_records(&agent_dir(&l))[0].to_model.clone();
+    let step = agent_dir(&l).join("steps/01.md");
+    std::fs::create_dir_all(step.parent().unwrap()).unwrap();
+    std::fs::write(&step, "done").unwrap();
+    l.registry.reactivate("a1").unwrap();
+    let again = prepare_continue(&l, "a1", &agent_dir(&l), cwd.path()).unwrap();
+    let argv: Vec<_> = again.command.as_std().get_args().collect();
+    let flag = argv.iter().position(|a| *a == "--tools").unwrap();
+    assert_eq!(argv[flag + 1], "read,grep");
+    assert_eq!(std::fs::read_to_string(&step).unwrap(), "done");
+    let out = run_body(&l.registry, again).await;
+    assert!(!out.is_error, "{}", out.content);
+    assert_eq!(read(&l, "attempts").lines().last(), Some(to.as_str()));
+    let listed = crate::tool::agent_ctl::ListAgentsTool::with_registry(l.registry.clone())
+        .execute(
+            json!({}),
+            &ToolContext {
+                cwd: cwd.path().to_path_buf(),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(listed.content.contains("transfers"), "{}", listed.content);
+}
+
+#[tokio::test]
+async fn an_agent_from_an_earlier_process_can_be_transferred() {
+    let (cwd, first) = setup(&worker(&ok(), &ok()));
+    run(&first, cwd.path(), None).await;
+    let l = Launcher {
+        registry: AgentRegistry::with_run_id(
+            &crate::config::AgentConfig::default(),
+            first.registry.run_id().to_string(),
+        ),
+        spec: first.spec.clone(),
+        program: first.program.clone(),
+    };
+    transfer(
+        &l,
+        cwd.path(),
+        TransferReason::Other,
+        Some("beta/org/fallback"),
+    )
+    .unwrap();
+    l.registry.wait_stopped(&["a1".into()]).await;
+    assert_eq!(
+        state(&l),
+        AgentState::Completed,
+        "{}",
+        read(&l, "report.md")
+    );
+    assert_eq!(read(&l, "attempts"), "gpt-5.4\norg/fallback\n");
+}
+
+#[tokio::test]
+async fn a_batch_waiter_gets_the_result_of_the_new_model() {
+    let script = format!(
+        r#"
+        test -e "$6" || printf '{{"type":"session","version":2,"id":"s","timestamp":"now","cwd":"%s","model":"%s","base_url":"%s"}}\n' "$PWD" "${{12}}" "${{14}}" > "$6"
+        d="$(dirname "$4")"; echo "${{12}}" >> "$d/attempts"; touch "$d/tool-dispatched"
+        if [ "$NANOPI_AGENT_ID" = a1 ] && [ ! -e "$d/ready" ]; then {HANG}; fi
+        echo '{OK_ENV}'"#
+    );
+    let (cwd, l) = setup(&script);
+    let tool = AgentTool::with_parts(l.registry.clone(), l.spec.clone(), l.program.clone());
+    let ctx = ToolContext {
+        cwd: cwd.path().to_path_buf(),
+    };
+    let args = with_contract(
+        json!({"tasks": [{"task": "first"}, {"task": "second"}], "background": false}),
+    );
+    let (out, ()) = tokio::join!(tool.execute(args, &ctx), async {
+        running(&l).await;
+        let started = transfer(&l, cwd.path(), TransferReason::Other, None).unwrap();
+        started.done.unwrap().await.unwrap().unwrap();
+    });
+    let out = out.unwrap();
+    assert!(!out.is_error, "{}", out.content);
+    assert!(out.content.contains("transferred: "), "{}", out.content);
+}
+
+#[tokio::test]
+async fn budget_project_pool_and_vision_gates_refuse() {
+    let (cwd, mut l) = setup(&worker(&ok(), &ok()));
+    run(&l, cwd.path(), None).await;
+    let refused = |l: &Launcher| {
+        transfer(
+            l,
+            cwd.path(),
+            TransferReason::Other,
+            Some("beta/org/fallback"),
+        )
+        .err()
+        .expect("must refuse")
+    };
+    let budget = l.spec.budget.clone();
+    l.spec.budget.per_model_tokens = Some([("beta/org/fallback".to_string(), 0)].into());
+    let err = refused(&l);
+    assert!(err.contains("budget"), "{err}");
+    l.spec.budget = budget;
+
+    std::fs::create_dir_all(cwd.path().join(".nanopi")).unwrap();
+    let config = cwd.path().join(".nanopi/config.toml");
+    std::fs::write(&config, "[workers]\npool = ['alpha/gpt-5.4']\n").unwrap();
+    let err = refused(&l);
+    assert!(err.contains("not in the active worker pool"), "{err}");
+    std::fs::remove_file(config).unwrap();
+
+    let mut routing = (**l.spec.routing.as_ref().unwrap()).clone();
+    for m in &mut routing.models {
+        m.tags.vision = Some(false);
+    }
+    l.spec.routing = Some(Arc::new(routing));
+    let append = |entry| {
+        crate::session::append_entry(&agent_dir(&l).join("transcript.jsonl"), &entry).unwrap()
+    };
+    append(crate::session::SessionEntry::ToolCall {
+        id: "img".into(),
+        timestamp: "now".into(),
+        tool_name: "read".into(),
+        arguments: json!({}),
+    });
+    append(crate::session::SessionEntry::ToolResult {
+        tool_call_id: "img".into(),
+        timestamp: "now".into(),
+        content: "shot".into(),
+        is_error: false,
+        images: vec![crate::tool::ImageAttachment {
+            media_type: "image/png".into(),
+            data_base64: "AA==".into(),
+        }],
+    });
+    let err = refused(&l);
+    assert!(err.contains("vision") || err.contains("image"), "{err}");
+    assert_eq!(state(&l), AgentState::Completed);
+    assert!(transfer_records(&agent_dir(&l)).is_empty());
+}
+
+#[tokio::test]
+async fn the_tool_reports_refusals_in_band() {
+    let (cwd, l) = setup(&worker(&ok(), &ok()));
+    let tool = crate::tool::agent_ctl::TransferAgentTool::with_registry(l.registry.clone());
+    let ctx = ToolContext {
+        cwd: cwd.path().to_path_buf(),
+    };
+    for (args, why) in [
+        (
+            json!({"id": "a1", "reason": "bored"}),
+            "reason must be one of",
+        ),
+        (json!({"id": "a9", "reason": "other"}), "a9"),
+    ] {
+        let out = tool.execute(args, &ctx).await.unwrap();
+        assert!(out.is_error && out.content.contains(why), "{}", out.content);
+    }
+}
+
 #[test]
 fn only_main_and_orchestrator_registries_offer_agent_transfer() {
     use crate::tool::ToolRegistry;

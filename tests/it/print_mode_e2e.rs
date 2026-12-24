@@ -288,7 +288,12 @@ fn run_p_with_provider(port: u16, provider: &str, extra_config: &str, args: &[&s
         .current_dir(&dir)
         .args(["-p", "--base-url"])
         .arg(format!("http://127.0.0.1:{port}"))
-        .args(["--model", "fake-model", "--api-key", "not-a-real-key"])
+        .args(["--api-key", "not-a-real-key"])
+        .args(if args.contains(&"--model") {
+            &[][..]
+        } else {
+            &["--model", "fake-model"][..]
+        })
         .args(["--no-hooks", "--no-skills", "--no-context-files"])
         .args(args)
         .output()
@@ -982,7 +987,12 @@ fn run_child(
     cmd.current_dir(dir)
         .args(["-p", "--output", "json", "--base-url"])
         .arg(format!("http://127.0.0.1:{port}"))
-        .args(["--model", "fake-model", "--api-key", "not-a-real-key"])
+        .args(["--api-key", "not-a-real-key"])
+        .args(if args.contains(&"--model") {
+            &[][..]
+        } else {
+            &["--model", "fake-model"][..]
+        })
         .args(["--no-hooks", "--no-skills", "--no-context-files"])
         .args(args)
         .env("HOME", dir.join("home"))
@@ -1081,6 +1091,50 @@ fn session_file_resume_appends_and_replays_history() {
     }
     assert_eq!(t.matches("\"type\":\"session\"").count(), 1, "one header");
     assert!(v2.to_string().contains("REPLY-TWO"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// What a child sees after `agent_transfer`: another `--model` on the same
+/// transcript, with a stand-in result and a `model_change` appended.
+#[test]
+fn session_file_continues_on_another_model_after_a_recorded_change() {
+    let (port, log) = spawn_recording_server(vec![
+        vec![delta("content", "REPLY-ONE"), finish("stop")],
+        vec![delta("content", "REPLY-TWO"), finish("stop")],
+    ]);
+    let dir = fresh_dir("sessmove", port);
+    let tpath = dir.join("t.jsonl");
+    let tp = tpath.to_str().unwrap();
+    let (s1, _, e1) = run_child(&dir, port, &["--session-file", tp, "FIRST-MSG"], &[]);
+    assert!(s1.success(), "{e1}");
+    let mut t = std::fs::read_to_string(&tpath).unwrap();
+    t.push_str(concat!(
+        r#"{"type":"tool_call","id":"c1","timestamp":"now","tool_name":"bash","arguments":{}}"#,
+        "\n",
+        r#"{"type":"tool_result","tool_call_id":"c1","timestamp":"now","content":"INTERRUPTED-MARK","is_error":true}"#,
+        "\n",
+        r#"{"type":"model_change","timestamp":"now","from":"fake-model","to":"other-model"}"#,
+        "\n",
+    ));
+    std::fs::write(&tpath, t).unwrap();
+    let (s2, v2, e2) = run_child(
+        &dir,
+        port,
+        &["--model", "other-model", "--session-file", tp, "SECOND-MSG"],
+        &[],
+    );
+    assert!(s2.success(), "{e2}");
+    assert!(v2.to_string().contains("REPLY-TWO"), "{v2}");
+    let request = log.lock().unwrap()[1].clone();
+    for needle in [
+        "other-model",
+        "FIRST-MSG",
+        "REPLY-ONE",
+        "INTERRUPTED-MARK",
+        "SECOND-MSG",
+    ] {
+        assert!(request.contains(needle), "{needle} missing: {request}");
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -1587,7 +1641,12 @@ fn spawn_p(dir: &std::path::Path, port: u16, args: &[&str]) -> std::process::Chi
         .current_dir(dir)
         .args(["-p", "--output", "json", "--base-url"])
         .arg(format!("http://127.0.0.1:{port}"))
-        .args(["--model", "fake-model", "--api-key", "not-a-real-key"])
+        .args(["--api-key", "not-a-real-key"])
+        .args(if args.contains(&"--model") {
+            &[][..]
+        } else {
+            &["--model", "fake-model"][..]
+        })
         .args(["--no-hooks", "--no-skills", "--no-context-files"])
         .args(args)
         .env("HOME", dir.join("home"))

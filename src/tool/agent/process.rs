@@ -252,6 +252,16 @@ pub(super) async fn spawn_and_collect_with(
                 if env.status.as_deref() == Some("failed") {
                     return envelope_output(env, &stderr_tail);
                 }
+                // Interrupted (a model transfer does this): still a failed
+                // run, but the tokens it spent must be accounted for.
+                if env.status.as_deref() == Some("interrupted") {
+                    let code = status.code().unwrap_or(1);
+                    let mut out = failed_output(&format!("exit code {code}"), &stderr_tail);
+                    if let Some(meta) = &mut out.metadata {
+                        meta["usage"] = env.usage;
+                    }
+                    return out;
+                }
             }
         }
         let code = status

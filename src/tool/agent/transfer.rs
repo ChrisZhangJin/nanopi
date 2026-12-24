@@ -682,7 +682,7 @@ fn record_switch(
     }
     crate::agent::brief::append_next_amendment(&brief_path, &text)
         .map_err(|e| io("amend the brief", e))?;
-    let _ = crate::agent::worker_events::append(
+    let _ = crate::agent::worker_events::append_transfer(
         dir,
         &crate::agent::worker_events::Event {
             diag: Default::default(),
@@ -693,6 +693,9 @@ fn record_switch(
             wait_secs: None,
             attempt: None,
         },
+        &crate::worker_routing::model_label(&from_account, &from_model),
+        &crate::worker_routing::model_label(&to.account_id, &to.model),
+        switch.reason.as_str(),
     );
     if switch.reason == TransferReason::Capability {
         crate::agent_registry::record_transfer_outcome(
