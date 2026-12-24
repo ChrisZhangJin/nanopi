@@ -69,28 +69,30 @@ pub(super) fn drain_worker_routes(
 
 /// The first reply arrived: the pending prompt leaves the dock's
 /// Pending area and becomes history. Returns the text to echo into the
-/// output area — `Some` exactly once per pending chat, `None` after.
-pub(super) fn commit_pending_chat(app: &mut App) -> Option<String> {
+/// output area and when it was sent — `Some` exactly once per pending
+/// chat, `None` after.
+pub(super) fn commit_pending_chat(app: &mut App) -> Option<(String, Option<String>)> {
     let chat = app.pending_chat.take()?;
     app.input.push_history(&chat.draft);
-    Some(chat.text)
+    let sent_at = chat.gate.sent_at().map(str::to_owned);
+    Some((chat.text, sent_at))
 }
 
 pub(super) fn on_agent_event(term: &mut Term, app: &mut App, ev: AgentEvent) -> Result<()> {
     match ev {
         AgentEvent::ChatCommitted => {
-            if let Some(text) = commit_pending_chat(app) {
-                render_prompt_echo(term, app, &text)?;
+            if let Some((text, sent_at)) = commit_pending_chat(app) {
+                render_prompt_echo(term, app, &text, sent_at.as_deref())?;
             }
         }
-        AgentEvent::SteerTaken { text } => {
+        AgentEvent::SteerTaken { text, sent_at } => {
             // The running turn took this message out of the pending
             // ledger at a model-call boundary: it is in context and in
             // the session file now, and this is the one moment it is
             // allowed into scrollback — before this it existed only in
             // the dock's `Queued` area (sending it was never a
             // display), and it must not be shown again later.
-            render_prompt_echo(term, app, &text)?;
+            render_prompt_echo(term, app, &text, sent_at.as_deref())?;
         }
         AgentEvent::TextDelta { text, .. } => {
             // Real assistant text → thinking is over, then accumulate + emit full lines through the

@@ -533,7 +533,7 @@ pub(in crate::mode::tui) async fn handle_action(
         }
         KeyAction::ToggleAgentsStrip if !app.collapsed_reports.is_empty() => {
             while let Some(report) = app.collapsed_reports.pop_front() {
-                render_user_echo(term, &expand_agent_report(&report))?;
+                render_user_echo(term, &expand_agent_report(&report), None)?;
             }
         }
         KeyAction::ToggleAgentsStrip => {
@@ -952,15 +952,26 @@ pub(in crate::mode::tui) async fn handle_action(
         KeyAction::SteerTurn(msg) => {
             steer_manual(app, steer_tx.as_ref(), msg);
         }
-        KeyAction::ChatTurn { text, draft } if compacting(app) || !app.compact_queue.is_empty() => {
+        KeyAction::ChatTurn {
+            text,
+            draft,
+            sent_at,
+        } if compacting(app) || !app.compact_queue.is_empty() => {
             app.pending_chat_shown = None;
-            app.compact_queue
-                .push_back(QueuedTurn::Chat { text, draft });
+            app.compact_queue.push_back(QueuedTurn::Chat {
+                text,
+                draft,
+                sent_at,
+            });
         }
         start @ (KeyAction::StartTurn(_) | KeyAction::ChatTurn { .. }) => {
-            let (msg, draft) = match start {
-                KeyAction::StartTurn(msg) => (msg, None),
-                KeyAction::ChatTurn { text, draft } => (text, Some(draft)),
+            let (msg, draft, sent_at) = match start {
+                KeyAction::StartTurn(msg) => (msg, None, crate::util::time::now_iso8601()),
+                KeyAction::ChatTurn {
+                    text,
+                    draft,
+                    sent_at,
+                } => (text, Some(draft), sent_at),
                 _ => unreachable!(),
             };
             if app.status == Status::Streaming {
@@ -969,8 +980,11 @@ pub(in crate::mode::tui) async fn handle_action(
                 // must not leak into whichever turn starts next.
                 app.pending_chat_shown = None;
                 if let Some(draft) = draft {
-                    app.compact_queue
-                        .push_back(QueuedTurn::Chat { text: msg, draft });
+                    app.compact_queue.push_back(QueuedTurn::Chat {
+                        text: msg,
+                        draft,
+                        sent_at,
+                    });
                 }
                 return Ok(());
             }
@@ -997,10 +1011,10 @@ pub(in crate::mode::tui) async fn handle_action(
                 cancel_turn_retry(app);
                 app.turn_retries = 0;
                 if draft.is_none() {
-                    render_prompt_echo(term, app, &msg)?;
+                    render_prompt_echo(term, app, &msg, Some(&sent_at))?;
                 }
             }
-            let gate = draft.as_ref().map(|_| ChatCommit::default());
+            let gate = draft.as_ref().map(|_| ChatCommit::new(sent_at.clone()));
             // Taken unconditionally: a non-chat start must not leave a
             // staged form for a later turn to pick up.
             let shown = app.pending_chat_shown.take();
@@ -1033,7 +1047,10 @@ pub(in crate::mode::tui) async fn handle_action(
                 set_ask_user_schema_visible(&mut a, !unattended);
                 let result = match gate {
                     Some(gate) => a.run_chat_turn(&msg, &tx, ct_task, steer_rx, gate).await,
-                    None => a.run_turn(&msg, &tx, Some(ct_task), Some(steer_rx)).await,
+                    None => {
+                        a.run_turn_sent(&msg, &sent_at, &tx, ct_task, steer_rx)
+                            .await
+                    }
                 };
                 let mut guard = agent_task_slot.lock().await;
                 *guard = Some(a);

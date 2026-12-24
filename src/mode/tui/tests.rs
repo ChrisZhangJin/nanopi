@@ -1354,7 +1354,8 @@ fn manual_chat_esc_restores_raw_input_without_changing_history() {
     app.input.push_history("last committed prompt");
     let raw = "  //not-a-command  ";
     seed_input(&mut app, raw);
-    let KeyAction::ChatTurn { text, draft } = interpret_key(&mut app, key(KeyCode::Enter)) else {
+    let KeyAction::ChatTurn { text, draft, .. } = interpret_key(&mut app, key(KeyCode::Enter))
+    else {
         panic!("expected chat action");
     };
     assert_eq!(draft, raw);
@@ -3040,7 +3041,8 @@ fn long_paste_renders_as_a_chip_and_submits_the_original() {
             .all(|r| !r.contains("row 1") && !r.contains("row 2")),
         "{rows:#?}"
     );
-    let KeyAction::ChatTurn { text, draft } = interpret_key(&mut app, key(KeyCode::Enter)) else {
+    let KeyAction::ChatTurn { text, draft, .. } = interpret_key(&mut app, key(KeyCode::Enter))
+    else {
         panic!("expected a chat turn");
     };
     assert_eq!(text, raw);
@@ -3054,7 +3056,8 @@ fn chip_survives_esc_withdrawal_and_queued_retrieval() {
     let raw = long_paste();
     let mut app = mkapp();
     paste_into_input(&mut app, &raw);
-    let KeyAction::ChatTurn { text, draft } = interpret_key(&mut app, key(KeyCode::Enter)) else {
+    let KeyAction::ChatTurn { text, draft, .. } = interpret_key(&mut app, key(KeyCode::Enter))
+    else {
         panic!("expected a chat turn");
     };
     assert_eq!(draft, raw);
@@ -9404,21 +9407,9 @@ fn t6_5_force_insert_merges_only_the_first_queued_item() {
         "the cancelled request cannot be force-inserted into again"
     );
     let second = pick(&mut follow_up, &app.steer_ledger).unwrap();
-    assert_eq!(
-        second,
-        QueuedTurn::Chat {
-            text: "second queued".into(),
-            draft: "second queued".into()
-        }
-    );
+    assert!(is_chat(&second, "second queued"), "{second:?}");
     let third = pick(&mut follow_up, &app.steer_ledger).unwrap();
-    assert_eq!(
-        third,
-        QueuedTurn::Chat {
-            text: "third queued".into(),
-            draft: "third queued".into()
-        }
-    );
+    assert!(is_chat(&third, "third queued"), "{third:?}");
     assert_eq!(pick(&mut follow_up, &app.steer_ledger), None);
 }
 
@@ -9482,22 +9473,14 @@ fn pick_follow_up_starts_waiting_steers_as_chat_turns_in_order() {
 
     let first = pick_follow_up_with_registry(None, &mut slot, &mut reports, None, &ledger)
         .expect("a waiting steer starts the next turn");
-    assert_eq!(
-        first,
-        QueuedTurn::Chat {
-            text: "first steer".into(),
-            draft: "first steer".into()
-        },
+    assert!(
+        is_chat(&first, "first steer"),
         "as a Chat turn: no echo before the first reply, Esc puts it back"
     );
     let second = pick_follow_up_with_registry(None, &mut slot, &mut reports, None, &ledger)
         .expect("the second one follows");
-    assert_eq!(
-        second,
-        QueuedTurn::Chat {
-            text: "second steer".into(),
-            draft: "second steer".into()
-        },
+    assert!(
+        is_chat(&second, "second steer"),
         "FIFO: the older message first"
     );
     assert!(
@@ -9525,17 +9508,19 @@ fn an_older_queued_line_starts_before_a_waiting_steer() {
         Some(QueuedTurn::Other("typed earlier".into())),
         "the queued line keeps its place"
     );
-    assert_eq!(
-        pick_follow_up_with_registry(None, &mut slot, &mut reports, None, &ledger),
-        Some(QueuedTurn::Chat {
-            text: "typed later".into(),
-            draft: "typed later".into()
-        }),
+    assert!(
+        pick_follow_up_with_registry(None, &mut slot, &mut reports, None, &ledger)
+            .is_some_and(|t| is_chat(&t, "typed later")),
         "the waiting steer follows"
     );
 }
 
 // ── The Pending area (this turn's prompt, before its first reply) ──
+
+/// A Chat turn whose prompt and draft are both `want`.
+fn is_chat(turn: &QueuedTurn, want: &str) -> bool {
+    matches!(turn, QueuedTurn::Chat { text, draft, .. } if text == want && draft == want)
+}
 
 fn pending_chat(text: &str) -> PendingChat {
     PendingChat {
@@ -9610,7 +9595,8 @@ fn pending_area_shows_chip_labels_for_a_pasted_prompt() {
     let raw = long_paste();
     let mut app = mkapp();
     paste_into_input(&mut app, &raw);
-    let KeyAction::ChatTurn { text, draft } = interpret_key(&mut app, key(KeyCode::Enter)) else {
+    let KeyAction::ChatTurn { text, draft, .. } = interpret_key(&mut app, key(KeyCode::Enter))
+    else {
         panic!("expected a chat turn");
     };
     assert_eq!(draft, raw);
@@ -9674,8 +9660,8 @@ fn first_reply_moves_pending_to_output_once() {
     app.status = Status::Streaming;
     app.pending_chat = Some(pending_chat("hello there"));
     assert_eq!(
-        commit_pending_chat(&mut app).as_deref(),
-        Some("hello there")
+        commit_pending_chat(&mut app).map(|(text, _)| text),
+        Some("hello there".to_string())
     );
     assert_eq!(
         commit_pending_chat(&mut app),
@@ -11768,6 +11754,169 @@ fn session_reset_drops_undelivered_notices() {
     end_goal_and_loop(&mut term, &mut app, "new session").unwrap();
     assert!(app.watch_notices.is_empty());
     assert!(!app.watch_turn);
+}
+
+// ── Turn timestamps ─────────────────────────────────────────────────
+
+const SENT_AT: &str = "2026-01-02T18:04:05Z";
+
+/// `SENT_AT` in the system timezone; literal where the test run pins TZ.
+fn local_sent_at() -> String {
+    let want = chrono::DateTime::parse_from_rfc3339(SENT_AT)
+        .unwrap()
+        .with_timezone(&chrono::Local)
+        .format("%Y-%m-%d %H:%M:%S")
+        .to_string();
+    match std::env::var("TZ").as_deref() {
+        Ok("UTC") => assert_eq!(want, "2026-01-02 18:04:05"),
+        Ok("Asia/Shanghai") => assert_eq!(want, "2026-01-03 02:04:05"),
+        _ => {}
+    }
+    want
+}
+
+fn row_text(line: &Line<'_>) -> String {
+    line.spans.iter().map(|s| s.content.as_ref()).collect()
+}
+
+/// Scrollback rows `f` writes. Callers hold `crate::test_lock`.
+fn held_rows(f: impl FnOnce(&mut Term)) -> Vec<String> {
+    let mut term = test_term();
+    crate::mode::agent_panel::hold();
+    f(&mut term);
+    crate::mode::agent_panel::release()
+        .iter()
+        .map(|r| r.spans.iter().map(|(s, _)| s.as_str()).collect())
+        .collect()
+}
+
+#[test]
+fn turn_stamp_converts_offsets_and_rejects_bad_dates() {
+    let east8 = chrono::FixedOffset::east_opt(8 * 3600).unwrap();
+    for same_instant in [
+        SENT_AT,
+        "2026-01-02T13:04:05-05:00",
+        "2026-01-02T23:34:05.750+05:30",
+    ] {
+        assert_eq!(
+            turn_stamp(same_instant, &chrono::Utc).as_deref(),
+            Some("2026-01-02 18:04:05")
+        );
+        assert_eq!(
+            turn_stamp(same_instant, &east8).as_deref(),
+            Some("2026-01-03 02:04:05")
+        );
+        assert_eq!(
+            turn_stamp(same_instant, &chrono::Local),
+            Some(local_sent_at())
+        );
+    }
+    for bad in ["", "t", "2026-13-40T00:00:00Z", "2026-01-02 18:04"] {
+        assert_eq!(turn_stamp(bad, &chrono::Local), None, "{bad:?}");
+    }
+}
+
+/// The time reuses the top padding row: same row count with, without and
+/// with an invalid time, for multi-line prompts and narrow screens too.
+#[test]
+fn user_card_stamp_adds_no_rows() {
+    let msg = "first line\nsecond line";
+    let rows = user_echo_rows(msg, Some(SENT_AT), 80);
+    let text: Vec<String> = rows.iter().map(|(l, _)| row_text(l)).collect();
+    let stamp = format!("  {}", local_sent_at());
+    assert_eq!(
+        text,
+        ["", stamp.as_str(), "  first line", "  second line", "", ""]
+    );
+    assert!(rows[1].1.is_some(), "inside the card");
+    assert_ne!(
+        rows[1].0.spans[0].style.fg, rows[2].0.spans[1].style.fg,
+        "muted next to the prompt"
+    );
+    assert_eq!(
+        row_text(&user_echo_rows(msg, Some(SENT_AT), 21)[1].0),
+        stamp
+    );
+    for (sent_at, width) in [
+        (None, 80),
+        (Some(""), 80),
+        (Some("t"), 80),
+        (Some(SENT_AT), 20),
+    ] {
+        let blank = user_echo_rows(msg, sent_at, width);
+        assert_eq!(blank.len(), rows.len());
+        assert_eq!(row_text(&blank[1].0), "", "{sent_at:?} at {width}");
+    }
+}
+
+/// A late first reply shows the send time, once; the reply adds none.
+#[test]
+fn delayed_echo_and_replay_show_the_original_time_once() {
+    let _g = crate::test_lock();
+    let stamp = format!("  {}", local_sent_at());
+    let mut app = mkapp();
+    app.pending_chat = Some(PendingChat {
+        gate: ChatCommit::new(SENT_AT.into()),
+        ..pending_chat("one\ntwo")
+    });
+    let reply = || AgentEvent::TextDelta {
+        content_index: 0,
+        text: "answer\n".into(),
+    };
+    let live = held_rows(|term| {
+        on_agent_event(term, &mut app, AgentEvent::ChatCommitted).unwrap();
+        on_agent_event(term, &mut app, reply()).unwrap();
+    });
+    assert_eq!(live[..6], ["", stamp.as_str(), "  one", "  two", "", ""]);
+    assert_eq!(live.iter().filter(|r| **r == stamp).count(), 1);
+
+    let message = |role: &str, content: &str, timestamp: &str| session::SessionEntry::Message {
+        id: "m".into(),
+        timestamp: timestamp.into(),
+        role: role.into(),
+        content: content.into(),
+    };
+    let replayed = held_rows(|term| {
+        let entries = [
+            message("user", "one\ntwo", SENT_AT),
+            message("assistant", "answer", SENT_AT),
+            message("user", "undated", ""),
+            message("user", "[agent a1 finished: done] ok", SENT_AT),
+        ];
+        replay_history(term, &mut app, &entries).unwrap();
+    });
+    assert_eq!(replayed[..6], live[..6], "replay draws the live card");
+    assert_eq!(replayed.iter().filter(|r| **r == stamp).count(), 1);
+    assert_eq!(
+        replayed.iter().filter(|r| r.contains(":04:05")).count(),
+        1,
+        "no time on replies, undated prompts or reports: {replayed:#?}"
+    );
+}
+
+/// A steer that waits in the ledger keeps the time it was sent, whether
+/// it starts the next turn or the running turn takes it.
+#[test]
+fn queued_and_taken_steers_keep_their_send_time() {
+    let _g = crate::test_lock();
+    let queued = QueuedTurn::Chat {
+        text: "q".into(),
+        draft: "q".into(),
+        sent_at: SENT_AT.into(),
+    };
+    assert!(matches!(
+        queued.into_action(),
+        KeyAction::ChatTurn { sent_at, .. } if sent_at == SENT_AT
+    ));
+    let mut app = mkapp();
+    let rows = held_rows(|term| {
+        let taken = AgentEvent::SteerTaken {
+            text: "steer".into(),
+            sent_at: Some(SENT_AT.into()),
+        };
+        on_agent_event(term, &mut app, taken).unwrap();
+    });
+    assert_eq!(rows[1], format!("  {}", local_sent_at()));
 }
 
 /// Resume replay draws the same one line per call (no duration) and leaves

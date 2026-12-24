@@ -10,7 +10,29 @@ impl Agent {
         cancel: Option<tokio_util::sync::CancellationToken>,
         steer_rx: Option<mpsc::Receiver<SteerMessage>>,
     ) -> Result<String, AgentError> {
-        self.run_turn_observed(user_msg, tx, cancel, steer_rx, None, None)
+        let prompt = Prompt {
+            text: user_msg,
+            sent_at: None,
+        };
+        self.run_turn_observed(prompt, tx, cancel, steer_rx, None, None)
+            .await
+    }
+
+    /// [`run_turn`](Self::run_turn) for a prompt already shown with
+    /// `sent_at`, so the session records that same time.
+    pub(crate) async fn run_turn_sent(
+        &mut self,
+        user_msg: &str,
+        sent_at: &str,
+        tx: &mpsc::Sender<AgentEvent>,
+        cancel: tokio_util::sync::CancellationToken,
+        steer_rx: mpsc::Receiver<SteerMessage>,
+    ) -> Result<String, AgentError> {
+        let prompt = Prompt {
+            text: user_msg,
+            sent_at: Some(sent_at),
+        };
+        self.run_turn_observed(prompt, tx, Some(cancel), Some(steer_rx), None, None)
             .await
     }
 
@@ -22,7 +44,12 @@ impl Agent {
         steer_rx: mpsc::Receiver<SteerMessage>,
         gate: ChatCommit,
     ) -> Result<String, AgentError> {
-        self.run_turn_observed(user_msg, tx, Some(cancel), Some(steer_rx), None, Some(gate))
+        let sent_at = gate.sent_at().map(str::to_owned);
+        let prompt = Prompt {
+            text: user_msg,
+            sent_at: sent_at.as_deref(),
+        };
+        self.run_turn_observed(prompt, tx, Some(cancel), Some(steer_rx), None, Some(gate))
             .await
     }
 
@@ -30,7 +57,7 @@ impl Agent {
     /// tool spans started during the turn record it as their parent.
     async fn run_turn_observed(
         &mut self,
-        user_msg: &str,
+        prompt: Prompt<'_>,
         tx: &mpsc::Sender<AgentEvent>,
         cancel: Option<tokio_util::sync::CancellationToken>,
         mut steer_rx: Option<mpsc::Receiver<SteerMessage>>,
@@ -49,7 +76,7 @@ impl Agent {
         );
         let result = self
             .run_turn_scoped(
-                user_msg,
+                prompt,
                 tx,
                 cancel,
                 &mut steer_rx,
@@ -80,7 +107,7 @@ impl Agent {
     /// span; the timeline span is the caller's.
     async fn run_turn_scoped(
         &mut self,
-        user_msg: &str,
+        prompt: Prompt<'_>,
         tx: &mpsc::Sender<AgentEvent>,
         cancel: Option<tokio_util::sync::CancellationToken>,
         steer_rx: &mut Option<mpsc::Receiver<SteerMessage>>,
@@ -89,7 +116,7 @@ impl Agent {
     ) -> Result<String, AgentError> {
         if !crate::diagnostics::enabled() {
             return self
-                .run_turn_inner(user_msg, tx, cancel, steer_rx, worker_pause, chat)
+                .run_turn_inner(prompt, tx, cancel, steer_rx, worker_pause, chat)
                 .await;
         }
         let mut span = crate::diagnostics::Span::new(
@@ -105,7 +132,7 @@ impl Agent {
         });
         let result = crate::diagnostics::scope(
             span.id(),
-            self.run_turn_inner(user_msg, tx, cancel, steer_rx, worker_pause, chat),
+            self.run_turn_inner(prompt, tx, cancel, steer_rx, worker_pause, chat),
         )
         .await;
         span.finish(result.is_ok());
@@ -120,15 +147,12 @@ impl Agent {
         steer_rx: mpsc::Receiver<SteerMessage>,
         pause: &WorkerPause,
     ) -> Result<String, AgentError> {
-        self.run_turn_observed(
-            user_msg,
-            tx,
-            Some(cancel),
-            Some(steer_rx),
-            Some(pause),
-            None,
-        )
-        .await
+        let prompt = Prompt {
+            text: user_msg,
+            sent_at: None,
+        };
+        self.run_turn_observed(prompt, tx, Some(cancel), Some(steer_rx), Some(pause), None)
+            .await
     }
 
     /// Returns the full brief on resume, so a live amendment watcher can
@@ -181,7 +205,7 @@ impl Agent {
 
     async fn run_turn_inner(
         &mut self,
-        user_msg: &str,
+        prompt: Prompt<'_>,
         tx: &mpsc::Sender<AgentEvent>,
         cancel: Option<tokio_util::sync::CancellationToken>,
         steer_rx: &mut Option<mpsc::Receiver<SteerMessage>>,
@@ -240,7 +264,7 @@ impl Agent {
         // ── Prompt hooks and /skill expansion ─────────────────────────
         // BeforeAgentStart → Input → /skill:name, in that order.
         let (effective_msg, skill) = match self
-            .prepare_prompt(user_msg, chat, tx, || {
+            .prepare_prompt(prompt.text, chat, tx, || {
                 chat.is_some_and(ChatCommit::withdrawn)
             })
             .await?
@@ -264,7 +288,7 @@ impl Agent {
 
         let user_entry = SessionEntry::Message {
             id: uuid::v7().to_string(),
-            timestamp: time::now_iso8601(),
+            timestamp: prompt.sent_at.map_or_else(time::now_iso8601, str::to_owned),
             role: "user".into(),
             content: effective_msg.clone(),
         };

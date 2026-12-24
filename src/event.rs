@@ -21,7 +21,12 @@ pub enum AgentEvent {
     /// session file, and this is the TUI's cue to show it in
     /// scrollback exactly once (it was only in the dock's `Queued`
     /// area until now — sending it was not a display).
-    SteerTaken { text: String },
+    /// `sent_at` is when the user sent it, as stored in the session.
+    SteerTaken {
+        text: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sent_at: Option<String>,
+    },
 
     /// Stream started; carries the empty assistant message skeleton id.
     Start { message_id: String },

@@ -11,6 +11,8 @@ pub(super) enum KeyAction {
     ChatTurn {
         text: String,
         draft: String,
+        /// When the user sent it (ISO-8601 UTC); kept while it queues.
+        sent_at: String,
     },
     /// v0.11.0: user typed + hit Enter WHILE the agent was streaming.
     /// The text is routed into the running turn's steer channel as a

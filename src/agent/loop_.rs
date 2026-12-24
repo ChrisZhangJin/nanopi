@@ -116,16 +116,39 @@ impl From<session::SessionError> for AgentError {
 /// One decision shared by the event collector and the TUI. A queued
 /// provider event is not a commitment until the collector claims it.
 #[derive(Debug, Clone, Default)]
-pub(crate) struct ChatCommit(std::sync::Arc<std::sync::atomic::AtomicU8>);
+pub(crate) struct ChatCommit {
+    state: std::sync::Arc<std::sync::atomic::AtomicU8>,
+    /// When the user sent the prompt (ISO-8601 UTC): the session entry
+    /// and the TUI echo both use it, however late the first reply is.
+    sent_at: Option<String>,
+}
+
+/// A prompt and when it was sent; `None` means "when it is recorded".
+#[derive(Clone, Copy)]
+struct Prompt<'a> {
+    text: &'a str,
+    sent_at: Option<&'a str>,
+}
 
 impl ChatCommit {
     const PENDING: u8 = 0;
     const COMMITTED: u8 = 1;
     const WITHDRAWN: u8 = 2;
 
+    pub(crate) fn new(sent_at: String) -> Self {
+        Self {
+            sent_at: Some(sent_at),
+            ..Self::default()
+        }
+    }
+
+    pub(crate) fn sent_at(&self) -> Option<&str> {
+        self.sent_at.as_deref()
+    }
+
     fn claim(&self, state: u8) -> bool {
         use std::sync::atomic::Ordering::Relaxed;
-        self.0
+        self.state
             .compare_exchange(Self::PENDING, state, Relaxed, Relaxed)
             .is_ok()
     }
@@ -135,11 +158,11 @@ impl ChatCommit {
     }
 
     fn committed(&self) -> bool {
-        self.0.load(std::sync::atomic::Ordering::Relaxed) == Self::COMMITTED
+        self.state.load(std::sync::atomic::Ordering::Relaxed) == Self::COMMITTED
     }
 
     fn withdrawn(&self) -> bool {
-        self.0.load(std::sync::atomic::Ordering::Relaxed) == Self::WITHDRAWN
+        self.state.load(std::sync::atomic::Ordering::Relaxed) == Self::WITHDRAWN
     }
 }
 

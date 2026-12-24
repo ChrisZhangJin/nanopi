@@ -2149,7 +2149,12 @@ impl PendingChat {
 #[derive(Debug, PartialEq, Eq)]
 enum QueuedTurn {
     Other(String),
-    Chat { text: String, draft: String },
+    Chat {
+        text: String,
+        draft: String,
+        /// When the user sent it (ISO-8601 UTC), not when it starts.
+        sent_at: String,
+    },
 }
 
 impl QueuedTurn {
@@ -2162,7 +2167,15 @@ impl QueuedTurn {
     fn into_action(self) -> KeyAction {
         match self {
             Self::Other(text) => KeyAction::StartTurn(text),
-            Self::Chat { text, draft } => KeyAction::ChatTurn { text, draft },
+            Self::Chat {
+                text,
+                draft,
+                sent_at,
+            } => KeyAction::ChatTurn {
+                text,
+                draft,
+                sent_at,
+            },
         }
     }
 }

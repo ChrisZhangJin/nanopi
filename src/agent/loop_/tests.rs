@@ -181,7 +181,7 @@ async fn manual_chat_text_or_tool_commits_before_reply_and_preserves_interrupt()
         });
         let (tx, mut rx) = mpsc::channel(16);
         let (_steer_tx, steer_rx) = mpsc::channel(2);
-        let gate = ChatCommit::default();
+        let gate = ChatCommit::new("2026-01-02T03:04:05Z".into());
         let cancel = tokio_util::sync::CancellationToken::new();
         let ui = async {
             assert!(matches!(rx.recv().await, Some(AgentEvent::Start { .. })));
@@ -193,7 +193,7 @@ async fn manual_chat_text_or_tool_commits_before_reply_and_preserves_interrupt()
             let (_, entries) = session::read_session(&path).unwrap();
             assert_eq!(entries.len(), 2);
             assert!(
-                matches!(&entries[1], SessionEntry::Message { role, content, .. } if role == "user" && content == "keep-this")
+                matches!(&entries[1], SessionEntry::Message { role, content, timestamp, .. } if role == "user" && content == "keep-this" && timestamp == "2026-01-02T03:04:05Z")
             );
             cancel.cancel();
             assert!(matches!(
@@ -5423,7 +5423,13 @@ async fn a_manual_steer_is_taken_at_the_model_boundary_and_emitted_once() {
     drop(tx);
     let mut taken = Vec::new();
     while let Some(ev) = rx.recv().await {
-        if let AgentEvent::SteerTaken { text } = ev {
+        if let AgentEvent::SteerTaken { text, sent_at } = ev {
+            let sent_at = sent_at.expect("send time");
+            assert!(
+                raw.lines()
+                    .any(|l| l.contains("mid-turn steer") && l.contains(&sent_at)),
+                "the echo and the session share one time"
+            );
             taken.push(text);
         }
     }
@@ -5475,7 +5481,7 @@ async fn a_steer_retrieved_before_the_boundary_is_not_delivered() {
     drop(tx);
     let mut taken = Vec::new();
     while let Some(ev) = rx.recv().await {
-        if let AgentEvent::SteerTaken { text } = ev {
+        if let AgentEvent::SteerTaken { text, .. } = ev {
             taken.push(text);
         }
     }

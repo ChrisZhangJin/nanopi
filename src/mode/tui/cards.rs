@@ -286,44 +286,77 @@ pub(super) fn collapsed_report_preview(term: &Term, app: &mut App, report: &str)
     report_preview(report, width, &key)
 }
 
-pub(super) fn render_prompt_echo(term: &mut Term, app: &mut App, msg: &str) -> Result<()> {
+/// Echo a prompt; `sent_at` is its original send time. Agent reports
+/// are not user turns and carry no time.
+pub(super) fn render_prompt_echo(
+    term: &mut Term,
+    app: &mut App,
+    msg: &str,
+    sent_at: Option<&str>,
+) -> Result<()> {
     if is_agent_report(msg) {
         let preview = collapsed_report_preview(term, app, msg);
-        render_user_echo(term, &preview)
+        render_user_echo(term, &preview, None)
     } else {
-        render_user_echo(term, msg)
+        render_user_echo(term, msg, sent_at)
     }
 }
 
-/// Insert a PI-style gray card into scrollback.
-pub(super) fn render_user_echo(term: &mut Term, msg: &str) -> Result<()> {
+/// `YYYY-MM-DD HH:mm:ss` in `tz` for a stored RFC 3339 time; `None` when
+/// it does not parse, so no made-up time is ever shown.
+pub(super) fn turn_stamp<Tz: chrono::TimeZone>(sent_at: &str, tz: &Tz) -> Option<String>
+where
+    Tz::Offset: std::fmt::Display,
+{
+    let t = chrono::DateTime::parse_from_rfc3339(sent_at).ok()?;
+    Some(t.with_timezone(tz).format("%Y-%m-%d %H:%M:%S").to_string())
+}
+
+/// Rows of the user card as `(line, row_background)` pairs. The send
+/// time sits in the top padding row; it stays blank when the time is
+/// missing or invalid, or when `width` would wrap it into another row.
+pub(super) fn user_echo_rows(
+    msg: &str,
+    sent_at: Option<&str>,
+    width: usize,
+) -> Vec<(Line<'static>, Option<Style>)> {
     // 256-color palette (Indexed 238) — visible on tmux-256color too;
     // truecolor fails silently there.
     let user_bg = Style::default()
         .bg(Color::Indexed(238))
         .fg(Color::Indexed(255));
-    insert_line(term, Line::from(""))?;
-    insert_line_bg(
-        term,
-        Line::from(vec![Span::styled("", user_bg)]),
-        Some(user_bg),
-    )?;
-    for line in msg.lines() {
-        insert_line_bg(
-            term,
+    let stamp = sent_at
+        .and_then(|t| turn_stamp(t, &chrono::Local))
+        .map(|t| format!("  {t}"))
+        .filter(|t| t.len() <= width)
+        .unwrap_or_default();
+    let mut rows = vec![
+        (Line::from(""), None),
+        (
+            Line::from(vec![Span::styled(stamp, user_bg.fg(Color::Indexed(248)))]),
+            Some(user_bg),
+        ),
+    ];
+    rows.extend(msg.lines().map(|line| {
+        (
             Line::from(vec![
                 Span::styled("  ", user_bg),
                 Span::styled(expand_tabs(line), user_bg),
             ]),
             Some(user_bg),
-        )?;
+        )
+    }));
+    rows.push((Line::from(vec![Span::styled("", user_bg)]), Some(user_bg)));
+    rows.push((Line::from(""), None));
+    rows
+}
+
+/// Insert a PI-style gray card into scrollback.
+pub(super) fn render_user_echo(term: &mut Term, msg: &str, sent_at: Option<&str>) -> Result<()> {
+    let width = usize::from(term.size()?.width);
+    for (line, bg) in user_echo_rows(msg, sent_at, width) {
+        insert_line_bg(term, line, bg)?;
     }
-    insert_line_bg(
-        term,
-        Line::from(vec![Span::styled("", user_bg)]),
-        Some(user_bg),
-    )?;
-    insert_line(term, Line::from(""))?;
     Ok(())
 }
 
@@ -386,8 +419,13 @@ pub(super) fn replay_history(
 
     for entry in entries {
         match entry {
-            session::SessionEntry::Message { role, content, .. } => match role.as_str() {
-                "user" => render_prompt_echo(term, app, content)?,
+            session::SessionEntry::Message {
+                role,
+                content,
+                timestamp,
+                ..
+            } => match role.as_str() {
+                "user" => render_prompt_echo(term, app, content, Some(timestamp))?,
                 "assistant" => {
                     // Feed a single big TextDelta so on_agent_event
                     // splits on newlines + renders through markdown

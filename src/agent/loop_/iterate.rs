@@ -129,7 +129,7 @@ impl Agent {
                         // was only in the dock's `Queued` area until
                         // now, because sending it was never a display.
                         Ok(SteerMessage::ManualSteer { id, ledger }) => {
-                            if let Some(text) = ledger.take(id) {
+                            if let Some((text, sent_at)) = ledger.take_sent(id) {
                                 let expanded = crate::resources::expand_skill_command_in(
                                     &text,
                                     &self.skills,
@@ -165,12 +165,17 @@ impl Agent {
                                     &self.session_path,
                                     &SessionEntry::Message {
                                         id: uuid::v7().to_string(),
-                                        timestamp: time::now_iso8601(),
+                                        timestamp: sent_at.clone(),
                                         role: "user".into(),
                                         content: text.clone(),
                                     },
                                 );
-                                let _ = tx.send(AgentEvent::SteerTaken { text }).await;
+                                let _ = tx
+                                    .send(AgentEvent::SteerTaken {
+                                        text,
+                                        sent_at: Some(sent_at),
+                                    })
+                                    .await;
                             }
                         }
                         // Empty or disconnected — nothing pending.

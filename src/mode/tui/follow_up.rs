@@ -140,10 +140,13 @@ pub(super) fn pick_follow_up_with_registry_held(
         // hands back exactly what was typed (the delayed-echo
         // convention), and the reply commits it once.
         .or_else(|| {
-            ledger.take_next().map(|text| QueuedTurn::Chat {
-                draft: text.clone(),
-                text,
-            })
+            ledger
+                .take_next_sent()
+                .map(|(text, sent_at)| QueuedTurn::Chat {
+                    draft: text.clone(),
+                    text,
+                    sent_at,
+                })
         })
         // Agent reports: never held by a draft (ISSUE #2). The outbox
         // slot (an earlier failed steer) goes before a fresh batch so
@@ -425,7 +428,7 @@ pub(super) async fn steer_or_queue(
     };
     match delivered {
         // Marked so it reads differently from a normal turn.
-        Ok(landed) => render_user_echo(term, &format!("[steer] {landed}"))?,
+        Ok(landed) => render_user_echo(term, &format!("[steer] {landed}"), None)?,
         Err(missed) => {
             crate::diagnostics::emit(
                 crate::diagnostics::Metric::SteerQueued,
@@ -439,8 +442,9 @@ pub(super) async fn steer_or_queue(
             // Full queue or nothing left to steer. Keep it for the next turn rather
             // than throwing away something the user typed — the
             // turn-completion handler starts it. Echoed as queued, not
-            // as a steer, so the distinction is visible.
-            render_user_echo(term, &format!("[queued] {missed}"))?;
+            // as a steer, so the distinction is visible. The time comes
+            // with the echo of the turn it starts, not twice.
+            render_user_echo(term, &format!("[queued] {missed}"), None)?;
             follow_up.push_back(QueuedTurn::Other(missed));
         }
     }

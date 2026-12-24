@@ -45,6 +45,8 @@ struct LedgerInner {
 struct Entry {
     id: u64,
     text: String,
+    /// When the user sent it (ISO-8601 UTC), however long it waits.
+    sent_at: String,
 }
 
 /// What the dock draws: up to `max` message texts plus the true total,
@@ -64,7 +66,11 @@ impl SteerLedger {
         let mut inner = self.lock();
         let id = inner.next_id;
         inner.next_id = inner.next_id.wrapping_add(1);
-        inner.entries.push_back(Entry { id, text });
+        inner.entries.push_back(Entry {
+            id,
+            text,
+            sent_at: crate::util::time::now_iso8601(),
+        });
         id
     }
 
@@ -73,9 +79,14 @@ impl SteerLedger {
     /// with ↑ — the marker lost the race and the turn must not use
     /// the text (it is back in the editor, and only there).
     pub fn take(&self, id: u64) -> Option<String> {
+        self.take_sent(id).map(|(text, _)| text)
+    }
+
+    /// [`take`](Self::take) as `(text, sent_at)`.
+    pub fn take_sent(&self, id: u64) -> Option<(String, String)> {
         let mut inner = self.lock();
         let at = inner.entries.iter().position(|e| e.id == id)?;
-        Some(inner.entries.remove(at)?.text)
+        inner.entries.remove(at).map(|e| (e.text, e.sent_at))
     }
 
     /// The editor's take (↑ on the first line): every waiting message,
@@ -91,7 +102,12 @@ impl SteerLedger {
     /// steer that never reached the model starts as the following
     /// turn instead of idling in the dock forever.
     pub fn take_next(&self) -> Option<String> {
-        self.lock().entries.pop_front().map(|e| e.text)
+        self.take_next_sent().map(|(text, _)| text)
+    }
+
+    /// [`take_next`](Self::take_next) as `(text, sent_at)`.
+    pub fn take_next_sent(&self) -> Option<(String, String)> {
+        self.lock().entries.pop_front().map(|e| (e.text, e.sent_at))
     }
 
     /// Up to `max` texts for the dock preview, plus the total.

@@ -202,7 +202,11 @@ pub(super) fn submit_from_editor(app: &mut App, draft: String) -> KeyAction {
     match submit_or_chat(app, &draft) {
         KeyAction::StartTurn(text) => {
             capture_pending_shown(app, &draft);
-            KeyAction::ChatTurn { text, draft }
+            KeyAction::ChatTurn {
+                text,
+                draft,
+                sent_at: crate::util::time::now_iso8601(),
+            }
         }
         other => {
             // Refused, queued or rerouted (command, steer, compaction
