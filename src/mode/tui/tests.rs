@@ -11955,6 +11955,79 @@ fn delayed_echo_and_replay_show_one_header_per_message() {
     );
 }
 
+/// Tool calls add no header of their own: each reply text around them gets
+/// exactly one, and a tool-only exchange gets none, live and replayed.
+#[test]
+fn tool_calls_add_no_reply_header() {
+    let _g = crate::test_lock();
+    let header = format!("◆ m1 · {}", local_sent_at());
+    let headers = |rows: Vec<String>| {
+        rows.into_iter()
+            .filter(|r| r.starts_with('◆'))
+            .collect::<Vec<_>>()
+    };
+    let call = || AgentEvent::ToolCall {
+        content_index: 0,
+        call: crate::event::ToolCall {
+            id: "c1".into(),
+            name: "bash".into(),
+            arguments: serde_json::json!({"command": "true"}),
+        },
+    };
+    let result = || AgentEvent::ToolResult {
+        call_id: "c1".into(),
+        tool_name: "bash".into(),
+        content: "ok".into(),
+        is_error: false,
+        elapsed_ms: 1,
+    };
+    let reply = |text: &str| {
+        [
+            AgentEvent::ReplyStart {
+                model: "m1".into(),
+                sent_at: SENT_AT.into(),
+            },
+            AgentEvent::TextDelta {
+                content_index: 0,
+                text: text.into(),
+            },
+        ]
+    };
+    let mut app = mkapp();
+    let live = held_rows(|term| {
+        let events = reply("before")
+            .into_iter()
+            .chain([call(), result()])
+            .chain(reply("after\n"))
+            .chain([call(), result()]);
+        for ev in events {
+            on_agent_event(term, &mut app, ev).unwrap();
+        }
+    });
+    assert_eq!(headers(live), [header.as_str(), header.as_str()]);
+
+    let tool: Vec<session::SessionEntry> = [
+        serde_json::json!({"type": "tool_call", "id": "c1", "tool_name": "bash",
+            "arguments": {"command": "true"}, "timestamp": SENT_AT}),
+        serde_json::json!({"type": "tool_result", "tool_call_id": "c1",
+            "content": "ok", "is_error": false, "timestamp": SENT_AT}),
+    ]
+    .into_iter()
+    .map(|v| serde_json::from_value(v).expect("session entry"))
+    .collect();
+    let mut replay = |entries: &[session::SessionEntry]| {
+        headers(held_rows(|term| {
+            replay_history(term, &mut app, entries, "m1").unwrap()
+        }))
+    };
+    assert!(replay(&tool).is_empty());
+    let mut entries = vec![replay_message("assistant", "before", None)];
+    entries.extend(tool.clone());
+    entries.push(replay_message("assistant", "after", None));
+    entries.extend(tool);
+    assert_eq!(replay(&entries), [header.as_str(), header.as_str()]);
+}
+
 /// Sessions without a per-message model use the header model and recorded
 /// switches, including switches older than the repaint cap.
 #[test]
