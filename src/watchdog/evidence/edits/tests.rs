@@ -25,6 +25,13 @@ fn shell_writes_into_the_project_are_edits() {
         "cd /tmp/x && cp lib.rs /repo/src/lib.rs",
         "echo x > \"$OUT\"",
         "cat x | tee src/b.rs",
+        "python3 /tmp/patch.py",
+        "bash scripts/gen.sh",
+        "./gen.sh",
+        "(cd /tmp/x && ls); echo y > notes.md",
+        "sed -i s/a/b/ src/a.rs /tmp/b",
+        "git checkout HEAD src/a.rs",
+        "git stash",
     ] {
         assert!(bash(c), "{c}");
     }
@@ -46,6 +53,9 @@ fn reads_and_scratch_work_are_not_edits() {
         "python3 -c 'print(1)'",
         "python3 - <<'EOF'\nopen('/tmp/a','w').write('x')\nEOF",
         "find . -name '*.rs' -exec grep -l x {} \\;",
+        "cd /tmp/exp && python3 t.py && ./run.sh",
+        "bash -n scripts/gen.sh; node --check a.js; python3 -m json.tool a.json",
+        "git stash list",
     ] {
         assert!(!bash(c), "{c}");
     }

@@ -145,6 +145,9 @@ enum Token {
     Redirect,
     /// End of one simple command.
     End,
+    /// A subshell or substitution starts or ends: its `cd` stays inside.
+    Open,
+    Close,
 }
 
 /// A command split into words, redirects and command ends, with the heredoc
@@ -242,9 +245,14 @@ fn tokenize(command: &str) -> (Vec<Token>, Vec<String>) {
                 tokens.push(Token::Redirect);
             }
             '&' if chars.peek() == Some(&'>') => flush!(),
-            ';' | '&' | '|' | '(' | ')' => {
+            ';' | '&' | '|' => {
                 flush!();
                 tokens.push(Token::End);
+            }
+            '(' | ')' => {
+                flush!();
+                tokens.push(Token::End);
+                tokens.push(if c == '(' { Token::Open } else { Token::Close });
             }
             _ => word.get_or_insert_default().push(c),
         }
@@ -311,8 +319,11 @@ impl Shell {
         let mut words: Vec<String> = Vec::new();
         let mut redirect = false;
         let mut programs: Vec<String> = Vec::new();
+        let mut outer = Vec::new();
         for token in tokens {
             match token {
+                Token::Open => outer.push(self.in_scratch),
+                Token::Close => self.in_scratch = outer.pop().unwrap_or(self.in_scratch),
                 Token::Redirect => redirect = true,
                 Token::Word(w) if redirect => {
                     redirect = false;
@@ -351,6 +362,13 @@ impl Shell {
                     ", \"w",
                     ", 'a",
                     ", \"a",
+                    ",'w",
+                    ",\"w",
+                    ",'a",
+                    ",\"a",
+                    "mode='w",
+                    "mode=\"w",
+                    "unlink(",
                     "os.remove",
                     "os.rename",
                     "shutil.",
@@ -459,12 +477,12 @@ impl Shell {
                 false
             }
             "sed" => {
+                // The first operand is the script unless `-e`/`-f` gave it.
+                let skip = usize::from(!short('e') && !short('f'));
                 (short('i') || args.iter().any(|a| a.starts_with("--in-place")))
-                    && operands.last().is_some_and(|p| !self.scratch(p))
+                    && outside(operands.get(skip..).unwrap_or_default())
             }
-            "perl" if args.iter().any(|a| a.starts_with('-') && a.contains('i')) => {
-                operands.last().is_some_and(|p| !self.scratch(p))
-            }
+            "perl" if short('i') => operands.last().is_some_and(|p| !self.scratch(p)),
             "tee" | "touch" | "mkdir" | "rm" | "rmdir" | "truncate" | "mv" => outside(&operands),
             "cp" | "ln" | "install" | "rsync" => {
                 !flag("--dry-run")
@@ -520,18 +538,39 @@ impl Shell {
                     || (flag("-delete") && operands.first().is_some_and(|p| !self.scratch(p)))
             }
             "sh" | "bash" | "zsh" => {
-                depth < 4
-                    && args
-                        .iter()
-                        .position(|a| a.starts_with('-') && a.ends_with('c'))
-                        .and_then(|i| args.get(i + 1))
-                        .is_some_and(|c| self.clone().writes(c, depth + 1))
+                let inline = args
+                    .iter()
+                    .position(|a| a.starts_with('-') && !a.starts_with("--") && a.ends_with('c'));
+                match inline {
+                    Some(i) => {
+                        depth < 4
+                            && args
+                                .get(i + 1)
+                                .is_some_and(|c| self.clone().writes(c, depth + 1))
+                    }
+                    None => !flag("-n") && self.runs_unknown_script(args),
+                }
             }
-            p if p.starts_with("python") || matches!(p, "ruby" | "node" | "perl") => after("-c")
-                .or_else(|| after("-e"))
-                .is_some_and(|c| self.script(p, c, depth)),
+            p if p.starts_with("python") || matches!(p, "ruby" | "node" | "perl") => {
+                match after("-c").or_else(|| after("-e")) {
+                    // `node -c` and `ruby -c` only check the syntax of a file.
+                    Some(c) if p.starts_with("python") || !flag("-c") => self.script(p, c, depth),
+                    Some(_) => false,
+                    None => !flag("-m") && !flag("--check") && self.runs_unknown_script(args),
+                }
+            }
+            "source" | "." => self.runs_unknown_script(args),
+            p if first.starts_with("./") || p.ends_with(".sh") || p.ends_with(".py") => {
+                !self.in_scratch
+            }
             _ => false,
         }
+    }
+
+    /// A script file may write anything. Run from a scratch directory it is
+    /// taken to stay there.
+    fn runs_unknown_script(&self, args: &[String]) -> bool {
+        !self.in_scratch && args.iter().any(|a| a != "-" && !a.starts_with('-'))
     }
 
     fn git_writes(&self, args: &[String]) -> bool {
@@ -553,11 +592,11 @@ impl Shell {
         here && match args.get(i).map(String::as_str) {
             Some("apply") => !flag("--check") && !flag("--stat") && !flag("--numstat"),
             Some(
-                "am" | "mv" | "rm" | "restore" | "revert" | "cherry-pick" | "merge" | "rebase",
+                "am" | "mv" | "rm" | "restore" | "revert" | "cherry-pick" | "merge" | "rebase"
+                | "checkout" | "switch" | "pull",
             ) => true,
-            Some("checkout") => flag("--"),
             Some("reset") => flag("--hard"),
-            Some("stash") => flag("pop") || flag("apply"),
+            Some("stash") => !flag("list") && !flag("show"),
             _ => false,
         }
     }
