@@ -12334,3 +12334,30 @@ fn trace_memory_is_bounded_and_drops_the_oldest() {
     assert!(t.calls.is_empty());
     assert!(t.thinks[0].text.len() <= TRACE_CAP);
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn agents_transfer_moves_the_agent_or_says_why_not() {
+    use crate::tool::agent::tests::transfer_cases::{ended_agent, Installed};
+    let (cwd, l) = ended_agent().await;
+    let _installed = Installed::new(&l);
+    let command = |line: &str| match dispatch_slash(SlashCmd::Agents, line.into()) {
+        KeyAction::TransferAgent { query, model } => {
+            transfer_agent(&query, model.as_deref(), cwd.path())
+        }
+        _ => panic!("{line} is not a transfer"),
+    };
+    let (text, colour) = command("transfer a1 nope");
+    assert!(text.contains("not in the active worker pool"), "{text}");
+    assert_eq!(colour, Color::Yellow);
+    let (text, colour) = command("transfer a1 beta/org/fallback");
+    assert!(
+        text.contains("a1: moving from alpha/gpt-5.4 to beta/org/fallback"),
+        "{text}"
+    );
+    assert_eq!(colour, Color::Cyan);
+    l.registry.wait_stopped(&["a1".into()]).await;
+    let agent = l.registry.snapshot().remove(0);
+    assert_eq!(agent.state, crate::agent_registry::AgentState::Completed);
+    assert_eq!(agent.route.model.as_deref(), Some("org/fallback"));
+}

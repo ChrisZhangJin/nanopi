@@ -1,7 +1,7 @@
 //! `agent_transfer` against the mock child. `$6` is the transcript, `${12}`
 //! the model, `${14}` the base URL.
 use super::*;
-use crate::tool::agent::transfer::{transfer_with, TransferReason};
+use crate::tool::agent::transfer::{transfer_with, TransferReason, FAIL_AT};
 
 /// Every model does work first; then `first` runs for `gpt-5.4` and `rest`
 /// for any other model.
@@ -593,4 +593,454 @@ async fn a_blocked_or_too_small_target_leaves_a_running_agent_alone() {
         assert!(!agent_dir(&l).join("pause.request").exists());
         l.registry.stop("a1").unwrap();
     });
+}
+
+/// Makes this test's registry and launch spec the process-wide ones, for
+/// entry points that look them up.
+pub(crate) struct Installed;
+
+impl Installed {
+    pub(crate) fn new(l: &Launcher) -> Self {
+        crate::agent_registry::TEST_GLOBAL.set(Some(l.registry.clone()));
+        crate::tool::agent::TEST_LAUNCH_SPEC.set(Some(l.spec.clone()));
+        Self
+    }
+}
+
+impl Drop for Installed {
+    fn drop(&mut self) {
+        crate::agent_registry::TEST_GLOBAL.set(None);
+        crate::tool::agent::TEST_LAUNCH_SPEC.set(None);
+        FAIL_AT.set(None);
+    }
+}
+
+/// An agent that ended on `gpt-5.4` and can be moved.
+pub(crate) async fn ended_agent() -> (tempfile::TempDir, Launcher) {
+    let (cwd, l) = setup(&worker(&ok(), &ok()));
+    run(&l, cwd.path(), None).await;
+    (cwd, l)
+}
+
+/// What a new nanopi process that joins the same run starts from.
+fn restarted(l: &Launcher) -> Launcher {
+    Launcher {
+        registry: AgentRegistry::with_run_id(
+            &crate::config::AgentConfig::default(),
+            l.registry.run_id().to_string(),
+        ),
+        spec: l.spec.clone(),
+        program: l.program.clone(),
+    }
+}
+
+fn context(cwd: &Path) -> ToolContext {
+    ToolContext {
+        cwd: cwd.to_path_buf(),
+    }
+}
+
+async fn send(l: &Launcher, cwd: &Path, message: &str) -> Value {
+    let out = crate::tool::agent_ctl::SendMessageTool::with_registry(l.registry.clone())
+        .execute(json!({"id": "a1", "message": message}), &context(cwd))
+        .await
+        .unwrap();
+    assert!(!out.is_error, "{}", out.content);
+    l.registry.wait_stopped(&["a1".into()]).await;
+    serde_json::from_str(&out.content).unwrap()
+}
+
+async fn wait_for(what: &str, mut cond: impl FnMut() -> bool) {
+    for _ in 0..500 {
+        if cond() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("timed out waiting for {what}");
+}
+
+#[tokio::test]
+async fn a_live_worker_is_interrupted_only_after_it_acknowledged() {
+    // Reaches its boundary after 100 ms, well inside the pause wait.
+    let first = format!(
+        r#"d="$(dirname "$4")"; trap 'test -e "$d/pause.ack" && touch "$d/int-after-ack"; exit 1' INT; touch "$d/ready"; while [ ! -e "$d/pause.request" ]; do sleep 0.01; done; sleep 0.1; echo boundary > "$d/boundary"; touch "$d/pause.ack"; while :; do sleep 0.01; done"#
+    );
+    let (cwd, l) = setup(&worker(&first, &ok()));
+    let (out, ()) = tokio::join!(run(&l, cwd.path(), None), async {
+        running(&l).await;
+        let started = transfer(&l, cwd.path(), TransferReason::Other, None).unwrap();
+        started.done.unwrap().await.unwrap().unwrap();
+    });
+    assert!(!out.is_error, "{}", out.content);
+    assert_eq!(read(&l, "boundary"), "boundary\n");
+    assert!(agent_dir(&l).join("int-after-ack").exists());
+    assert_eq!(read(&l, "attempts").lines().count(), 2);
+}
+
+#[tokio::test]
+async fn send_message_runs_the_new_model_also_after_a_restart() {
+    let (cwd, l) = ended_agent().await;
+    let _installed = Installed::new(&l);
+    transfer(
+        &l,
+        cwd.path(),
+        TransferReason::Other,
+        Some("beta/org/fallback"),
+    )
+    .unwrap();
+    l.registry.wait_stopped(&["a1".into()]).await;
+    let sent = send(&l, cwd.path(), "SECOND-TASK").await;
+    assert_eq!(sent["delivered"], "continuing");
+    assert_eq!(
+        state(&l),
+        AgentState::Completed,
+        "{}",
+        read(&l, "report.md")
+    );
+    assert!(read(&l, "brief.md").contains("SECOND-TASK"));
+    assert_eq!(
+        read(&l, "attempts"),
+        "gpt-5.4\norg/fallback\norg/fallback\n"
+    );
+
+    let l = restarted(&l);
+    send(&l, cwd.path(), "THIRD-TASK").await;
+    assert_eq!(
+        state(&l),
+        AgentState::Completed,
+        "{}",
+        read(&l, "report.md")
+    );
+    assert_eq!(read(&l, "attempts").lines().last(), Some("org/fallback"));
+
+    let l = restarted(&l);
+    transfer(
+        &l,
+        cwd.path(),
+        TransferReason::Other,
+        Some("beta/org/third"),
+    )
+    .unwrap();
+    l.registry.wait_stopped(&["a1".into()]).await;
+    assert_eq!(
+        state(&l),
+        AgentState::Completed,
+        "{}",
+        read(&l, "report.md")
+    );
+    assert_eq!(read(&l, "attempts").lines().last(), Some("org/third"));
+    assert_eq!(transfer_records(&agent_dir(&l)).len(), 2);
+}
+
+#[tokio::test]
+async fn background_agents_deliver_exactly_one_result_after_a_handover() {
+    let script = worker(
+        &format!(
+            r#"if [ "$NANOPI_AGENT_ID" = a1 ]; then {HANG}; fi; {}"#,
+            ok()
+        ),
+        &ok(),
+    );
+    for args in [
+        json!({"task": "only", "background": true}),
+        json!({"tasks": [{"task": "first"}, {"task": "second"}], "background": true}),
+    ] {
+        let (cwd, l) = setup(&script);
+        let agents = args["tasks"].as_array().map_or(1, Vec::len);
+        let tool = AgentTool::with_parts(l.registry.clone(), l.spec.clone(), l.program.clone());
+        let out = tool
+            .execute(with_contract(args), &context(cwd.path()))
+            .await
+            .unwrap();
+        assert!(!out.is_error, "{}", out.content);
+        running(&l).await;
+        let started = transfer(&l, cwd.path(), TransferReason::Other, None).unwrap();
+        started.done.unwrap().await.unwrap().unwrap();
+        l.registry.wait_background().await;
+        let reports = l.registry.take_reports().unwrap();
+        for n in 1..=agents {
+            let line = format!("[agent a{n} finished: done]");
+            assert_eq!(reports.matches(&line).count(), 1, "{reports}");
+        }
+        assert_eq!(reports.matches(" finished: ").count(), agents, "{reports}");
+        assert_eq!(reports.matches("transferred: ").count(), 1, "{reports}");
+    }
+}
+
+#[tokio::test]
+async fn an_auth_failure_after_work_suggests_a_transfer() {
+    let (cwd, l) = setup(&worker(&fail("auth"), &ok()));
+    let out = run(&l, cwd.path(), None).await;
+    let hint = r#"agent_transfer {"id": "a1", "reason": "other"}"#;
+    assert!(
+        out.is_error && out.content.contains(hint),
+        "{}",
+        out.content
+    );
+    assert!(read(&l, "report.md").contains(hint));
+    assert_eq!(read(&l, "attempts"), "gpt-5.4\n");
+}
+
+#[tokio::test]
+async fn the_tool_moves_live_and_ended_agents() {
+    let (cwd, l) = setup(&worker(HANG, &ok()));
+    let _installed = Installed::new(&l);
+    let tool = crate::tool::agent_ctl::TransferAgentTool::with_registry(l.registry.clone());
+    let ctx = context(cwd.path());
+    let call = |model: &str| {
+        tool.execute(
+            json!({"id": "a1", "reason": "network", "model": model, "message": "EXTRA-NOTE"}),
+            &ctx,
+        )
+    };
+    let (out, moved) = tokio::join!(run(&l, cwd.path(), None), async {
+        running(&l).await;
+        call("beta/org/fallback").await.unwrap()
+    });
+    assert!(!out.is_error, "{}", out.content);
+    let reply: Value = serde_json::from_str(&moved.content).unwrap();
+    assert_eq!(reply["state"], "transferred", "{reply}");
+    assert_eq!(reply["from"], "alpha/gpt-5.4");
+    assert_eq!(reply["to"], "beta/org/fallback");
+    assert!(read(&l, "brief.md").contains("EXTRA-NOTE"));
+
+    let moved = call("beta/org/third").await.unwrap();
+    let reply: Value = serde_json::from_str(&moved.content).unwrap();
+    assert_eq!(reply["state"], "continuing", "{reply}");
+    l.registry.wait_stopped(&["a1".into()]).await;
+    assert_eq!(state(&l), AgentState::Completed);
+    assert_eq!(read(&l, "attempts"), "gpt-5.4\norg/fallback\norg/third\n");
+}
+
+const RECORDS: [&str; 3] = ["brief.md", "tools.json", "transcript.jsonl"];
+
+#[tokio::test]
+async fn a_crash_while_recording_leaves_an_agent_that_can_move_or_continue() {
+    for write in 1..=4 {
+        for resume in [false, true] {
+            let (cwd, l) = ended_agent().await;
+            let _installed = Installed::new(&l);
+            let before = RECORDS.map(|f| read(&l, f));
+            FAIL_AT.set(Some((write, true)));
+            let to = Some("beta/org/fallback");
+            assert!(transfer(&l, cwd.path(), TransferReason::Other, to).is_err());
+            FAIL_AT.set(None);
+            assert_ne!(RECORDS.map(|f| read(&l, f)), before, "write {write}");
+
+            let l = restarted(&l);
+            let last = if resume {
+                send(&l, cwd.path(), "go on").await;
+                "gpt-5.4"
+            } else {
+                transfer(&l, cwd.path(), TransferReason::Other, to)
+                    .unwrap_or_else(|e| panic!("write {write}: {e}"));
+                l.registry.wait_stopped(&["a1".into()]).await;
+                "org/fallback"
+            };
+            assert_eq!(
+                state(&l),
+                AgentState::Completed,
+                "{}",
+                read(&l, "report.md")
+            );
+            assert_eq!(read(&l, "attempts").lines().last(), Some(last));
+            assert!(read(&l, "transcript.jsonl").starts_with(&before[2]));
+            let moves = transfer_records(&agent_dir(&l)).len();
+            assert_eq!(moves, usize::from(!resume), "write {write}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_failed_write_changes_nothing_and_ends_a_live_agent_once() {
+    for write in 1..=4 {
+        let (cwd, l) = ended_agent().await;
+        let _installed = Installed::new(&l);
+        let before = RECORDS.map(|f| read(&l, f));
+        FAIL_AT.set(Some((write, false)));
+        let to = Some("beta/org/fallback");
+        assert!(transfer(&l, cwd.path(), TransferReason::Other, to).is_err());
+        assert_eq!(RECORDS.map(|f| read(&l, f)), before, "write {write}");
+        assert_eq!(state(&l), AgentState::Completed);
+    }
+    let (cwd, l) = setup(&worker(HANG, &ok()));
+    let _installed = Installed::new(&l);
+    FAIL_AT.set(Some((4, false)));
+    let (out, ()) = tokio::join!(run(&l, cwd.path(), None), async {
+        running(&l).await;
+        let started = transfer(&l, cwd.path(), TransferReason::Other, None).unwrap();
+        assert!(started.done.unwrap().await.unwrap().is_err());
+    });
+    assert!(out.is_error && out.content.contains("transfer failed"));
+    assert_eq!(state(&l), AgentState::Failed);
+    assert!(transfer_records(&agent_dir(&l)).is_empty());
+    FAIL_AT.set(None);
+    transfer(&l, cwd.path(), TransferReason::Other, None).unwrap();
+    l.registry.wait_stopped(&["a1".into()]).await;
+    assert_eq!(
+        state(&l),
+        AgentState::Completed,
+        "{}",
+        read(&l, "report.md")
+    );
+}
+
+#[tokio::test]
+async fn a_stop_during_the_pause_does_not_pause_the_next_run() {
+    let script = format!(
+        r#"d="$(dirname "$4")"; if [ -e "$d/ready" ]; then test ! -e "$d/pause.request" || touch "$d/still-paused"; {}; else {HANG}; fi"#,
+        ok()
+    );
+    let (cwd, l) = setup(&worker(&script, &ok()));
+    let _installed = Installed::new(&l);
+    let tool = AgentTool::with_parts(l.registry.clone(), l.spec.clone(), l.program.clone());
+    let args = with_contract(json!({"task": "t", "background": true}));
+    tool.execute(args, &context(cwd.path())).await.unwrap();
+    running(&l).await;
+    let _started = transfer(&l, cwd.path(), TransferReason::Other, None).unwrap();
+    let request = agent_dir(&l).join("pause.request");
+    wait_for("the pause request", || request.exists()).await;
+    l.registry.stop("a1").unwrap();
+    l.registry.wait_stopped(&["a1".into()]).await;
+    assert_eq!(state(&l), AgentState::Stopped);
+    send(&l, cwd.path(), "go on").await;
+    assert_eq!(
+        state(&l),
+        AgentState::Completed,
+        "{}",
+        read(&l, "report.md")
+    );
+    assert!(!agent_dir(&l).join("still-paused").exists());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_worker_kept_past_quit_is_neither_paused_nor_interrupted() {
+    let first = r#"d="$(dirname "$4")"; trap 'touch "$d/detached.ack"' USR1; trap 'touch "$d/interrupted"; exit 1' INT; echo $$ > "$d/worker.pid"; touch "$d/ready"; while :; do sleep 0.01; done"#;
+    let (cwd, l) = setup(&worker(first, &ok()));
+    let tool = AgentTool::with_parts(l.registry.clone(), l.spec.clone(), l.program.clone());
+    let args = with_contract(json!({"task": "t", "background": true}));
+    tool.execute(args, &context(cwd.path())).await.unwrap();
+    running(&l).await;
+    let started = transfer(&l, cwd.path(), TransferReason::Other, None).unwrap();
+    let dir = agent_dir(&l);
+    wait_for("the pause request", || dir.join("pause.request").exists()).await;
+    let kept = tokio::task::block_in_place(|| l.registry.detach_all("s"));
+    // Past the pause and the exit wait.
+    tokio::time::sleep(Duration::from_millis(900)).await;
+    let pid: i32 = read(&l, "worker.pid").trim().parse().unwrap();
+    let alive = !pid_dead(pid);
+    let paused = dir.join("pause.request").exists();
+    // SAFETY: the group of the worker this test started, still unreaped.
+    unsafe { libc::killpg(pid, libc::SIGKILL) };
+    assert!(kept[0].acked && alive);
+    assert!(!paused && !dir.join("interrupted").exists());
+    assert!(started.done.unwrap().await.is_err());
+    let again = transfer(&l, cwd.path(), TransferReason::Other, None);
+    assert!(again.err().unwrap().contains("detached"));
+}
+
+#[tokio::test]
+async fn the_report_of_a_moved_continuation_hides_the_new_accounts_key() {
+    let hang_once = format!(
+        r#"if [ -e "$(dirname "$4")/again" ]; then {HANG}; fi; {}"#,
+        ok()
+    );
+    let leak = r#"printf -- '---\nid: a1\nstate: done\n---\n\nkey m4-fake-key-beta\n' > "$(dirname "$4")/report.md""#;
+    let (cwd, l) = setup(&worker(&hang_once, &format!("{leak}; {}", ok())));
+    run(&l, cwd.path(), None).await;
+    let dir = agent_dir(&l);
+    std::fs::write(dir.join("again"), "").unwrap();
+    let prepared = prepare_continue(&l, "a1", &dir, cwd.path()).unwrap();
+    l.registry.reactivate("a1").unwrap();
+    spawn_continue_background(&l.registry, prepared);
+    running(&l).await;
+    let to = Some("beta/org/fallback");
+    let started = transfer(&l, cwd.path(), TransferReason::Other, to).unwrap();
+    started.done.unwrap().await.unwrap().unwrap();
+    l.registry.wait_stopped(&["a1".into()]).await;
+    let report = l.registry.take_reports().unwrap();
+    assert!(report.contains("[agent a1 finished: done]"), "{report}");
+    assert!(report.contains("key "), "{report}");
+    assert!(!report.contains("m4-fake-key-beta"), "{report}");
+}
+
+#[tokio::test]
+async fn a_queued_agent_moves_without_a_slot_on_the_account_it_leaves() {
+    // `alpha` runs one worker at a time, and a1 holds that slot.
+    let (cwd, l) = setup(&worker(HANG, &ok()));
+    let tool = AgentTool::with_parts(l.registry.clone(), l.spec.clone(), l.program.clone());
+    for task in ["holder", "queued"] {
+        let args = with_contract(json!({"task": task, "background": true}));
+        let out = tool.execute(args, &context(cwd.path())).await.unwrap();
+        assert!(!out.is_error, "{}", out.content);
+        running(&l).await;
+    }
+    let queued = l.registry.snapshot()[1].clone();
+    assert_eq!((queued.state, queued.pid), (AgentState::Queued, None));
+    // Queued on a continuation: it has a transcript to move.
+    std::fs::copy(
+        agent_dir(&l).join("transcript.jsonl"),
+        queued.dir.join("transcript.jsonl"),
+    )
+    .unwrap();
+    // Let a2 reach the queue for the slot.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(l.registry.snapshot()[1].pid, None);
+    let to = Some("beta/org/fallback");
+    let started = transfer_with(
+        &l,
+        "a2",
+        TransferReason::Network,
+        to,
+        None,
+        cwd.path(),
+        None,
+    )
+    .unwrap();
+    let moved = tokio::time::timeout(Duration::from_secs(5), started.done.unwrap()).await;
+    let holder = state(&l);
+    l.registry.stop("a1").unwrap();
+    l.registry.wait_background().await;
+    moved.expect("waited for the old account").unwrap().unwrap();
+    assert_eq!(holder, AgentState::Running);
+    assert_eq!(l.registry.snapshot()[1].state, AgentState::Completed);
+}
+
+#[tokio::test]
+async fn the_limit_is_checked_again_when_the_switch_is_applied() {
+    let (cwd, l) = setup(&worker(HANG, &ok()));
+    let (out, ()) = tokio::join!(run(&l, cwd.path(), None), async {
+        running(&l).await;
+        let started = transfer(&l, cwd.path(), TransferReason::Other, None).unwrap();
+        let path = agent_dir(&l).join("tools.json");
+        let url = l.spec.parent.as_ref().unwrap().base_url.clone();
+        let mut tools: Value = serde_json::from_str(&read(&l, "tools.json")).unwrap();
+        let record = json!({"from_account": "alpha", "from_model": "gpt-5.4", "from_base_url": url,
+            "to_account": "alpha", "to_model": "gpt-5.4", "to_base_url": url, "reason": "other", "at": "now"});
+        tools["transfers"] = json!([record, record, record]);
+        std::fs::write(path, tools.to_string()).unwrap();
+        let err = started.done.unwrap().await.unwrap().unwrap_err();
+        assert!(err.contains("3 times"), "{err}");
+    });
+    assert!(out.is_error);
+    assert_eq!(transfer_records(&agent_dir(&l)).len(), 3);
+}
+
+#[tokio::test]
+async fn a_switch_prepared_for_an_older_route_is_refused() {
+    let (cwd, l) = setup(&worker(HANG, &ok()));
+    let (out, ()) = tokio::join!(run(&l, cwd.path(), None), async {
+        running(&l).await;
+        let to = Some("beta/org/fallback");
+        let started = transfer(&l, cwd.path(), TransferReason::Other, to).unwrap();
+        // Another transfer was applied after this one passed its checks.
+        let mut route = l.registry.snapshot()[0].route.clone();
+        route.model = Some("gpt-5.4-mini".into());
+        l.registry.record_route("a1", route, true);
+        let err = started.done.unwrap().await.unwrap().unwrap_err();
+        assert!(err.contains("moved to another model meanwhile"), "{err}");
+    });
+    assert!(out.is_error);
+    assert!(transfer_records(&agent_dir(&l)).is_empty());
 }

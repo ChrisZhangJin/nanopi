@@ -557,7 +557,12 @@ pub(super) async fn attempt_loop(
             .filter(|ep| crate::models::is_frontier(&ep.model))
             .and(policy.budget.max_frontier_parallel);
         sg.clock.start(WorkerPhase::Queue);
-        let permits = reg.acquire_worker(account_limit, frontier_limit).await;
+        // A transfer must not wait for a slot on the account it leaves.
+        let permits = tokio::select! {
+            biased;
+            _ = transfer_signal(reg, id, false) => None,
+            permits = reg.acquire_worker(account_limit, frontier_limit) => Some(permits),
+        };
         sg.clock.stop();
         if reg.is_closed() {
             return (
@@ -565,10 +570,9 @@ pub(super) async fn attempt_loop(
                 auto_continues,
             );
         }
-        if reg.pending_transfer_kill(id).is_some() {
-            drop(permits);
+        let Some(permits) = permits else {
             continue;
-        }
+        };
         let mut remaining = None;
         if let Some(ep) = endpoint.as_ref() {
             remaining = reg.remaining_tokens(&policy.budget, &ep.account_id, &ep.model);
@@ -674,6 +678,9 @@ pub(super) async fn attempt_loop(
                 }
             }
         }
+        // A stopped attempt never got to remove its pause request, and nobody
+        // would release the next worker from it.
+        crate::tool::agent_ctl::clear_pause_markers(dir);
         let Some(mut cmd) = command.take() else {
             unreachable!("each attempt has a command")
         };

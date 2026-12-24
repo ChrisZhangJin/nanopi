@@ -728,6 +728,26 @@ fn default_tab_shows_routing_before_the_task_and_plan() {
 }
 
 #[test]
+fn brief_tab_lists_model_transfers() {
+    let dir = tempfile::tempdir().unwrap();
+    write_brief(dir.path(), "task");
+    let record = serde_json::json!({"from_account": "alpha", "from_model": "small", "from_base_url": "",
+        "to_account": "beta", "to_model": "large", "to_base_url": "", "reason": "capability", "at": "now"});
+    std::fs::write(
+        dir.path().join("tools.json"),
+        serde_json::json!({"transfers": [record]}).to_string(),
+    )
+    .unwrap();
+    let mut view = PanelView::new(&entry(dir.path(), AgentState::Running), None);
+    view.show_tab(Tab::Brief);
+    let shown = draw_text(&view, Rect::new(0, 0, 120, 30));
+    assert!(
+        shown.contains("Transferred: alpha/small → beta/large (capability)"),
+        "{shown}"
+    );
+}
+
+#[test]
 fn brief_routing_evidence_fits_wide_and_narrow_without_claiming_overtake() {
     let dir = tempfile::tempdir().unwrap();
     write_brief(dir.path(), "dispatch fixture");

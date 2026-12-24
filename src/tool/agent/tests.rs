@@ -6474,4 +6474,4 @@ async fn rotation_never_picks_a_busy_worker() {
 }
 
 #[cfg(unix)]
-mod transfer_cases;
+pub(crate) mod transfer_cases;

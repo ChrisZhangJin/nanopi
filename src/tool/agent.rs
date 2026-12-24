@@ -79,7 +79,7 @@ pub(crate) use self::routing::{block_replay, replay_read_only, PreparedRun};
 pub use self::run::run_single;
 pub(crate) use self::transfer::Switch;
 pub(crate) use self::transfer::{
-    transfer_agent, transfer_records, PendingTransfer, TransferReason, MAX_TRANSFERS,
+    transfer_agent, transfer_records, undo_switch, PendingTransfer, TransferReason, MAX_TRANSFERS,
 };
 pub(crate) const BACKGROUND_NOTE_TRANSFER: &str =
     "Its report arrives when it finishes. Do not wait or poll.";
@@ -264,7 +264,18 @@ pub fn update_launch_spec(f: impl FnOnce(&mut ChildLaunchSpec)) {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Stands in for the installed launch spec on this test's thread.
+    pub(crate) static TEST_LAUNCH_SPEC: std::cell::RefCell<Option<ChildLaunchSpec>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 pub(crate) fn installed_launch_spec() -> Option<ChildLaunchSpec> {
+    #[cfg(test)]
+    if let Some(spec) = TEST_LAUNCH_SPEC.with_borrow(Clone::clone) {
+        return Some(spec);
+    }
     LAUNCH_SPEC
         .read()
         .unwrap_or_else(|e| e.into_inner())
@@ -758,4 +769,4 @@ impl Tool for AgentTool {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

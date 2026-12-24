@@ -118,12 +118,9 @@ pub(super) fn spawn_tracked(
             text
         };
         let capped = cap_report(text, &report_path);
-        let notes = out
+        let routed_report = out
             .as_ref()
-            .and_then(|out| out.metadata.as_ref())
-            .and_then(|meta| meta["route_notes"].as_array());
-        let routed_report = notes
-            .and(out.as_ref())
+            .filter(|out| has_route_notes(out))
             .map(|out| cap_report(out.content.clone(), &report_path));
         let entry = AgentRegistry::report_entry(
             &id_task,
@@ -149,6 +146,14 @@ pub(super) fn spawn_tracked(
     });
 
     reg.track_background(&id, handle, token);
+}
+
+/// The run's route is not simply the one it was prepared with. Its result
+/// text names the changes and is redacted for the route that produced it.
+fn has_route_notes(out: &ToolOutput) -> bool {
+    out.metadata
+        .as_ref()
+        .is_some_and(|meta| meta["route_notes"].is_array())
 }
 
 /// Told to the model with every background dispatch: without it, models
@@ -254,6 +259,9 @@ pub(super) fn prepare_continue_with_channel(
         .canonicalize()
         .map_err(|_| error("original project directory unavailable"))?;
     let original = original.as_path();
+    if !transfer.is_some_and(|t| t.live) {
+        undo_switch(dir).map_err(|e| error(&e))?;
+    }
     let brief = std::fs::read_to_string(dir.join("brief.md"))
         .map_err(|_| error("original brief unavailable"))?;
     if brief.lines().next() != Some("---") || !brief.lines().skip(1).any(|line| line == "---") {
@@ -526,13 +534,14 @@ pub(crate) fn spawn_continue_background(reg: &Arc<AgentRegistry>, prepared: Prep
 
     let handle = tokio::spawn(async move {
         let reg_ref = &*reg_task;
-        let (final_state, failure) = tokio::select! {
+        let (final_state, result) = tokio::select! {
             biased;
             _ = token_task.cancelled() => (AgentState::Stopped, None),
             out = run_body(reg_ref, prepared) => {
                 let state = reg_ref.snapshot().into_iter().find(|e| e.id == id_task)
                     .map_or(AgentState::Failed, |e| e.state);
-                (state, out.is_error.then_some(out.content))
+                let as_is = out.is_error || has_route_notes(&out);
+                (state, as_is.then_some(out.content))
             }
         };
         let report_path = dir_task.join("report.md");
@@ -547,7 +556,7 @@ pub(crate) fn spawn_continue_background(reg: &Arc<AgentRegistry>, prepared: Prep
         } else {
             text
         };
-        let capped = cap_report(failure.unwrap_or(text), &report_path);
+        let capped = cap_report(result.unwrap_or(text), &report_path);
         reg_task.push_report(&id_task, final_state, &capped);
     });
 

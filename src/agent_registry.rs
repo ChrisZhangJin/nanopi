@@ -488,6 +488,9 @@ impl AgentRegistry {
         if !entries.iter().any(|e| e.id == id && !e.state.is_terminal()) {
             return Err("it just ended; transfer it again".into());
         }
+        if self.is_detached(id) {
+            return Err("its worker is detached from this process".into());
+        }
         let mut transfers = self.transfers_lock();
         if transfers.contains_key(id) {
             return Err("another transfer is already pending".into());
@@ -915,6 +918,10 @@ impl AgentRegistry {
                 "agent {id} is not continuable (state: {state_str})"
             ));
         }
+        // The process that ended may have died while recording a transfer.
+        crate::tool::agent::undo_switch(&dir).map_err(|e| format!("agent {id}: {e}"))?;
+        let brief = std::fs::read_to_string(dir.join("brief.md"))
+            .map_err(|_| format!("no such agent: {id}"))?;
 
         let entry = {
             let mut entries = self.lock();
@@ -1280,6 +1287,11 @@ impl AgentRegistry {
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .insert(id.clone());
+                // The worker stays with its model: a pending transfer must
+                // neither interrupt it nor leave it paused.
+                if self.take_transfer(id).is_some() {
+                    crate::tool::agent_ctl::clear_pause_request(dir);
+                }
                 DETACHED_PGIDS
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
@@ -1802,8 +1814,19 @@ pub fn set_global(reg: Arc<AgentRegistry>) {
     let _ = GLOBAL.set(reg);
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Stands in for the process-wide registry on this test's thread.
+    pub(crate) static TEST_GLOBAL: std::cell::RefCell<Option<Arc<AgentRegistry>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 /// Process-wide registry, if one was installed (for exit-time kill_all).
 pub fn global() -> Option<Arc<AgentRegistry>> {
+    #[cfg(test)]
+    if let Some(reg) = TEST_GLOBAL.with_borrow(Clone::clone) {
+        return Some(reg);
+    }
     GLOBAL.get().cloned()
 }
 

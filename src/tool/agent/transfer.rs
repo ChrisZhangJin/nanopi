@@ -91,6 +91,80 @@ pub(crate) fn transfer_records(dir: &Path) -> Vec<TransferRecord> {
         .unwrap_or_default()
 }
 
+fn check_limit(records: &[TransferRecord]) -> Result<(), String> {
+    if records.len() >= MAX_TRANSFERS {
+        return Err(format!("it was already transferred {MAX_TRANSFERS} times"));
+    }
+    Ok(())
+}
+
+/// Present only while [`record_switch`] writes: what the files held before.
+const SWITCH_JOURNAL: &str = "transfer.journal.json";
+
+/// Held while a switch is recorded or undone, so this process never undoes
+/// a switch it is still writing.
+static SWITCH_LOCK: Mutex<()> = Mutex::new(());
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct SwitchJournal {
+    pid: u32,
+    proc_start: Option<u64>,
+    brief: String,
+    tools: String,
+    transcript_len: u64,
+}
+
+/// Put back what an unfinished [`record_switch`] changed, whether it failed
+/// or its process died halfway. Does nothing without a journal.
+pub(crate) fn undo_switch(dir: &Path) -> Result<(), String> {
+    let _guard = SWITCH_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    undo_switch_locked(dir)
+}
+
+fn undo_switch_locked(dir: &Path) -> Result<(), String> {
+    let path = dir.join(SWITCH_JOURNAL);
+    let bytes = match std::fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(format!("cannot read the unfinished transfer: {e}")),
+    };
+    let old: SwitchJournal = serde_json::from_slice(&bytes)
+        .map_err(|e| format!("the unfinished transfer record is invalid: {e}"))?;
+    if old.pid != std::process::id()
+        && old.proc_start.is_some()
+        && crate::agent_registry::proc_start(old.pid) == old.proc_start
+    {
+        return Err("another nanopi process is recording a transfer".into());
+    }
+    (|| {
+        write_private(&dir.join("brief.md"), &old.brief)?;
+        write_private(&dir.join(TOOLS_RECORD), &old.tools)?;
+        let transcript = std::fs::OpenOptions::new()
+            .write(true)
+            .open(dir.join("transcript.jsonl"))?;
+        if transcript.metadata()?.len() > old.transcript_len {
+            transcript.set_len(old.transcript_len)?;
+        }
+        std::fs::remove_file(&path)
+    })()
+    .map_err(|e: std::io::Error| format!("cannot undo the unfinished transfer: {e}"))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Fail `record_switch` after this write; `true` dies without the undo.
+    pub(super) static FAIL_AT: std::cell::Cell<Option<(u32, bool)>> =
+        const { std::cell::Cell::new(None) };
+}
+
+fn fail_point(_write: u32) -> std::io::Result<()> {
+    #[cfg(test)]
+    if FAIL_AT.get().is_some_and(|(at, _)| at == _write) {
+        return Err(std::io::Error::other("simulated"));
+    }
+    Ok(())
+}
+
 /// The target of a transfer as `prepare_continue_with_channel` needs it.
 pub(super) struct Target {
     pub(super) endpoint: ResolvedEndpoint,
@@ -176,6 +250,8 @@ impl PendingTransfer {
 
 /// Everything needed to write the switch and launch the new route.
 pub(crate) struct Switch {
+    /// Account and model the gates were checked against.
+    from: (String, String),
     endpoint: ResolvedEndpoint,
     plan: WorkerPlan,
     reason: TransferReason,
@@ -245,12 +321,11 @@ pub(super) fn transfer_with(
         return Err(refuse("its worker is detached from this process".into()));
     }
     let dir = entry.dir.clone();
-    let records = transfer_records(&dir);
-    if records.len() >= MAX_TRANSFERS {
-        return Err(refuse(format!(
-            "it was already transferred {MAX_TRANSFERS} times"
-        )));
+    if entry.state.is_terminal() {
+        undo_switch(&dir).map_err(refuse)?;
     }
+    let records = transfer_records(&dir);
+    check_limit(&records).map_err(refuse)?;
     let brief = std::fs::read_to_string(dir.join("brief.md"))
         .map_err(|_| refuse("original brief unavailable".into()))?;
     let front = |key: &str| {
@@ -307,6 +382,7 @@ pub(super) fn transfer_with(
         return Err(refuse("no worker plan for the new route".into()));
     };
     let switch = Switch {
+        from: (account, current),
         endpoint,
         plan,
         reason,
@@ -571,7 +647,8 @@ pub(super) fn hand_over(
 
 /// Record the switch: brief and `tools.json` (the parent's authorisation),
 /// the `ModelChange` in the transcript, the amendment for the new model, the
-/// event, and for a capability transfer the old model's failed outcome.
+/// event, and for a capability transfer the old model's failed outcome. The
+/// file changes happen together or not at all (see [`undo_switch`]).
 fn record_switch(
     reg: &AgentRegistry,
     id: &str,
@@ -580,6 +657,8 @@ fn record_switch(
 ) -> Result<RouteRecord, String> {
     let io = |what: &str, e: std::io::Error| format!("cannot {what}: {e}");
     let transcript = dir.join("transcript.jsonl");
+    let _guard = SWITCH_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    undo_switch_locked(dir)?;
     drop_partial_line(&transcript).map_err(|e| io("repair the transcript", e))?;
     let (header, entries) =
         read_transcript(&transcript).map_err(|_| "transcript is unreadable".to_string())?;
@@ -589,6 +668,8 @@ fn record_switch(
         .find(|e| e.id == id)
         .ok_or_else(|| "agent disappeared".to_string())?;
     let mut records = transfer_records(dir);
+    // Checked again here: another transfer may have been applied since.
+    check_limit(&records)?;
     let brief_path = dir.join("brief.md");
     let brief = std::fs::read_to_string(&brief_path).map_err(|e| io("read the brief", e))?;
     let front = |key: &str| crate::agent::brief::front_matter_get(&brief, key);
@@ -602,6 +683,10 @@ fn record_switch(
         .model
         .or_else(|| front("model"))
         .unwrap_or_default();
+    if (from_account.as_str(), from_model.as_str()) != (&*switch.from.0, &*switch.from.1) {
+        return Err("it was moved to another model meanwhile; transfer it again".into());
+    }
+    let front_stop = front("stop_by").is_some();
     let from_base_url = records
         .last()
         .map(|r| r.to_base_url.clone())
@@ -631,15 +716,38 @@ fn record_switch(
         reason: records.last().map(TransferRecord::summary),
     };
     let tools_path = dir.join(TOOLS_RECORD);
-    let saved_tools = std::fs::read_to_string(&tools_path).map_err(|e| io("read tools.json", e))?;
+    let mut text = format!(
+        "You are a new model ({}) continuing this task from the transcript above; the previous \
+         model was replaced ({}). Do not redo finished steps. A command may have been \
+         interrupted: check the tree for its effect before repeating it.",
+        to.model,
+        switch.reason.as_str()
+    );
+    if let Some(m) = switch.message.as_deref().filter(|m| !m.trim().is_empty()) {
+        text.push_str("\n\n");
+        text.push_str(m);
+    }
+    let journal = SwitchJournal {
+        pid: std::process::id(),
+        proc_start: crate::agent_registry::proc_start(std::process::id()),
+        tools: std::fs::read_to_string(&tools_path).map_err(|e| io("read tools.json", e))?,
+        transcript_len: std::fs::metadata(&transcript)
+            .map_err(|e| io("read the transcript", e))?
+            .len(),
+        brief,
+    };
+    write_private(&dir.join(SWITCH_JOURNAL), &json!(journal).to_string())
+        .map_err(|e| io("record the transfer", e))?;
     let written = (|| -> std::io::Result<()> {
         let mut previous = to.clone();
         previous.account_id = from_account.clone();
         previous.model = from_model.clone();
         persist_fallback_route(dir, &route, &previous)?;
+        fail_point(1)?;
         let mut data: Value = serde_json::from_slice(&std::fs::read(&tools_path)?)?;
         data["transfers"] = json!(records);
         write_private(&tools_path, &data.to_string())?;
+        fail_point(2)?;
         let append = |e: &SessionEntry| {
             crate::session::append_entry(&transcript, e).map_err(std::io::Error::other)
         };
@@ -658,30 +766,28 @@ fn record_switch(
             timestamp: crate::util::time::now_iso8601(),
             from: from_model.clone(),
             to: to.model.clone(),
-        })
+        })?;
+        fail_point(3)?;
+        crate::agent::brief::append_next_amendment(&brief_path, &text)?;
+        fail_point(4)?;
+        // The commit point: from here on the switch stands.
+        std::fs::remove_file(dir.join(SWITCH_JOURNAL))
     })();
     if let Err(e) = written {
-        let _ = write_private(&brief_path, &brief);
-        let _ = write_private(&tools_path, &saved_tools);
-        return Err(io("record the transfer", e));
+        #[cfg(test)]
+        if FAIL_AT.get().is_some_and(|(_, crash)| crash) {
+            return Err(io("record the transfer", e));
+        }
+        let undone = undo_switch_locked(dir);
+        return Err(match undone {
+            Ok(()) => io("record the transfer", e),
+            Err(u) => format!("{}; {u}", io("record the transfer", e)),
+        });
     }
     // A stop before the transfer must not score the new model's run.
-    if front("stop_by").is_some() {
+    if front_stop {
         let _ = crate::agent::brief::update_front_matter(dir, &[("stop_by", "")]);
     }
-    let mut text = format!(
-        "You are a new model ({}) continuing this task from the transcript above; the previous \
-         model was replaced ({}). Do not redo finished steps. A command may have been \
-         interrupted: check the tree for its effect before repeating it.",
-        to.model,
-        switch.reason.as_str()
-    );
-    if let Some(m) = switch.message.as_deref().filter(|m| !m.trim().is_empty()) {
-        text.push_str("\n\n");
-        text.push_str(m);
-    }
-    crate::agent::brief::append_next_amendment(&brief_path, &text)
-        .map_err(|e| io("amend the brief", e))?;
     let _ = crate::agent::worker_events::append_transfer(
         dir,
         &crate::agent::worker_events::Event {

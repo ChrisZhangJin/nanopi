@@ -524,8 +524,19 @@ pub(crate) fn clear_pause_markers(dir: &Path) {
     remove_pause_markers(dir);
 }
 
+/// Release a worker that keeps running; it removes its own ack.
+#[cfg(unix)]
+pub(crate) fn clear_pause_request(dir: &Path) {
+    let _guard = PAUSE_CONTROL.lock().unwrap_or_else(|e| e.into_inner());
+    remove_markers(dir, &["pause.request"]);
+}
+
 fn remove_pause_markers(dir: &Path) {
-    for file in ["pause.request", "pause.ack"] {
+    remove_markers(dir, &["pause.request", "pause.ack"]);
+}
+
+fn remove_markers(dir: &Path, files: &[&str]) {
+    for file in files {
         if let Err(e) = std::fs::remove_file(dir.join(file)) {
             if e.kind() != std::io::ErrorKind::NotFound {
                 crate::note!("nanopi: cannot clear worker pause marker: {e}");
