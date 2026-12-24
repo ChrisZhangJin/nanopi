@@ -197,6 +197,12 @@ pub(crate) fn sql_err(e: rusqlite::Error) -> String {
     format!("stats store: {e}")
 }
 
+/// Another connection holds the lock, so the same statement may succeed later.
+pub(crate) fn is_contention(e: &rusqlite::Error) -> bool {
+    use rusqlite::ErrorCode::{DatabaseBusy, DatabaseLocked};
+    matches!(e.sqlite_error_code(), Some(DatabaseBusy | DatabaseLocked))
+}
+
 /// `v` as an SQLite INTEGER, saturating at `i64::MAX`.
 pub(crate) fn clamp_i64(v: u64) -> i64 {
     v.min(i64::MAX as u64) as i64

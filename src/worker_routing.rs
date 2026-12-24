@@ -1516,10 +1516,9 @@ fn retry_stats<T>(
     mut query: impl FnMut() -> rusqlite::Result<T>,
     mut backoff: impl FnMut(std::time::Duration),
 ) -> rusqlite::Result<T> {
-    use rusqlite::ErrorCode::{DatabaseBusy, DatabaseLocked};
     for delay_ms in [10, 20, 40] {
         match query() {
-            Err(ref e) if matches!(e.sqlite_error_code(), Some(DatabaseBusy | DatabaseLocked)) => {
+            Err(ref e) if crate::stats::is_contention(e) => {
                 backoff(std::time::Duration::from_millis(delay_ms));
             }
             result => return result,

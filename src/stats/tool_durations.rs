@@ -239,20 +239,7 @@ impl Store {
             Self::precreate_private(path);
         }
         let conn = rusqlite::Connection::open(path).map_err(sql_err)?;
-        conn.busy_timeout(busy).map_err(sql_err)?;
-        let mode: String = conn
-            .pragma_query_value(None, "journal_mode", |row| row.get(0))
-            .map_err(sql_err)?;
-        if !mode.eq_ignore_ascii_case("wal") {
-            let mode: String = conn
-                .query_row("PRAGMA journal_mode = WAL", [], |row| row.get(0))
-                .map_err(sql_err)?;
-            if !mode.eq_ignore_ascii_case("wal") {
-                return Err(format!(
-                    "stats store: failed to enable WAL (journal_mode={mode})"
-                ));
-            }
-        }
+        Self::ensure_wal(&conn, busy)?;
         let mut s = Self { conn };
         s.migrate(path.parent())?;
         // An older v4 store may lack this additive table. Don't issue DDL
@@ -266,7 +253,49 @@ impl Store {
         }
         super::rotation::ensure_tables(&s.conn)?;
         super::rubric::ensure_tables(&s.conn)?;
+        // `ensure_wal` left only the rest of the time for the steps above.
+        s.conn.busy_timeout(busy).map_err(sql_err)?;
         Ok(s)
+    }
+
+    /// Switch the database to WAL unless it already is, within `busy`.
+    ///
+    /// The switch upgrades a read lock to an exclusive one. SQLite does not
+    /// call the busy handler for that, so `busy_timeout` alone lets
+    /// concurrent first opens fail at once; hence the retry here. Each
+    /// attempt gets only the time left, because the statements that do honour
+    /// the timeout would otherwise add their own full wait. On success the
+    /// connection keeps the time left as its busy timeout.
+    fn ensure_wal(conn: &rusqlite::Connection, busy: std::time::Duration) -> Result<(), String> {
+        const RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(5);
+        let started = std::time::Instant::now();
+        let left = || busy.saturating_sub(started.elapsed());
+        let is_wal = |mode: &str| mode.eq_ignore_ascii_case("wal");
+        loop {
+            conn.busy_timeout(left()).map_err(sql_err)?;
+            // Read first: another connection may have switched it meanwhile.
+            let mode = conn
+                .pragma_query_value(None, "journal_mode", |row| row.get::<_, String>(0))
+                .and_then(|mode| {
+                    if is_wal(&mode) {
+                        return Ok(mode);
+                    }
+                    conn.busy_timeout(left())?;
+                    conn.query_row("PRAGMA journal_mode = WAL", [], |row| row.get(0))
+                });
+            match mode {
+                Ok(mode) if is_wal(&mode) => return conn.busy_timeout(left()).map_err(sql_err),
+                Ok(mode) => {
+                    return Err(format!(
+                        "stats store: failed to enable WAL (journal_mode={mode})"
+                    ))
+                }
+                Err(e) if super::is_contention(&e) && !left().is_zero() => {
+                    std::thread::sleep(RETRY_DELAY.min(left()));
+                }
+                Err(e) => return Err(sql_err(e)),
+            }
+        }
     }
 
     /// Independent reader: never creates a database, migrates, or changes its

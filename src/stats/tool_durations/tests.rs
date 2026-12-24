@@ -435,6 +435,97 @@ fn locked_database_fails_within_the_busy_timeout() {
     blocker.execute_batch("COMMIT;").unwrap();
 }
 
+/// Regression: SQLite skips the busy handler for the switch to WAL, so
+/// concurrent first opens of a new store failed at once with "database is
+/// locked", whatever the timeout. The generous one here keeps a slow disk,
+/// where creating the schema can take seconds, from failing the test.
+#[test]
+fn concurrent_first_opens_all_succeed() {
+    const THREADS: usize = 4;
+    let busy = std::time::Duration::from_secs(30);
+    let dir = tempfile::tempdir().unwrap();
+    let mut failures = Vec::new();
+    for round in 0..100 {
+        let path = dir.path().join(round.to_string()).join("stats.db");
+        let barrier = std::sync::Barrier::new(THREADS);
+        std::thread::scope(|scope| {
+            let opens: Vec<_> = (0..THREADS)
+                .map(|_| {
+                    scope.spawn(|| {
+                        barrier.wait();
+                        Store::open_with_timeout(&path, busy).map(drop)
+                    })
+                })
+                .collect();
+            for open in opens {
+                if let Err(e) = open.join().unwrap() {
+                    failures.push(format!("round {round}: {e}"));
+                }
+            }
+        });
+        let mode: String = rusqlite::Connection::open(&path)
+            .unwrap()
+            .query_row("PRAGMA journal_mode", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(mode, "wal", "round {round}");
+    }
+    assert!(failures.is_empty(), "{failures:?}");
+}
+
+/// The switch to WAL waits for the given time: not zero, and not once per
+/// statement.
+#[test]
+fn locked_new_database_fails_after_the_busy_timeout() {
+    let busy = std::time::Duration::from_secs(1);
+    // IMMEDIATE blocks only the switch, EXCLUSIVE also the mode read.
+    for lock in ["IMMEDIATE", "EXCLUSIVE"] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("stats.db");
+        let blocker = rusqlite::Connection::open(&path).unwrap();
+        blocker.execute_batch(&format!("BEGIN {lock};")).unwrap();
+        let started = std::time::Instant::now();
+        let error = Store::open_with_timeout(&path, busy).err();
+        let waited = started.elapsed();
+        assert_eq!(
+            error.as_deref(),
+            Some("stats store: database is locked"),
+            "{lock}"
+        );
+        assert!(waited >= busy, "{lock}: gave up after {waited:?}");
+        assert!(waited < busy * 9 / 5, "{lock}: waited {waited:?}");
+    }
+}
+
+/// The steps after the switch to WAL start their write from no open
+/// transaction, so SQLite's own busy timeout covers them.
+#[test]
+fn schema_steps_wait_for_a_writer() {
+    let hold = std::time::Duration::from_millis(200);
+    for undo in [
+        "PRAGMA user_version = 0",
+        "DROP TABLE goal_tags",
+        "DROP TABLE rotation_models",
+        "DROP TABLE difficulty_state",
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("stats.db");
+        let blocker = Store::open(&path).unwrap().conn;
+        blocker.execute_batch(undo).unwrap();
+        blocker.execute_batch("BEGIN IMMEDIATE;").unwrap();
+        std::thread::scope(|scope| {
+            let open = scope.spawn(|| {
+                let started = std::time::Instant::now();
+                (Store::open(&path).map(drop), started.elapsed())
+            });
+            std::thread::sleep(hold * 2);
+            blocker.execute_batch("COMMIT;").unwrap();
+            let (result, waited) = open.join().unwrap();
+            assert_eq!(result, Ok(()), "{undo}");
+            assert!(waited >= hold, "{undo}: did not meet the lock");
+        });
+    }
+}
+
 /// Regression: `Store::open` must never open a std fd on an *existing*
 /// `stats.db`. Closing any fd drops all of this process's POSIX locks on the
 /// file, including SQLite's — another process then believes it is the last
