@@ -92,6 +92,7 @@ mod scrollback;
 mod status_lines;
 mod submit;
 mod terminal;
+mod tool_list;
 mod trace_view;
 mod turn_policy;
 use self::{
@@ -527,7 +528,7 @@ fn slash_items() -> Vec<MenuItem<SlashCmd>> {
         MenuItem::new("/skills", "List all loaded skills", SlashCmd::ListSkills),
         MenuItem::new(
             "/tools",
-            "List all callable tools + their source",
+            "List callable tools by group: /tools [name] (details of one tool)",
             SlashCmd::ListTools,
         ),
         MenuItem::new(

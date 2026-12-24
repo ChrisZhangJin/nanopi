@@ -635,6 +635,10 @@ pub(super) fn sync_palette(app: &mut App) {
     if let Some((prefix, items)) =
         (first_line.starts_with('/') && command_shaped && !full.contains('\n'))
             .then(|| {
+                // Tool names come from the live registry, not from disk.
+                if let Some(found) = tool_list::name_candidates(first_line, &app.tools_cache) {
+                    return Some(found);
+                }
                 let active = if first_token == Some("account") {
                     app.account_id.clone()
                 } else {

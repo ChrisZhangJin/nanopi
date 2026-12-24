@@ -745,7 +745,7 @@ pub(in crate::mode::tui) async fn handle_action(
         | KeyAction::ShowTestImage
         | KeyAction::ShowImage(_)
         | KeyAction::ShowMcp
-        | KeyAction::ShowTools => {
+        | KeyAction::ShowTools(_) => {
             return show_actions(action, app, term, agent_slot).await;
         }
         KeyAction::OpenForkPicker

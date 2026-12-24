@@ -825,6 +825,39 @@ fn ok_output(content: &str) -> ToolOutput {
 }
 
 #[test]
+fn a_nested_mode_field_is_named_with_its_location() {
+    let err = |args| select_mode(&args).unwrap_err();
+    assert_eq!(
+        err(json!({"goals": [], "plan": {"steps": [], "task": "x"}})),
+        "`task` is inside `plan`; move it to the top level, next to `goals` and `plan`"
+    );
+    assert_eq!(
+        err(json!({"goals": [{"goal": "g"}, {"task": "x"}], "plan": {}})),
+        "`task` is inside `goals[1]`; move it to the top level, next to `goals` and `plan`"
+    );
+    assert_eq!(
+        err(json!({"plan": {"chain": []}})),
+        "`chain` is inside `plan`; move it to the top level"
+    );
+    assert_eq!(
+        err(json!({"plan": {}})),
+        "provide exactly one of `task`, `tasks`, or `chain`"
+    );
+    for field in ["tasks", "chain"] {
+        let items = json!([
+            with_contract(json!({"task": "ok"})),
+            {"goals": [], "plan": {"task": "x"}}
+        ]);
+        assert_eq!(
+            parse_items(&items, field).unwrap_err(),
+            format!(
+                "`task` is inside `{field}[1].plan`; move it to `{field}[1]`, next to its `goals` and `plan`"
+            )
+        );
+    }
+}
+
+#[test]
 fn select_mode_requires_exactly_one() {
     assert_eq!(select_mode(&json!({"task": "x"})).unwrap(), Mode::Single);
     assert_eq!(select_mode(&json!({"tasks": []})).unwrap(), Mode::Parallel);

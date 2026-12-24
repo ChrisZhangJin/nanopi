@@ -438,7 +438,7 @@ pub(in crate::mode::tui) fn dispatch_slash(cmd: SlashCmd, arg: String) -> KeyAct
         SlashCmd::ImageTest => KeyAction::ShowTestImage,
         SlashCmd::Image => KeyAction::ShowImage(arg),
         SlashCmd::ListSkills => KeyAction::ShowSkills,
-        SlashCmd::ListTools => KeyAction::ShowTools,
+        SlashCmd::ListTools => KeyAction::ShowTools(arg.trim().to_string()),
         SlashCmd::Mcp => KeyAction::ShowMcp,
         SlashCmd::WorkerUsage => KeyAction::ShowWorkerUsage,
         // PI's /name: bare shows current, `/name X` sets it. See

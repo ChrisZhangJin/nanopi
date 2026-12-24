@@ -25,7 +25,7 @@ fn turn_policy_table_matches_design() {
         (KeyAction::Profile(ProfileCmd::Show), Immediate),
         (KeyAction::Effort(EffortCmd::Show), Immediate),
         (KeyAction::ShowSkills, Immediate),
-        (KeyAction::ShowTools, Immediate),
+        (KeyAction::ShowTools(String::new()), Immediate),
         (KeyAction::CopyLastReply, Immediate),
         (KeyAction::ShowCurrentName, Immediate),
         (KeyAction::ShowWorkerUsage, Immediate),

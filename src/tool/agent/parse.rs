@@ -1,10 +1,32 @@
 use super::*;
 
+/// Where `key` was nested by mistake inside `it`: its `plan` or a `goals`
+/// entry. Only for wording errors; the field is never moved.
+pub(super) fn misplaced_in(it: &Value, prefix: &str, key: &str) -> Option<String> {
+    if it.get("plan").and_then(|plan| plan.get(key)).is_some() {
+        return Some(errkey(prefix, "plan"));
+    }
+    match it.get("goals")? {
+        Value::Array(goals) => goals
+            .iter()
+            .position(|goal| goal.get(key).is_some())
+            .map(|i| errkey(prefix, &format!("goals[{i}]"))),
+        goals => goals.get(key).map(|_| errkey(prefix, "goals")),
+    }
+}
+
 /// Parse one dispatch item's shape, shared by `parse_items` (`prefix`
 /// = `tasks[i]`/`chain[i]`) and the Single branch of `execute()`
 /// (`prefix` empty, reading the top-level args object) — D-01.
 pub(super) fn parse_item(it: &Value, prefix: &str) -> Result<AgentItem, String> {
     let agent = opt_str_field(it, prefix, "agent")?;
+    if !prefix.is_empty() && it.get("task").is_none() {
+        if let Some(at) = misplaced_in(it, prefix, "task") {
+            return Err(format!(
+                "`task` is inside `{at}`; move it to `{prefix}`, next to its `goals` and `plan`"
+            ));
+        }
+    }
     let task = it
         .get("task")
         .and_then(|v| v.as_str())

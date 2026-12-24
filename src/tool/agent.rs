@@ -402,7 +402,20 @@ fn select_mode(args: &Value) -> Result<Mode, String> {
         (true, false, false) => Ok(Mode::Single),
         (false, true, false) => Ok(Mode::Parallel),
         (false, false, true) => Ok(Mode::Chain),
-        (false, false, false) => Err("provide exactly one of `task`, `tasks`, or `chain`".into()),
+        (false, false, false) => Err(["task", "tasks", "chain"]
+            .into_iter()
+            .find_map(|key| {
+                let at = misplaced_in(args, "", key)?;
+                let beside = if key == "task" {
+                    ", next to `goals` and `plan`"
+                } else {
+                    ""
+                };
+                Some(format!(
+                    "`{key}` is inside `{at}`; move it to the top level{beside}"
+                ))
+            })
+            .unwrap_or_else(|| "provide exactly one of `task`, `tasks`, or `chain`".into())),
         _ => Err("provide exactly one of `task`, `tasks`, or `chain` (got more than one)".into()),
     }
 }

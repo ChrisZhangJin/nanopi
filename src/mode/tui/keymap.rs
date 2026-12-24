@@ -98,7 +98,8 @@ pub(super) enum KeyAction {
     /// `/skills`: dump the loaded skill list into scrollback.
     ShowSkills,
     /// `/tools`: dump the live tool registry into scrollback.
-    ShowTools,
+    /// `/tools [name]`; empty lists every tool.
+    ShowTools(String),
     /// `/mcp`: print the MCP server report into scrollback.
     ShowMcp,
     ShowWorkerUsage,

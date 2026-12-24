@@ -781,7 +781,7 @@ impl AskView {
 
 /// Wrap plain text to `width` display columns, keeping its newlines.
 /// Words longer than a line are split.
-fn wrap_plain(text: &str, width: usize) -> Vec<String> {
+pub(crate) fn wrap_plain(text: &str, width: usize) -> Vec<String> {
     let width = width.max(1);
     let mut out = Vec::new();
     for para in text.split('\n') {

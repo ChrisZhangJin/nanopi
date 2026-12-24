@@ -60,7 +60,7 @@ pub(super) fn classify(action: &KeyAction) -> TurnClass {
         | ShowSettings
         | ShowKeybindings
         | ShowSkills
-        | ShowTools
+        | ShowTools(_)
         | ShowMcp
         | ShowWorkerUsage
         | ShowCurrentName

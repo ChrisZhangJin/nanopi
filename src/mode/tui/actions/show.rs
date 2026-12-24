@@ -166,106 +166,22 @@ pub(in crate::mode::tui) async fn show_actions(
                 insert_line(term, line)?;
             }
         }
-        KeyAction::ShowTools => {
+        KeyAction::ShowTools(name) => {
             // Read the live registry rather than a cache: `/new`,
             // `/resume` and `/fork` rebuild the Agent (and reload
             // plugins), so a snapshot taken at startup would go stale
             // in exactly the sessions where a user is most likely to
             // ask what changed.
-            let entries = &app.tools_cache;
-            // Counted per source rather than as "everything that is not
-            // built-in". The old summary read `N from plugins` off that
-            // negation, which was accurate while `Plugin` was the only
-            // external source and became a lie the moment an MCP server
-            // registered a tool — and the whole point of this listing is
-            // to answer "where did this tool come from?" truthfully.
-            let plugin_count = entries
-                .iter()
-                .filter(|(_, src)| matches!(src, crate::tool::ToolSource::Plugin { .. }))
-                .count();
-            let mcp_count = entries
-                .iter()
-                .filter(|(_, src)| matches!(src, crate::tool::ToolSource::Mcp { .. }))
-                .count();
-            insert_line(
-                term,
-                Line::from(vec![Span::styled(
-                    format!(
-                        "Callable tools ({}, {} from plugins{})",
-                        entries.len(),
-                        plugin_count,
-                        if mcp_count > 0 {
-                            format!(", {mcp_count} from MCP")
-                        } else {
-                            // Silent when no server is configured: MCP
-                            // is opt-in, and `, 0 from MCP` on every
-                            // `/tools` would advertise a feature at the
-                            // cost of the line it is printed on.
-                            String::new()
-                        }
-                    ),
-                    Style::default().fg(SECTION).add_modifier(Modifier::BOLD),
-                )]),
-            )?;
-            for (spec, src) in entries {
-                let tag = match src {
-                    crate::tool::ToolSource::Builtin => "[builtin]".to_string(),
-                    crate::tool::ToolSource::Plugin { name, .. } => format!("[plugin:{name}]"),
-                    crate::tool::ToolSource::Mcp { server, .. } => format!("[mcp:{server}]"),
-                };
-                insert_line(
-                    term,
-                    Line::from(vec![
-                        Span::styled(
-                            format!("  {:<20} ", spec.name),
-                            Style::default().fg(Color::Cyan),
-                        ),
-                        Span::styled(format!("{tag} "), Style::default().fg(Color::DarkGray)),
-                        // First line only: a plugin author's
-                        // description can be a paragraph, and the
-                        // point here is the inventory, not the docs.
-                        Span::styled(
-                            spec.description
-                                .lines()
-                                .next()
-                                .unwrap_or_default()
-                                .to_string(),
-                            Style::default().fg(Color::Gray),
-                        ),
-                    ]),
-                )?;
-                // Second line: where the tool came from. `path` for a
-                // plugin, the command line (stdio) or masked URL (HTTP)
-                // for an MCP server — the same question, and for MCP a
-                // security-relevant one, since a stdio server is an
-                // unsandboxed subprocess.
-                let origin = match src {
-                    crate::tool::ToolSource::Plugin { path, .. } => Some(path.clone()),
-                    crate::tool::ToolSource::Mcp { endpoint, .. } => Some(endpoint.clone()),
-                    crate::tool::ToolSource::Builtin => None,
-                };
-                if let Some(path) = origin {
-                    insert_line(
-                        term,
-                        Line::from(vec![Span::styled(
-                            format!("      {path}"),
-                            Style::default()
-                                .fg(Color::DarkGray)
-                                .add_modifier(Modifier::DIM),
-                        )]),
-                    )?;
+            let width = term.size().map(|r| r.width).unwrap_or(80) as usize;
+            if !name.is_empty() {
+                for line in tool_list::detail_lines(&app.tools_cache, &name, width) {
+                    insert_line(term, line)?;
                 }
+                insert_line(term, Line::from(""))?;
+                return Ok(());
             }
-            if plugin_count == 0 {
-                insert_line(
-                    term,
-                    Line::from(vec![Span::styled(
-                        "  No plugin tools. Declare [[extensions]] in config.toml \
-                         (needs a build with --features wasm)."
-                            .to_string(),
-                        Style::default().fg(Color::DarkGray),
-                    )]),
-                )?;
+            for line in tool_list::inventory_lines(&app.tools_cache, width) {
+                insert_line(term, line)?;
             }
             insert_line(term, Line::from(""))?;
 

@@ -1457,7 +1457,7 @@ A plugin exports two required functions, and optionally two more ([`wit/nanopi-e
 
 **Tools vs commands.** A tool is something the *model* decides to call; a command is something *you* type. Commands show up in the `/` palette with the plugin's name attached, and are interactive-mode only — `nanopi -p` has no palette, though the plugin's tools still work there.
 
-**Seeing what loaded.** `/tools` lists every tool the model can actually call, tagged `[builtin]` or `[plugin:<name>]` with the `.wasm` it came from. It reads the live registry — the same list handed to the provider — so it is the thing to check when a plugin tool seems missing. Asking the model to list its own tools is not a substitute: it cannot tell a plugin tool from a built-in one, and will guess.
+**Seeing what loaded.** `/tools` lists every tool the model can actually call, one line each: built-in tools grouped by purpose, then plugin and MCP tools tagged `[plugin:<name>]` or `[mcp:<server>]` with the `.wasm`, command line or URL they came from. `/tools <name>` shows one tool's full description, source and parameters. It reads the live registry — the same list handed to the provider — so it is the thing to check when a plugin tool seems missing. Asking the model to list its own tools is not a substitute: it cannot tell a plugin tool from a built-in one, and will guess.
 
 `print` goes straight to your scrollback: the model never sees it and it never enters the session transcript. `send_user_message` starts a turn as if you had typed it — always echoed verbatim first, so a plugin cannot put words in your mouth invisibly; typed mid-stream it steers the running turn instead, exactly like your own typing. `error` is shown to you and, like a trap, is never forwarded to the model.
 
