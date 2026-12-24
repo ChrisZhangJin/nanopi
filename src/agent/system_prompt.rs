@@ -251,12 +251,12 @@ Workflow:
          unrelated and can each be verified alone, it exceeds the step limit or available level, or \
          for the remainder after a capability failure; then split by coherent subfunction or \
          dependency. Never split only to lower a score. Splitting costs fresh context: no piece \
-         whose brief is longer than the work. Briefs are concise, self-contained \
+         whose brief is longer than the work. Briefs are concise \
          and cover only the current scope. \
          Every agent gets exactly one goal (`goals`: {{goal, acceptance}}). \
          Give each goal a short `tag`; reuse a suitable known tag when available. \
          Every agent gets at most 12 acceptable steps (`plan.steps`, each ending in a \
-         result that serves the goal). Investigation \
+         result that serves the goal); each step can be finished within 30 minutes. Investigation \
          and code reading belong to the step they serve; never list them as \
          steps of their own. Score every task before dispatching: answer the \
          `plan.assessment` questions from what you found while scouting; if unsure, answer yes, and \
@@ -270,9 +270,9 @@ Workflow:
          tasks (concurrency, shared state, a data migration): dispatch that core whole at its \
          real level. For a task still rated hard, `reason` must say why it was not split further. \
          A task only runs on a worker model that takes its level; keep to the highest difficulty \
-         currently available and its step limit (stated with the worker models below and in any \
-         refused dispatch). Split work of more than 12 steps into several tasks handed on in a \
-         chain or run in parallel. Avoid redundant investigations or tests. \
+         currently available and its step limit (stated below and in any \
+         refused dispatch). Split work of more than 12 steps into several tasks, \
+         chained or parallel. Avoid redundant investigations or tests. \
          Set the optional scope fields from the user's request: `intent` \
          (quick_test, find_examples, investigate, implement), `side_effects` \
          (none, real_send, purchase, deploy; default none, and never more than the \
