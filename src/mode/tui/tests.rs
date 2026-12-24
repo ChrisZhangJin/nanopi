@@ -1834,6 +1834,7 @@ fn stats_is_registered_with_tools_and_model_response() {
             "model-response",
             "compaction",
             "outcomes",
+            "difficulty",
             "backfill-outcomes"
         ]
     );
@@ -7579,6 +7580,34 @@ fn orchestrator_toggle_updates_context_tools() {
     tool_spec_names_after.sort();
     assert_eq!(tool_spec_names_after, before_names_sorted);
     assert_eq!(agent.system_base.as_deref(), Some(before_prompt.as_str()));
+}
+
+/// A changed rubric reaches the prompt at the next turn start, once, and the
+/// session's personality stays in it.
+#[test]
+fn a_changed_rubric_rebuilds_the_prompt_once() {
+    let _home = crate::TempNanopiHome::new();
+    let dir = tmp_dir();
+    let mut agent = agent_with_id(&dir, "sess-rubric", HooksConfig::default());
+    agent.personality = Some(P::Cautious);
+    let mut app = mkapp();
+    app.orchestrator = true;
+    apply_orchestrator_mode(&mut app, &mut agent, true);
+    let marked = |agent: &mut Agent| agent.set_system_base("marker".into());
+    marked(&mut agent);
+    refresh_rubric_prompt(&mut app, &mut agent);
+    assert_eq!(agent.system_base.as_deref(), Some("marker"));
+    let out = stats_command_lines("difficulty set deploy 7", &dir);
+    assert!(out[0].contains("deploy 4 → 7"), "{out:?}");
+    refresh_rubric_prompt(&mut app, &mut agent);
+    let base = agent.system_base.clone().unwrap();
+    assert!(base.contains("deploy 7") && base.contains("Work personality: Cautious"));
+    marked(&mut agent);
+    refresh_rubric_prompt(&mut app, &mut agent);
+    assert_eq!(agent.system_base.as_deref(), Some("marker"), "only once");
+    // The turn-start arm is out of a test's reach; pin the call.
+    let src = include_str!("actions/handle.rs");
+    assert_eq!(src.matches("refresh_rubric_prompt(app, a)").count(), 1);
 }
 
 #[test]

@@ -81,10 +81,78 @@ pub struct Rubric {
 /// The graded question: how many files the task is expected to change.
 pub const FILES_CHANGED: &str = "files_changed";
 
-/// The rubric new dispatches are scored with; for now the built-in one.
-pub fn active_rubric() -> Arc<Rubric> {
+/// Key prefix of the step points in `/stats difficulty set`.
+const STEPS_KEY: &str = "steps";
+/// Highest number a rubric may hold.
+pub const MAX_VALUE: u32 = 20;
+
+/// The compiled-in rubric, version 1.
+pub fn built_in_rubric() -> Arc<Rubric> {
     static BUILT_IN: LazyLock<Arc<Rubric>> = LazyLock::new(|| Arc::new(Rubric::built_in()));
     BUILT_IN.clone()
+}
+
+/// The last rubric this process read. Tests keep one per thread and home,
+/// so a changed rubric never reaches a test running beside them.
+mod cache {
+    use super::{Arc, Rubric};
+    #[cfg(not(test))]
+    static LAST: std::sync::RwLock<Option<Arc<Rubric>>> = std::sync::RwLock::new(None);
+    #[cfg(not(test))]
+    pub fn get() -> Option<Arc<Rubric>> {
+        LAST.read().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+    #[cfg(not(test))]
+    pub fn set(rubric: Arc<Rubric>) {
+        *LAST.write().unwrap_or_else(|e| e.into_inner()) = Some(rubric);
+    }
+
+    #[cfg(test)]
+    type Cached = Option<(Option<std::path::PathBuf>, Arc<Rubric>)>;
+    #[cfg(test)]
+    thread_local! {
+        static LAST: std::cell::RefCell<Cached> = const { std::cell::RefCell::new(None) };
+    }
+    #[cfg(test)]
+    pub fn get() -> Option<Arc<Rubric>> {
+        if !crate::owns_test_home() {
+            return Some(super::built_in_rubric());
+        }
+        let path = crate::stats::db_path();
+        LAST.with_borrow(|c| c.as_ref().filter(|c| c.0 == path).map(|c| c.1.clone()))
+    }
+    #[cfg(test)]
+    pub fn set(rubric: Arc<Rubric>) {
+        LAST.set(Some((crate::stats::db_path(), rubric)));
+    }
+}
+
+/// The rubric in force: the stored active version as this process last read
+/// it. Cheap; only the first call reads the store.
+pub fn active_rubric() -> Arc<Rubric> {
+    cache::get().unwrap_or_else(refresh_rubric)
+}
+
+/// Read the active version again, for a dispatch about to be scored. Waits
+/// only briefly for a locked store; if it cannot be read, the last rubric
+/// this process read stands, and before any the built-in one.
+pub fn refresh_rubric() -> Arc<Rubric> {
+    #[cfg(test)]
+    if !crate::owns_test_home() {
+        return built_in_rubric();
+    }
+    let read = crate::stats::db_path().map_or(Ok(None), |path| crate::stats::rubric::load(&path));
+    let rubric = match read {
+        Ok(stored) => stored.map_or_else(built_in_rubric, Arc::new),
+        Err(_) => cache::get().unwrap_or_else(built_in_rubric),
+    };
+    cache::set(rubric.clone());
+    rubric
+}
+
+/// Put a version the user just activated in force for this process.
+pub(crate) fn set_active_rubric(rubric: Rubric) {
+    cache::set(Arc::new(rubric));
 }
 
 /// The points of the highest threshold `n` reaches.
@@ -160,6 +228,95 @@ impl Rubric {
             medium_from: 4,
             hard_from: 8,
         }
+    }
+
+    /// The rules every stored or changed rubric keeps.
+    pub fn validate(&self) -> Result<(), String> {
+        let tables = [
+            (FILES_CHANGED, &self.files_points),
+            (STEPS_KEY, &self.step_points),
+        ];
+        let points = self.questions.iter().map(|q| q.points);
+        let graded = tables.iter().flat_map(|(_, t)| t.iter().map(|(_, p)| *p));
+        if points
+            .chain(graded)
+            .chain([self.medium_from, self.hard_from])
+            .any(|v| v > MAX_VALUE)
+        {
+            return Err(format!(
+                "values must be whole numbers from 0 to {MAX_VALUE}"
+            ));
+        }
+        if self.medium_from < 1 || self.medium_from >= self.hard_from {
+            return Err(format!(
+                "medium_from must be at least 1 and below hard_from (medium_from {}, hard_from {})",
+                self.medium_from, self.hard_from
+            ));
+        }
+        for (key, table) in tables {
+            if table
+                .windows(2)
+                .any(|w| w[0].0 >= w[1].0 || w[0].1 > w[1].1)
+            {
+                return Err(format!(
+                    "{key} points must not decrease as the number grows"
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Every number by its `/stats difficulty set` key.
+    pub fn values(&self) -> Vec<(String, u32)> {
+        let graded = |key: &'static str, table: &[(u64, u32)]| {
+            let rows = table
+                .iter()
+                .map(move |(from, p)| (format!("{key}.{from}"), *p));
+            rows.collect::<Vec<_>>()
+        };
+        let mut out: Vec<_> = self
+            .questions
+            .iter()
+            .map(|q| (q.id.clone(), q.points))
+            .collect();
+        out.extend(graded(FILES_CHANGED, &self.files_points));
+        out.extend(graded(STEPS_KEY, &self.step_points));
+        out.push(("medium_from".into(), self.medium_from));
+        out.push(("hard_from".into(), self.hard_from));
+        out
+    }
+
+    /// This rubric with the number behind `key` replaced, if that is valid.
+    pub fn with_value(&self, key: &str, value: u32) -> Result<Rubric, String> {
+        let mut new = self.clone();
+        let slot = if let Some(q) = new.questions.iter_mut().find(|q| q.id == key) {
+            Some(&mut q.points)
+        } else {
+            match (key, key.split_once('.')) {
+                ("medium_from", _) => Some(&mut new.medium_from),
+                ("hard_from", _) => Some(&mut new.hard_from),
+                (_, Some((name, from))) => {
+                    let table = match name {
+                        FILES_CHANGED => Some(&mut new.files_points),
+                        STEPS_KEY => Some(&mut new.step_points),
+                        _ => None,
+                    };
+                    table
+                        .into_iter()
+                        .flatten()
+                        .find(|(f, _)| f.to_string() == from)
+                        .map(|(_, points)| points)
+                }
+                _ => None,
+            }
+        };
+        let Some(slot) = slot else {
+            let keys: Vec<_> = self.values().into_iter().map(|(k, _)| k).collect();
+            return Err(format!("unknown key `{key}`; keys: {}", keys.join(", ")));
+        };
+        *slot = value;
+        new.validate()?;
+        Ok(new)
     }
 
     /// The level a number of points gives.

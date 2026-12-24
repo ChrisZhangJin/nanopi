@@ -806,7 +806,7 @@ pub fn local_day(ms: i64) -> String {
 /// notes only; never blocks or panics. Under `cfg(test)` nothing runs
 /// unless `NANOPI_HOME`/`NANOPI_BASE` is set, so tests never touch the real
 /// `~/.nanopi`.
-fn in_background(
+pub(super) fn in_background(
     what: &'static str,
     f: impl FnOnce(&mut Store) -> Result<(), String> + Send + 'static,
 ) {
@@ -902,7 +902,7 @@ pub fn tier_prior(model: &str) -> f64 {
 
 use crate::util::text::fmt_tokens;
 
-fn fmt_duration(ms: f64) -> String {
+pub(super) fn fmt_duration(ms: f64) -> String {
     let s = ms / 1000.0;
     if s < 60.0 {
         format!("{s:.0}s")

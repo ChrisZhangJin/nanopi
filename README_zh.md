@@ -462,6 +462,8 @@ worker 打分。打分在本地完成，不调用模型或外部服务，结果�
 结果和按账号的每日用量保存在 `~/.nanopi/stats.db`（schema v3）。`nanopi stats backfill-outcomes [目录]`
 （或 `/stats backfill-outcomes`）一次性导入已结束的 agent 归档，默认 `.nanopi/agents`；
 `nanopi stats outcomes [过滤]`（或 `/stats outcomes`）按账号/模型 × 难度显示平滑后的成功率。
+`/stats difficulty` 显示任务难度的评分表；弱模型的结果积累足够后会提出小幅调分建议，只有你能用 `apply` 确认。
+`set`、`rollback` 和 `history` 的说明见 [docs/agents.md](docs/agents.md#difficulty-calibration)。
 
 每次选择都会在 `brief.md` 和滚动区记录一行理由，例如
 `Auto: org/coder — score 0.82, success 0.91 (n=14, account/model) · over org/big 0.74 (costlier)`；

@@ -1554,6 +1554,10 @@ fn store_outcome(dir: &Path, path: &Path, route: &RouteRecord) {
                     row.run,
                     row.agent
                 );
+                return;
+            }
+            if let Some(home) = path.parent() {
+                crate::stats::calibration::after_outcome(&store, home);
             }
         }
         Err(e) => crate::note!("nanopi: debug: outcome store: {e}"),

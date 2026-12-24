@@ -1020,6 +1020,9 @@ pub(in crate::mode::tui) async fn handle_action(
                 text: msg.clone(),
                 draft,
             });
+            if let Some(a) = agent_slot.lock().await.as_mut() {
+                refresh_rubric_prompt(app, a);
+            }
             app.turn_tool_calls = 0;
             // todo-0.19.1 §5: remember what this request was started
             // with so a force-insert can merge it with a Queued prompt.

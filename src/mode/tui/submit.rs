@@ -479,6 +479,7 @@ pub(super) fn argument_candidates_cached(
             ("model-response", "Model response times across sessions: [filter]"),
             ("compaction", "Recent compaction and continuation measurements: [filter]"),
             ("outcomes", "Dispatch success per account/model × difficulty: [--unknown] [filter]"),
+            ("difficulty", "Task difficulty points and calibration: [history | set <key> <value> | apply | dismiss | rollback]"),
             ("backfill-outcomes", "Import finished agent archives into outcomes: [dir]"),
         ]),
         "/backup" => (SlashCmd::Backup, &[

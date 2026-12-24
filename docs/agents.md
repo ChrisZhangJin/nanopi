@@ -129,7 +129,8 @@ New dispatches also carry `plan.assessment`: fourteen yes/no questions,
 `files_changed` (the expected number of files changed) and a one-line `reason`
 (at most 200 characters). All are required; an answer that is missing or of the
 wrong type is refused by name and nothing is dispatched. Code adds up the points
-(rubric version 1, built in):
+with the active rubric. These are the built-in defaults (version 1);
+`/stats difficulty` shows the numbers now in force:
 
 | Yes to | Points |
 |---|---|
@@ -230,6 +231,43 @@ finding is scoped to the agent and becomes a warning if neither tool output
 nor model content has arrived for at least 10 minutes. At termination,
 `steps_unreported` is informational and uses the files on disk, so journal
 drops do not make the final count disagree with the report.
+
+### Difficulty calibration
+
+Each dispatch also stores its answers, score, rubric version and `reason` in
+`~/.nanopi/stats.db`; nothing else from the brief is stored. After every 30 new
+results of weak models (ceiling below `hard`, or a smoothed clean rate below
+0.85) a local analysis compares score and outcome. It never calls a model. A
+result is *not clean* if the agent did not end `done`, left steps unsubmitted,
+was redone, or failed a check; provider faults and user stops are left out.
+Results are compared only within one account and model. A question needs 15 yes
+and 15 no results. The oldest 70% suggest changes of one point, and the newest
+30% must confirm them: the order must improve by at least 0.02 there, and by
+clearly more than chance would give (2.33 standard deviations). A question
+built in at 4 points is never proposed below 4, and `files_changed` points,
+step points and bands are never proposed.
+
+Routing keeps hard tasks away from weak models and hard work is split first, so
+the harder questions get few results; many come from small pieces.
+
+Commands, in the TUI:
+
+| `/stats difficulty …` | Effect |
+|---|---|
+| (nothing) | active rubric, results per question, progress, last analysis, pending proposal, easy tasks that were not clean |
+| `history` | every version with date, source and change |
+| `apply`, `dismiss` | activate or drop the pending proposal |
+| `set <key> <value>` | change one number: a question id, `files_changed.<from>`, `steps.<from>`, `medium_from` or `hard_from`, from 0 to 20 |
+| `rollback` | return to the version the active one replaced |
+
+Only the user can change the rubric: `nanopi stats difficulty` shows it and
+`history`, but refuses the rest, because a model can run shell commands. Every
+change is a numbered version, old versions are kept, and stored tasks keep their
+rating. A pending proposal is dropped when the active version changes. Dispatches
+use the new version at once. The orchestrator's prompt lists the points, so it is
+rebuilt before the next turn and the prompt cache restarts once. Other running
+nanopi processes score new dispatches with the change too, but may show the old
+numbers until they dispatch or restart.
 
 ## Stale writes (ISO-03)
 

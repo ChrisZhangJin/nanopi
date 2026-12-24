@@ -17,7 +17,7 @@ pub const TOOL_STATS_LIMIT: usize = 50;
 
 /// `/stats` usage text.
 pub const STATS_USAGE: &str =
-    "usage: /stats tools [--all] [filter] | /stats model-response [filter] | /stats compaction [filter] | /stats outcomes [--unknown] [filter] | /stats backfill-outcomes [dir]";
+    "usage: /stats tools [--all] [filter] | /stats model-response [filter] | /stats compaction [filter] | /stats outcomes [--unknown] [filter] | /stats difficulty [history | set <key> <value> | apply | dismiss | rollback] | /stats backfill-outcomes [dir]";
 
 /// One successful tool call to fold into `tool_durations`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -77,6 +77,12 @@ pub enum StatsCmd {
         filter: Option<String>,
         unknown: bool,
     },
+    /// `/stats difficulty [history]`: the rubric, its calibration and
+    /// versions.
+    Difficulty { history: bool },
+    /// `/stats difficulty set | apply | dismiss | rollback`: for the user,
+    /// so only the TUI runs it.
+    ChangeDifficulty(super::rubric::Change),
     /// `/stats backfill-outcomes [dir]`: import finished agent archives
     /// (default: the project's `.nanopi/agents`) into `dispatch_outcomes`.
     BackfillOutcomes { dir: Option<String> },
@@ -128,6 +134,25 @@ pub fn parse_stats_args(arg: &str) -> StatsCmd {
                 "compaction" => StatsCmd::Compaction { filter },
                 "outcomes" => StatsCmd::Outcomes { filter, unknown },
                 _ => StatsCmd::BackfillOutcomes { dir: filter },
+            }
+        }
+        Some("difficulty") => {
+            use super::rubric::Change;
+            let change = StatsCmd::ChangeDifficulty;
+            match words.collect::<Vec<_>>()[..] {
+                [] => StatsCmd::Difficulty { history: false },
+                ["history"] => StatsCmd::Difficulty { history: true },
+                ["apply"] => change(Change::Apply),
+                ["dismiss"] => change(Change::Dismiss),
+                ["rollback"] => change(Change::Rollback),
+                ["set", key, value] => change(Change::Set {
+                    key: key.into(),
+                    value: value.into(),
+                }),
+                _ => StatsCmd::Usage(format!(
+                    "stats: difficulty takes nothing, history, set <key> <value>, apply, \
+                     dismiss or rollback\n{STATS_USAGE}"
+                )),
             }
         }
         None => StatsCmd::Usage(STATS_USAGE.into()),
@@ -240,6 +265,7 @@ impl Store {
             super::outcome::ensure_goal_tags(&s.conn)?;
         }
         super::rotation::ensure_tables(&s.conn)?;
+        super::rubric::ensure_tables(&s.conn)?;
         Ok(s)
     }
 

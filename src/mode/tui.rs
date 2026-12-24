@@ -117,7 +117,7 @@ enum SlashCmd {
     Account,
     /// `/stats tools [--all] [filter]`: the watchdog's tool duration
     /// baseline (`tool_durations` in the stats store, `crate::stats`);
-    /// also `model-response`, `outcomes`, `backfill-outcomes`.
+    /// also `model-response`, `outcomes`, `difficulty`, `backfill-outcomes`.
     Stats,
     /// `/backup export [options]` | `/backup import <file> [options]`: encrypted backup of
     /// global user data (`crate::backup`). Asks for the password in a
@@ -469,7 +469,7 @@ fn slash_items() -> Vec<MenuItem<SlashCmd>> {
         MenuItem::new("/account", "Manage global provider accounts", SlashCmd::Account),
         MenuItem::new(
             STATS_SLASH,
-            "Statistics: tools [--all] [filter] (tool call durations per command class, this repo or all) | model-response [filter] (response times per model, all sessions) | outcomes [filter] (smoothed dispatch success per model × difficulty) | backfill-outcomes [dir] (import agent archives)",
+            "Statistics: tools [--all] [filter] (tool call durations per command class, this repo or all) | model-response [filter] (response times per model, all sessions) | outcomes [filter] (smoothed dispatch success per model × difficulty) | difficulty [history | set | apply | dismiss | rollback] (task difficulty points and calibration) | backfill-outcomes [dir] (import agent archives)",
             SlashCmd::Stats,
         ),
         MenuItem::new(
@@ -1479,6 +1479,8 @@ struct App {
     /// `/account` panel saved a change while the agent slot was busy:
     /// refresh worker routing on the next tick that can take the slot.
     account_routing_stale: bool,
+    /// The rubric version the orchestrator's prompt was built with.
+    prompt_rubric: u32,
     /// `/account` changed a vision override: rebuild the session provider
     /// together with that refresh.
     account_vision_stale: bool,
@@ -1940,6 +1942,7 @@ impl App {
             model_picker: None,
             model_probe: None,
             account_routing_stale: false,
+            prompt_rubric: crate::agent::difficulty::active_rubric().version,
             account_vision_stale: false,
             status: Status::Idle,
             session_id,

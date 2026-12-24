@@ -271,7 +271,7 @@ enum Command {
         args: Vec<String>,
     },
     /// Statistics: `tools [--all] [filter]` | `model-response [filter]` |
-    /// `compaction [filter]` | `outcomes [filter]` | `backfill-outcomes [dir]` (import finished agent
+    /// `compaction [filter]` | `outcomes [filter]` | `difficulty [history]` | `backfill-outcomes [dir]` (import finished agent
     /// archives, default `.nanopi/agents`, into the dispatch outcome store).
     Stats {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true, num_args = 0..)]

@@ -768,5 +768,23 @@ pub(in crate::mode::tui) fn try_apply_orchestrator_toggle(
 /// Output of `/stats …` for a session in `cwd` (the current repo is the
 /// directory name of its repo root, as the baseline records it).
 pub(in crate::mode::tui) fn stats_command_lines(arg: &str, cwd: &std::path::Path) -> Vec<String> {
+    use crate::stats::tool_durations::{parse_stats_args, StatsCmd};
+    // Typed by the user here, so it may change the rubric.
+    if let StatsCmd::ChangeDifficulty(change) = parse_stats_args(arg) {
+        return crate::stats::db_path()
+            .ok_or_else(|| "cannot resolve NANOPI_HOME".to_string())
+            .and_then(|path| crate::stats::rubric::change_lines(&path, &change))
+            .unwrap_or_else(|e| vec![format!("stats: {e}")]);
+    }
     crate::stats::command_lines(arg, cwd).0
+}
+
+/// Rebuild the orchestrator's prompt, which lists the points, if the active
+/// rubric changed since the last turn. Called as a turn starts.
+pub(in crate::mode::tui) fn refresh_rubric_prompt(app: &mut App, agent: &mut Agent) {
+    let version = crate::agent::difficulty::active_rubric().version;
+    if std::mem::replace(&mut app.prompt_rubric, version) != version && app.orchestrator {
+        let base = orchestrator_aware_base_prompt(agent, true);
+        agent.set_system_base(append_personality_to_base(&base, agent.personality));
+    }
 }

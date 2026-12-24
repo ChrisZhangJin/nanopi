@@ -626,7 +626,10 @@ are not counted. Outcomes and daily usage per account are stored in
 `~/.nanopi/stats.db` (schema v3). `nanopi stats backfill-outcomes [dir]`
 (or `/stats backfill-outcomes`) imports finished agent archives, default
 `.nanopi/agents`, once; `nanopi stats outcomes [filter]` (or `/stats outcomes`)
-shows the smoothed success per account/model × difficulty.
+shows the smoothed success per account/model × difficulty. `/stats difficulty`
+shows the points that rate a task and, after enough results of weak models,
+proposes small changes that only you can `apply`; `set`, `rollback` and `history`
+are described in [docs/agents.md](docs/agents.md#difficulty-calibration).
 
 Each pick records a one-line reason in `brief.md` and the scrollback, for
 example `Auto: org/coder — score 0.82, success 0.91 (n=14, account/model) · over org/big 0.74 (costlier)`;

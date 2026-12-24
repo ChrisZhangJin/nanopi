@@ -5,10 +5,12 @@
 //! response samples ([`model_response`], `/stats model-response`). Later
 //! statistics each get their own submodule and table here.
 
+pub mod calibration;
 pub mod model_response;
 pub mod outcome;
 pub mod outcome_archive;
 pub mod rotation;
+pub mod rubric;
 pub mod tool_durations;
 
 use std::path::{Path, PathBuf};
@@ -33,6 +35,13 @@ pub fn command_lines(arg: &str, cwd: &Path) -> (Vec<String>, bool) {
         StatsCmd::Compaction { filter } => {
             compaction_lines(crate::paths::nanopi_home().as_deref(), filter.as_deref())
         }
+        StatsCmd::Difficulty { history } => calibration::stats_lines(history),
+        // `nanopi stats` is within reach of the model's shell.
+        StatsCmd::ChangeDifficulty(_) => vec![
+            "stats: only the user can change the difficulty rubric; run this command in the \
+             nanopi TUI"
+                .into(),
+        ],
         StatsCmd::BackfillOutcomes { dir } => outcome_archive::backfill_lines(dir.as_deref(), cwd),
         StatsCmd::Usage(msg) => {
             return (

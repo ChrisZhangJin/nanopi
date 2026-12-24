@@ -558,17 +558,18 @@ level; omit it",
 }
 
 /// The required `plan.assessment`: every yes/no question answered with a
-/// boolean, the number of files changed, and a one-line reason. Scored here, once, with the current rubric.
+/// boolean, the number of files changed, and a one-line reason.
+/// Scored here, once, with the active rubric.
 fn assessment_from_value(
     v: Option<&serde_json::Value>,
     steps: usize,
     key: &dyn Fn(&str) -> String,
 ) -> Result<crate::agent::difficulty::Assessment, String> {
     use crate::agent::difficulty::{
-        active_rubric, Answers, Assessment, FILES_CHANGED, REASON_CHARS,
+        refresh_rubric, Answers, Assessment, FILES_CHANGED, REASON_CHARS,
     };
     use serde_json::Value;
-    let rubric = active_rubric();
+    let rubric = refresh_rubric();
     let field = |name: &str| key(&format!("plan.assessment.{name}"));
     let Some(v) = v.filter(|v| !v.is_null()) else {
         let ids: Vec<&str> = rubric.questions.iter().map(|q| q.id.as_str()).collect();

@@ -343,6 +343,7 @@ pub(super) fn prepare_routed_run(
                 dir.display()
             );
         }
+        crate::stats::rubric::record_dispatch_in_background(reg.run_id(), &id, dp);
         // todo 0.19.1 #3: persist every goal tag this dispatcher generated
         // (all goals, at dispatch time — success is not required), so the
         // `/account` tag editor can offer them later. Background,

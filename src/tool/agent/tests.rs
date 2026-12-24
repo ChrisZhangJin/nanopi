@@ -6243,6 +6243,39 @@ async fn rotation_takes_the_due_dispatch_and_survives_a_restart() {
     assert_eq!(rotated, ["alpha/gpt-5.4-mini", "beta/org/third"]);
 }
 
+/// A real dispatch leaves its answers beside where its outcome will go.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_dispatch_records_its_assessment() {
+    let _stats_home = crate::TempNanopiHome::new();
+    let (cwd, l) = auto_launcher();
+    let prepared = prepare_item(&l, &auto_item(), "t", AgentScope::User, cwd.path())
+        .await
+        .map_err(|o| o.content)
+        .unwrap();
+    let path = crate::stats::db_path().unwrap();
+    let recorded = || -> rusqlite::Result<String> {
+        crate::stats::tool_durations::Store::open(&path)
+            .unwrap()
+            .conn_for_test()
+            .query_row(
+                "SELECT run || '/' || agent || ' ' || reason FROM difficulty_records",
+                [],
+                |r| r.get(0),
+            )
+    };
+    let want = format!("{}/{} fixture", l.registry.run_id(), prepared.id);
+    let started = Instant::now();
+    while recorded().ok().as_ref() != Some(&want) {
+        assert!(
+            started.elapsed() < Duration::from_secs(20),
+            "{:?}",
+            recorded()
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn rotation_ignores_previews_refusals_redos_pins_and_hard_tasks() {
