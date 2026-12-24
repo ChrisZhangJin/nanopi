@@ -559,13 +559,14 @@ vision = true   # remove the key for automatic
 ### Worker routing
 
 Each model has a difficulty ceiling, set in `/account` (Models tab, expanded
-model); **every model defaults to `hard`**. Set a weak model to `easy`, or it
-still receives hard tasks. A task's difficulty is computed from
+model); **every model defaults to `hard`**. Set a weak model to `medium`, or it
+still receives hard tasks; lower it to `easy` only if it keeps failing there. A task's difficulty is computed from
 questions the orchestrator answers and the step count (see
 [docs/agents.md](docs/agents.md#report)); a declared difficulty can only raise
-it. The orchestrator sees the ceilings, splits work into
-small verifiable tasks for weak models, and after a capability failure splits
-the remainder further before transferring it to a stronger model.
+it. The orchestrator sees the ceilings, dispatches a decided medium task of up
+to about 4 steps whole when its parts are verified together, splits hard,
+unrelated or oversized work, and after a capability failure splits the
+remainder before transferring it to a stronger model.
 
 Use `/profile create <name>` or `/profile edit [name]` to pick an
 **Orchestrator**, a multiselect **Workers** roster, and a work preference. In the TUI this opens an editor

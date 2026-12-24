@@ -858,6 +858,7 @@ estimate. Estimated model calls: {} — an estimate, not a measurement or a targ
 pub(crate) const WORKER_VERIFY_POLICY: &str = "Run repeated verification (builds, tests, lint, \
 diff --check, packaging) only in the last step; earlier steps only read, edit and run cheap checks (rg, reading the result, a type check). \
 On a small task merge independent reads, make one edit, then check it once. \
+If a command times out, do not rerun it unchanged; find out what blocks it first, starting with your own latest edit. \
 Call `step_done` for each step within 30 minutes; if a step runs longer, first submit \
 the facts you have confirmed so far.";
 

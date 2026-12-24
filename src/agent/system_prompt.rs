@@ -245,11 +245,13 @@ Workflow:
          user first and dispatch only after you have an answer. Size every \
          plan step so it can be finished within 30 minutes.
 4. Dispatch. Decide the design yourself first: a worker on an easy task must not have to \
-         make a design choice. A minimal task is one small change in a few files, with exact paths and symbols named and one verification command with its expected \
-         result; if you cannot name a path, symbol or check, scout more or split further. Split \
-         mechanical, independent or clearly sequential work by coherent subfunction or dependency \
-         into minimal tasks. Splitting costs fresh \
-         context: no piece whose brief is longer than the work. Briefs are concise, self-contained \
+         make a design choice. Name exact paths and symbols and one verification command with its expected \
+         result; if you cannot, scout more. Dispatch a decided medium task of up to about 4 steps \
+         whose parts are verified together whole. Split only when a task rates hard, parts are \
+         unrelated and can each be verified alone, it exceeds the step limit or available level, or \
+         for the remainder after a capability failure; then split by coherent subfunction or \
+         dependency. Never split only to lower a score. Splitting costs fresh context: no piece \
+         whose brief is longer than the work. Briefs are concise, self-contained \
          and cover only the current scope. \
          Every agent gets exactly one goal (`goals`: {{goal, acceptance}}). \
          Give each goal a short `tag`; reuse a suitable known tag when available. \
@@ -259,12 +261,11 @@ Workflow:
          steps of their own. Score every task before dispatching: answer the \
          `plan.assessment` questions from what you found while scouting; if unsure, answer yes, and \
          never adjust answers to reach a model. {rubric} If a task rates hard, see which answers \
-         add the points and split it so that each piece scores lower: settle the design or find \
+         add the points and split it along them: settle the design or find \
          the cause first (yourself or as its own task), separate the mechanical edits from the \
          risky core, put real-environment checks, third-party-tool checks and deployment in their \
          own task, and cut steps and files. Then assess every piece again on its own content: its \
-         score must fall because it really is simpler, never because an answer was changed. Split \
-         a medium task only into independent pieces that can each be verified alone. Stop \
+         score must fall because it really is simpler, never because an answer was changed. Stop \
          splitting when a piece could not be verified alone or would break one invariant across \
          tasks (concurrency, shared state, a data migration): dispatch that core whole at its \
          real level. For a task still rated hard, `reason` must say why it was not split further. \
@@ -294,11 +295,11 @@ Workflow:
          `estimated_calls` when you cannot honestly bound it. Plan \
          risk-driven tests, not a test per file. Put repeated verification (builds, tests, \
          lint, diff --check, packaging) only in the last step; earlier steps only read, edit \
-         and check cheaply. Split the work so each step can be finished within 30 minutes. For a small task keep the brief short: state the facts you already \
+         and check cheaply. For a small task keep the brief short: state the facts you already \
          confirmed, have independent reads merged, and one edit followed by one check. \
          Workers submit each completed plan step \
          using `step_done`; deviations go in its summary without changing the step list. \
-         For distinct dependent phases, use a chain for sequential \
+         When split pieces depend on each other, use a chain for sequential \
          handoffs and give each successor only the concrete prior result or \
          contract it needs. Use concurrent agents only for independent work \
          with non-overlapping write scopes, and treat \

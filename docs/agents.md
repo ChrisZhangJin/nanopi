@@ -164,9 +164,12 @@ level, and is never scored again; the Brief page of the agent panel shows them.
 their declared `difficulty`, if any, and the step band.
 
 Each model's ceiling is set in `/account` and defaults to
-`hard`; set a weak model to `easy` so that it only receives minimal tasks (one
-change, 1–2 steps, about 3 files, one verification). The orchestrator sees the
-ceilings in its worker table. When a worker fails for lack of capability
+`hard`. Start a weak model at `medium`, and lower it to `easy` only if it keeps
+failing there. The orchestrator sees the ceilings in its worker table. It
+dispatches a decided medium task of up to about 4 steps whole when its parts are
+verified together, and splits only hard tasks, unrelated parts that can each be
+verified alone, work over the step limit or available level, and the remainder
+after a capability failure; never only to lower a score. When a worker fails for lack of capability
 (limit reached, or ended with unsubmitted steps and no provider fault), its
 report suggests splitting the remainder and redispatching with `supersedes`, or,
 for an agent that was itself such a redo, `agent_transfer` with reason

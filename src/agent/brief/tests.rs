@@ -1226,7 +1226,10 @@ fn plan_steps_are_the_only_progress_basis() {
     );
     // Worker verification policy is in the brief and survives compaction.
     assert!(
-        pin.contains(WORKER_VERIFY_POLICY) && pin.contains("only in the last step"),
+        pin.contains(WORKER_VERIFY_POLICY)
+            && pin.contains("only in the last step")
+            && pin.contains("do not rerun it unchanged")
+            && pin.contains("starting with your own latest edit"),
         "{pin}"
     );
     assert!(
