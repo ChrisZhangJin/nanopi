@@ -478,7 +478,8 @@ fn choose_target(
     let mut task = dispatch_difficulty(plan.as_ref());
     if let Some(recorded) = difficulty.and_then(Difficulty::parse) {
         if recorded > task.effective() {
-            task = recorded.into();
+            // Keep the real step count; only the rating itself is higher.
+            task.declared = Some(recorded);
         }
     }
     let difficulty = task.effective();

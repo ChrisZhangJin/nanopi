@@ -357,6 +357,16 @@ fn account_ceiling_applies_to_default_and_override_paths() {
         .select(Difficulty::Hard, "verifier", None, None, None)
         .unwrap_err();
     assert!(pinned_err.contains("takes at most medium"), "{pinned_err}");
+    // A one-step task declared hard: the cause is the declaration, not steps.
+    let declared = crate::agent::difficulty::TaskRating {
+        steps: 1,
+        declared: Some(Difficulty::Hard),
+    };
+    for name in ["agent", "verifier"] {
+        let err = r.select(declared, name, None, None, None).unwrap_err();
+        assert!(err.contains("declared hard"), "{err}");
+        assert!(!err.contains("steps"), "{err}");
+    }
     assert!(r
         .select(Difficulty::Medium, "verifier", None, None, None)
         .is_ok());
