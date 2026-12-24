@@ -1,7 +1,7 @@
 use super::*;
 use crate::mode::tui::tests::mkapp;
 
-fn work(agents: usize, tasks: usize, jobs: usize) -> LiveWork {
+fn work(agents: usize, jobs: usize) -> LiveWork {
     LiveWork {
         agents: (0..agents)
             .map(|i| LiveAgent {
@@ -11,14 +11,6 @@ fn work(agents: usize, tasks: usize, jobs: usize) -> LiveWork {
                 state: crate::agent_registry::AgentState::Running,
                 pid: Some(1),
                 elapsed_secs: 65,
-            })
-            .collect(),
-        tasks: (0..tasks)
-            .map(|i| LiveTask {
-                id: i as u32 + 1,
-                text: format!("task{i}"),
-                due_in_secs: 30,
-                due_unix: 0,
             })
             .collect(),
         jobs: (0..jobs)
@@ -50,10 +42,7 @@ fn quit_with_work_asks_by_default() {
     for setting in [None, Some("ask"), Some("bogus")] {
         let mut app = mkapp();
         app.settings_file.on_quit_with_work = setting.map(Into::into);
-        assert!(
-            request_quit(&mut app, work(1, 0, 0)).is_none(),
-            "{setting:?}"
-        );
+        assert!(request_quit(&mut app, work(1, 0)).is_none(), "{setting:?}");
         assert!(app.quit_confirm.is_some());
         assert!(dock_overlay_open(&app));
     }
@@ -64,7 +53,7 @@ fn quit_with_work_asks_by_default() {
 fn quit_with_keep_setting_keeps_without_overlay() {
     let mut app = mkapp();
     app.settings_file.on_quit_with_work = Some("keep".into());
-    let w = work(1, 1, 0);
+    let w = work(1, 0);
     match request_quit(&mut app, w.clone()) {
         Some(KeyAction::QuitKeep(got)) => assert_eq!(got, w),
         other => panic!("{other:?}"),
@@ -76,7 +65,7 @@ fn quit_with_keep_setting_keeps_without_overlay() {
 fn quit_with_stop_setting_skips_overlay() {
     let mut app = mkapp();
     app.settings_file.on_quit_with_work = Some("stop".into());
-    let w = work(0, 1, 0);
+    let w = work(0, 1);
     match request_quit(&mut app, w.clone()) {
         Some(KeyAction::QuitStop(got)) => assert_eq!(got, w),
         other => panic!("{other:?}"),
@@ -87,14 +76,14 @@ fn quit_with_stop_setting_skips_overlay() {
 #[test]
 fn overlay_keys_esc_cancel_and_ctrl_c_stop() {
     let mut app = mkapp();
-    request_quit(&mut app, work(1, 1, 1));
+    request_quit(&mut app, work(1, 1));
     assert!(matches!(
         interpret_key(&mut app, key(KeyCode::Esc, KeyModifiers::NONE)),
         KeyAction::Nothing
     ));
     assert!(app.quit_confirm.is_none());
 
-    request_quit(&mut app, work(1, 1, 1));
+    request_quit(&mut app, work(1, 1));
     assert!(matches!(
         interpret_key(&mut app, key(KeyCode::Char('c'), KeyModifiers::CONTROL)),
         KeyAction::QuitStop(_)
@@ -103,7 +92,7 @@ fn overlay_keys_esc_cancel_and_ctrl_c_stop() {
 
     // Enter on the default (first) item keeps on unix, stops
     // elsewhere; the item after it stops; the last cancels.
-    request_quit(&mut app, work(1, 0, 0));
+    request_quit(&mut app, work(1, 0));
     let enter = interpret_key(&mut app, key(KeyCode::Enter, KeyModifiers::NONE));
     #[cfg(unix)]
     assert!(matches!(enter, KeyAction::QuitKeep(_)), "{enter:?}");
@@ -111,14 +100,14 @@ fn overlay_keys_esc_cancel_and_ctrl_c_stop() {
     assert!(matches!(enter, KeyAction::QuitStop(_)), "{enter:?}");
     #[cfg(unix)]
     {
-        request_quit(&mut app, work(1, 0, 0));
+        request_quit(&mut app, work(1, 0));
         interpret_key(&mut app, key(KeyCode::Down, KeyModifiers::NONE));
         assert!(matches!(
             interpret_key(&mut app, key(KeyCode::Enter, KeyModifiers::NONE)),
             KeyAction::QuitStop(_)
         ));
     }
-    request_quit(&mut app, work(1, 0, 0));
+    request_quit(&mut app, work(1, 0));
     for _ in 1..QuitChoice::ALL.len() {
         interpret_key(&mut app, key(KeyCode::Down, KeyModifiers::NONE));
     }
@@ -131,20 +120,17 @@ fn overlay_keys_esc_cancel_and_ctrl_c_stop() {
 
 #[test]
 fn overlay_lines_cap_at_three_and_note_jobs() {
-    let [a, t, j] = quit_confirm_lines(&work(5, 0, 2));
+    let [a, j] = quit_confirm_lines(&work(5, 2));
     assert_eq!(
         a,
         "  agents: agent0 (1m05s), agent1 (1m05s), agent2 (1m05s) … +2"
     );
-    assert_eq!(t, "  tasks:  none");
     assert_eq!(j, "  jobs:   j-0, j-1  (jobs stop on quit)");
-    let [_, t, _] = quit_confirm_lines(&work(0, 1, 0));
-    assert_eq!(t, "  tasks:  #1 task0 (in 30s)");
 }
 
 #[test]
 fn quit_menu_lists_keep_stop_cancel() {
-    let c = QuitConfirm::new(work(1, 0, 0));
+    let c = QuitConfirm::new(work(1, 0));
     let labels: Vec<_> = c.menu.visible().iter().map(|i| i.label.clone()).collect();
     #[cfg(unix)]
     assert_eq!(
@@ -184,14 +170,6 @@ fn quit_on_signal_skips_recorded_or_idle_exits() {
     quit_on_signal(&mut app, &slot, 143);
     assert!(!app.quit_recorded, "no work: nothing kept or stopped");
     app.quit_recorded = true;
-    app.schedule
-        .add(
-            std::time::Duration::from_secs(600),
-            "t",
-            None,
-            std::time::Instant::now(),
-        )
-        .unwrap();
     quit_on_signal(&mut app, &slot, 143);
     let (_, entries) = session::read_session(&path).unwrap();
     assert!(entries.is_empty());
@@ -199,8 +177,7 @@ fn quit_on_signal_skips_recorded_or_idle_exits() {
 
 #[test]
 fn quit_keep_entry_takes_detach_results() {
-    let mut w = work(3, 1, 2);
-    w.tasks[0].due_unix = 1_800_000_000;
+    let w = work(3, 2);
     let detached = vec![
         crate::agent_registry::DetachedAgent {
             id: "a0".into(),
@@ -224,7 +201,6 @@ fn quit_keep_entry_takes_detach_results() {
     let session::SessionEntry::QuitState {
         mode,
         agents,
-        tasks,
         jobs_stopped,
         ..
     } = entry
@@ -245,22 +221,18 @@ fn quit_keep_entry_takes_detach_results() {
         ("detach_failed", Some(4343))
     );
     assert_eq!(agents[2].state, "stopped", "not detached → dies on exit");
-    assert_eq!(tasks[0].due_unix, 1_800_000_000);
     assert_eq!(jobs_stopped, 2);
 }
 
 #[test]
 fn resume_hint_for_keep_names_kept_agents() {
-    let mut w = work(2, 1, 0);
+    let mut w = work(2, 0);
     w.agents[0].id = "a3".into();
     w.agents[0].label = "Curie".into();
     let entries = vec![quit_keep_entry(&w, &[], "t")];
     assert_eq!(
         quit_resume_hint(&entries),
-        [
-            "◐ Last quit kept running: a3 Curie, a1 agent1 — they are re-attached below",
-            "◐ Scheduled tasks that never ran: #1 task0",
-        ]
+        ["◐ Last quit kept running: a3 Curie, a1 agent1 — they are re-attached below",]
     );
 }
 
@@ -324,41 +296,12 @@ fn quit_paths_without_work_exit_directly() {
     }
 }
 
-/// A pending scheduled task is live work: the overlay opens and
-/// names it.
-#[test]
-fn scheduled_task_opens_overlay() {
-    let mut app = mkapp();
-    let now = std::time::Instant::now();
-    app.schedule
-        .add(std::time::Duration::from_secs(600), "check CI", None, now)
-        .unwrap();
-    let tasks = live_work(&app).tasks;
-    assert_eq!(tasks.len(), 1);
-    assert_eq!(tasks[0].text, "check CI");
-    assert!(tasks[0].due_unix > 0);
-    let w = LiveWork {
-        tasks,
-        ..LiveWork::default()
-    };
-    assert!(request_quit(&mut app, w).is_none());
-    let c = app.quit_confirm.as_ref().expect("overlay");
-    assert!(quit_confirm_lines(&c.work)[1].contains("#1 check CI"));
-    assert!(matches!(
-        interpret_key(&mut app, key(KeyCode::Esc, KeyModifiers::NONE)),
-        KeyAction::Nothing
-    ));
-    assert!(app.quit_confirm.is_none());
-    assert_eq!(app.schedule.len(), 1, "Esc leaves the work alone");
-}
-
 #[test]
 fn quit_state_round_trips_through_session_file() {
     let home = crate::TempNanopiHome::new();
     let path = home.path().join("s.jsonl");
     session::open_or_create_at(&path, home.path(), "m", "http://x").unwrap();
-    let mut w = work(2, 1, 3);
-    w.tasks[0].due_unix = 1_800_000_000;
+    let w = work(2, 3);
     let entry = quit_state_entry(&w, "2026-12-14T00:00:00+00:00");
     session::append_entry(&path, &entry).unwrap();
     let (_, entries) = session::read_session(&path).unwrap();
@@ -368,7 +311,6 @@ fn quit_state_round_trips_through_session_file() {
         session::SessionEntry::QuitState {
             mode,
             agents,
-            tasks,
             jobs_stopped,
             ..
         } => {
@@ -376,7 +318,6 @@ fn quit_state_round_trips_through_session_file() {
             assert_eq!(agents[1].id, "a1");
             assert_eq!(agents[1].state, "running");
             assert_eq!(agents[1].pid, Some(1));
-            assert_eq!(tasks[0].due_unix, 1_800_000_000);
             assert_eq!(jobs_stopped, 3);
         }
         other => panic!("{other:?}"),
@@ -417,12 +358,10 @@ fn msg(role: &str) -> session::SessionEntry {
 
 #[test]
 fn resume_hint_text() {
-    let mut w = work(4, 2, 1);
+    let mut w = work(4, 1);
     w.agents[0].id = "a3".into();
     w.agents[0].label = "Curie".into();
     w.agents[0].dir = PathBuf::from("/p/.nanopi/agents/r/a3");
-    w.tasks[0].id = 4;
-    w.tasks[0].text = "check CI".into();
     let entries = vec![msg("user"), quit_state_entry(&w, "t")];
     let hint = quit_resume_hint(&entries);
     assert_eq!(
@@ -430,32 +369,22 @@ fn resume_hint_text() {
         [
             "◐ Last quit stopped: a3 Curie (brief: /p/.nanopi/agents/r/a3/brief.md), \
                  a1 agent1 (brief: /tmp/brief.md), a2 agent2 (brief: /tmp/brief.md) … +1",
-            "◐ Scheduled tasks that never ran: #4 check CI, #2 task1",
         ]
     );
-    // Only the parts with content.
-    let only_tasks = vec![quit_state_entry(&work(0, 1, 2), "t")];
-    assert_eq!(
-        quit_resume_hint(&only_tasks),
-        ["◐ Scheduled tasks that never ran: #1 task0"]
-    );
-    assert!(quit_resume_hint(&[quit_state_entry(&work(0, 0, 2), "t")]).is_empty());
+    assert!(quit_resume_hint(&[quit_state_entry(&work(0, 2), "t")]).is_empty());
     assert!(quit_resume_hint(&[msg("user")]).is_empty());
 }
 
 #[test]
 fn resume_hint_gone_once_a_message_follows() {
-    let w = work(1, 1, 0);
+    let w = work(1, 0);
     let entries = vec![quit_state_entry(&w, "t"), msg("user")];
     assert!(quit_resume_hint(&entries).is_empty());
     // A later quit brings it back, for that quit only.
     let entries = vec![
         quit_state_entry(&w, "t"),
         msg("user"),
-        quit_state_entry(&work(0, 1, 0), "t2"),
+        quit_state_entry(&work(1, 0), "t2"),
     ];
-    assert_eq!(
-        quit_resume_hint(&entries),
-        ["◐ Scheduled tasks that never ran: #1 task0"]
-    );
+    assert_eq!(quit_resume_hint(&entries).len(), 1);
 }

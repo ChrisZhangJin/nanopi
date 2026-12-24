@@ -196,7 +196,7 @@
 | 48 | `/profile delete` | A | 当前 profile 本来就禁止删 | 否 | 照旧；若队列里有 `use` 指向它，删除时一并取消并提示 |
 | 49 | `/goal status/clear` | A | 只改 `App` | 否 | 照旧 |
 | 50 | `/goal <condition>` | A | 对齐访谈已在后台运行 | 否 | 照旧 |
-| 51–52 | `/loop`、`/schedule` | A | 只改 `App` 状态，迭代只在空闲时触发 | 否 | 照旧 |
+| 51–52 | `/loop` | A | 只改 `App` 状态，迭代只在空闲时触发 | 否 | 照旧 |
 | 53 | `/background` | A | 已有自己的 pending（`background_pending`） | 否 | 照旧；§3.6 规定它与 `pending_changes` 的先后 |
 | 54 | `/memory` | A | endpoint 改读 `app.session_conn` | 否 | 修复空 endpoint |
 | 55–56 | `/dream` | A | 已有 `session_conn` 回退 | 否 | 照旧 |

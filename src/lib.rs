@@ -53,7 +53,6 @@ pub mod plugin_send;
 pub mod plugin_tools;
 pub mod profile;
 pub mod resources;
-pub mod schedule;
 pub mod session;
 pub mod session_gc;
 pub mod session_startup;

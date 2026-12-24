@@ -190,7 +190,6 @@ fn last_keep_quit_needs_keep_and_no_later_message() {
         timestamp: "t".into(),
         mode: "keep".into(),
         agents: vec![QuitAgent::default()],
-        tasks: vec![],
         jobs_stopped: 0,
     };
     let mut stop = keep.clone();
@@ -207,34 +206,4 @@ fn last_keep_quit_needs_keep_and_no_later_message() {
         model: None,
     };
     assert!(last_keep_quit(&[keep, msg]).is_none());
-}
-
-#[test]
-fn tasks_restore_with_late_mark_and_limit() {
-    let sched = crate::schedule::Schedule::new();
-    let now = std::time::Instant::now();
-    let wall = 1_800_000_000;
-    let mut tasks: Vec<crate::session::QuitTask> = (1..=6)
-        .map(|i| crate::session::QuitTask {
-            id: i,
-            text: format!("t{i}"),
-            due_unix: wall + 600,
-        })
-        .collect();
-    tasks[0].due_unix = wall - 300;
-    let mut out = ReattachOutcome::default();
-    restore_tasks(&sched, &tasks, wall, now, &mut out);
-    assert_eq!(out.tasks, [1, 2, 3, 4, 5]);
-    assert_eq!(out.tasks_skipped, [6]);
-    let pending = sched.pending();
-    assert_eq!(pending.len(), crate::schedule::MAX_PENDING);
-    assert_eq!(pending[0].task, "[late by 5m] t1");
-    assert!(pending[0].due <= now);
-    assert_eq!(pending[1].due, now + std::time::Duration::from_secs(600));
-    let fired = sched.take_due(now).unwrap();
-    assert!(crate::schedule::fire_prompt(&fired, now)
-        .starts_with("[Scheduled task #1, set 0s ago] [late by 5m] t1"));
-    assert!(outcome_lines(&out)
-        .iter()
-        .any(|l| l.contains("not restored") && l.contains("#6")));
 }

@@ -28,17 +28,6 @@ pub(in crate::mode::tui) struct LiveAgent {
     pub(in crate::mode::tui) elapsed_secs: u64,
 }
 
-/// One scheduled task that has not fired yet.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(in crate::mode::tui) struct LiveTask {
-    pub(in crate::mode::tui) id: u32,
-    pub(in crate::mode::tui) text: String,
-    /// Seconds until it is due (0 when overdue).
-    pub(in crate::mode::tui) due_in_secs: u64,
-    /// Wall-clock due time, seconds since the Unix epoch.
-    pub(in crate::mode::tui) due_unix: u64,
-}
-
 /// One background job that has not ended.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(in crate::mode::tui) struct LiveJob {
@@ -51,19 +40,18 @@ pub(in crate::mode::tui) struct LiveJob {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(in crate::mode::tui) struct LiveWork {
     pub(in crate::mode::tui) agents: Vec<LiveAgent>,
-    pub(in crate::mode::tui) tasks: Vec<LiveTask>,
     pub(in crate::mode::tui) jobs: Vec<LiveJob>,
 }
 
 impl LiveWork {
     pub(in crate::mode::tui) fn is_empty(&self) -> bool {
-        self.agents.is_empty() && self.tasks.is_empty() && self.jobs.is_empty()
+        self.agents.is_empty() && self.jobs.is_empty()
     }
 }
 
 /// Collect the in-flight work: non-terminal agents of the global registry,
-/// pending scheduled tasks, and jobs that have not ended.
-pub(in crate::mode::tui) fn live_work(app: &App) -> LiveWork {
+/// and jobs that have not ended.
+pub(in crate::mode::tui) fn live_work() -> LiveWork {
     let now = std::time::Instant::now();
     let agents = match crate::agent_registry::global() {
         Some(reg) => {
@@ -90,23 +78,6 @@ pub(in crate::mode::tui) fn live_work(app: &App) -> LiveWork {
         }
         None => Vec::new(),
     };
-    let wall = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs());
-    let tasks = app
-        .schedule
-        .pending()
-        .into_iter()
-        .map(|t| {
-            let due_in_secs = t.due.saturating_duration_since(now).as_secs();
-            LiveTask {
-                id: t.id,
-                text: agents_strip::sanitize(t.task.lines().next().unwrap_or("")),
-                due_in_secs,
-                due_unix: wall + due_in_secs,
-            }
-        })
-        .collect();
     let jobs = crate::tool::job::JobManager::shared_peeked()
         .map(|m| {
             m.views()
@@ -120,11 +91,7 @@ pub(in crate::mode::tui) fn live_work(app: &App) -> LiveWork {
                 .collect()
         })
         .unwrap_or_default();
-    LiveWork {
-        agents,
-        tasks,
-        jobs,
-    }
+    LiveWork { agents, jobs }
 }
 
 /// What `on_quit_with_work` asks for.
@@ -181,8 +148,8 @@ impl QuitChoice {
     fn description(self) -> &'static str {
         match self {
             #[cfg(unix)]
-            QuitChoice::Keep => "agents finish and write their reports; tasks and jobs stop",
-            QuitChoice::Stop => "agents, tasks and jobs end with nanopi",
+            QuitChoice::Keep => "agents finish and write their reports; jobs stop",
+            QuitChoice::Stop => "agents and jobs end with nanopi",
             QuitChoice::Cancel => "keep working",
         }
     }
@@ -396,7 +363,7 @@ pub(in crate::mode::tui) fn quit_stop(
 /// `on_quit_with_work = "keep"`): detach them so they outlive nanopi and
 /// still write their reports, record a `mode: "keep"` `quit_state`, then
 /// exit as usual. The exit teardown's `kill_all` skips detached agents;
-/// scheduled tasks and jobs still end with the process.
+/// jobs still end with the process.
 pub(in crate::mode::tui) fn quit_keep(
     term: &mut Term,
     app: &mut App,
@@ -499,7 +466,7 @@ pub(in crate::mode::tui) fn quit_on_signal(
     let Some(mode) = signal_quit_mode(code) else {
         return;
     };
-    let work = live_work(app);
+    let work = live_work();
     if work.is_empty() {
         return;
     }
@@ -507,17 +474,6 @@ pub(in crate::mode::tui) fn quit_on_signal(
         SignalQuit::Keep => record_keep(app, agent_slot, &work),
         SignalQuit::Stop => record_stop(app, agent_slot, &work),
     }
-}
-
-fn quit_tasks(work: &LiveWork) -> Vec<session::QuitTask> {
-    work.tasks
-        .iter()
-        .map(|t| session::QuitTask {
-            id: t.id,
-            text: t.text.clone(),
-            due_unix: t.due_unix,
-        })
-        .collect()
 }
 
 /// The `quit_state` entry for keeping `work` running at `timestamp`, given
@@ -553,7 +509,6 @@ pub(in crate::mode::tui) fn quit_keep_entry(
                 },
             })
             .collect(),
-        tasks: quit_tasks(work),
         jobs_stopped: work.jobs.len(),
     }
 }
@@ -577,14 +532,13 @@ pub(in crate::mode::tui) fn quit_state_entry(
                 pid: a.pid,
             })
             .collect(),
-        tasks: quit_tasks(work),
         jobs_stopped: work.jobs.len(),
     }
 }
 
 /// The resume hint for the last quit of a session: the kept (mode
 /// "keep") or stopped agents
-/// and the scheduled tasks that never ran, from the last `quit_state`
+/// from the last `quit_state`
 /// entry — but only when no message follows it, so the hint shows for
 /// the quit just before this resume and never again once the session
 /// moves on. Empty when there is nothing to say. Pure.
@@ -604,13 +558,7 @@ pub(in crate::mode::tui) fn quit_resume_hint(entries: &[session::SessionEntry]) 
     {
         return Vec::new();
     }
-    let session::SessionEntry::QuitState {
-        agents,
-        tasks,
-        mode,
-        ..
-    } = &entries[pos]
-    else {
+    let session::SessionEntry::QuitState { agents, mode, .. } = &entries[pos] else {
         return Vec::new();
     };
     let mut out = Vec::new();
@@ -638,16 +586,6 @@ pub(in crate::mode::tui) fn quit_resume_hint(entries: &[session::SessionEntry]) 
             })
             .collect();
         out.push(format!("◐ Last quit stopped: {}", list_line(items)));
-    }
-    if !tasks.is_empty() {
-        let items: Vec<String> = tasks
-            .iter()
-            .map(|t| format!("#{} {}", t.id, agents_strip::sanitize(&t.text)))
-            .collect();
-        out.push(format!(
-            "◐ Scheduled tasks that never ran: {}",
-            list_line(items)
-        ));
     }
     out
 }
@@ -681,8 +619,8 @@ fn list_line(items: Vec<String>) -> String {
     s
 }
 
-/// The three work lines of the overlay: agents, tasks, jobs.
-pub(in crate::mode::tui) fn quit_confirm_lines(work: &LiveWork) -> [String; 3] {
+/// The two work lines of the overlay: agents, jobs.
+pub(in crate::mode::tui) fn quit_confirm_lines(work: &LiveWork) -> [String; 2] {
     let short = |s: &str| {
         let t = agents_strip::truncate_to_width(s, 24);
         if t.len() < s.len() {
@@ -703,19 +641,6 @@ pub(in crate::mode::tui) fn quit_confirm_lines(work: &LiveWork) -> [String; 3] {
             })
             .collect(),
     );
-    let tasks = list_line(
-        work.tasks
-            .iter()
-            .map(|t| {
-                format!(
-                    "#{} {} (in {})",
-                    t.id,
-                    short(&t.text),
-                    agents_strip::format_elapsed(t.due_in_secs)
-                )
-            })
-            .collect(),
-    );
     let mut jobs = list_line(
         work.jobs
             .iter()
@@ -728,15 +653,11 @@ pub(in crate::mode::tui) fn quit_confirm_lines(work: &LiveWork) -> [String; 3] {
     if !work.jobs.is_empty() {
         jobs.push_str("  (jobs stop on quit)");
     }
-    [
-        format!("  agents: {agents}"),
-        format!("  tasks:  {tasks}"),
-        format!("  jobs:   {jobs}"),
-    ]
+    [format!("  agents: {agents}"), format!("  jobs:   {jobs}")]
 }
 
 pub(in crate::mode::tui) fn draw_quit_confirm(buf: &mut Buffer, area: Rect, confirm: &QuitConfirm) {
-    let rows = Layout::vertical([Constraint::Length(4), Constraint::Min(2)]).split(area);
+    let rows = Layout::vertical([Constraint::Length(3), Constraint::Min(2)]).split(area);
     let mut lines = vec![Line::styled(
         "  Quit nanopi? Work is still running",
         Style::default()

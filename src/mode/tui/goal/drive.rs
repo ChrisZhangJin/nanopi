@@ -59,7 +59,7 @@ pub(in crate::mode::tui) fn handle_loop_cmd(
     Ok(())
 }
 
-/// `/new`, `/resume`, fork: a goal, loop or scheduled task belongs to its conversation.
+/// `/new`, `/resume`, fork: a goal or loop belongs to its conversation.
 pub(in crate::mode::tui) fn end_goal_and_loop(
     term: &mut Term,
     app: &mut App,
@@ -92,16 +92,6 @@ pub(in crate::mode::tui) fn end_goal_and_loop(
     if let Some(t) = app.reattach_cancel.take() {
         t.cancel();
     }
-    // Scheduled tasks belong to their conversation too.
-    let n = app.schedule.cancel_all();
-    if n > 0 {
-        goal_line(
-            term,
-            &format!("⏲ {n} scheduled task(s) dropped ({why})"),
-            Color::Magenta,
-        )?;
-    }
-    app.schedule_turn = false;
     // A watch notice's dedup and undelivered notices belong to the old
     // conversation too (`/new`, `/resume`, fork).
     app.watch_turn = false;
@@ -385,6 +375,15 @@ pub(in crate::mode::tui) async fn after_goal_turn(
             ),
         );
     }
+    // Likewise a job the agent ended its turn to wait for: its completion
+    // notice starts the next turn.
+    let jobs = crate::tool::job::JobManager::shared_peeked().map_or(0, |m| m.awaited_running());
+    if jobs > 0 {
+        return dim_line(
+            term,
+            &format!("◎ goal check deferred: {jobs} job(s) with on_done still running"),
+        );
+    }
     spawn_goal_eval(app, agent_slot).await;
     Ok(())
 }
@@ -625,12 +624,7 @@ pub(in crate::mode::tui) async fn poll_goal_and_loop(
             return Ok(None);
         }
     }
-    // 3. A `schedule_task` that came due (one per tick, soonest first).
-    if let Some(text) = take_due_scheduled(app, now) {
-        dim_line(term, "⏲ running a scheduled task")?;
-        return Ok(Some(text));
-    }
-    // 4. The loop.
+    // 3. The loop.
     let pace = app.loop_state.as_ref().map(|l| l.pace);
     let want_tool = pace == Some(crate::loops::Pace::SelfPaced);
     sync_wakeup_tool(app, agent_slot, pace);
@@ -646,22 +640,6 @@ pub(in crate::mode::tui) async fn poll_goal_and_loop(
         }
         LoopPoll::Nothing => Ok(None),
     }
-}
-
-/// The next scheduled task's user message, if one is due and the user
-/// is not writing (a draft or a key within the last few seconds holds
-/// it, like agent reports: [`App::hold_unsolicited`]). Marks the turn
-/// as a scheduled one, which runs unattended.
-pub(in crate::mode::tui) fn take_due_scheduled(
-    app: &mut App,
-    now: std::time::Instant,
-) -> Option<String> {
-    if app.hold_unsolicited(now) {
-        return None;
-    }
-    let t = app.schedule.take_due(now)?;
-    app.schedule_turn = true;
-    Some(crate::schedule::fire_prompt(&t, now))
 }
 
 #[derive(Debug, PartialEq, Eq)]

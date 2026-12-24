@@ -500,7 +500,7 @@ const SYSTEM_NOTICE_PREFIXES: &[&str] = &[
     "[agent ",
     // tool::job completion notice.
     "[job ",
-    // schedule::fire_prompt.
+    // The removed `schedule_task` tool; old sessions still hold these.
     "[Scheduled task #",
     // dispatch: `[chain cN finished: …]`, `[chain finished] …`.
     "[chain ",

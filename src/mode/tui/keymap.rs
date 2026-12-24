@@ -167,8 +167,6 @@ pub(super) enum KeyAction {
     Goal(crate::goal::GoalCmd),
     /// `/loop …` parsed (Esc on an empty idle prompt sends `Stop`).
     Loop(crate::loops::LoopCmd),
-    /// `/schedule …` parsed.
-    Schedule(crate::schedule::ScheduleCmd),
     /// `/goal` or `/loop` with bad arguments.
     GoalLoopUsage(String),
     /// `/background [list]`.

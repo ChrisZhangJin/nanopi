@@ -212,9 +212,6 @@ enum SlashCmd {
     /// `/loop [interval] [prompt] | stop | status`: re-run a prompt
     /// while the session is idle (`crate::loops`).
     Loop,
-    /// `/schedule [list] | cancel <id|all>`: the tasks the model set
-    /// with `schedule_task` (`crate::schedule`).
-    Schedule,
     /// `/background [list]`: hand a goal / loop to a background worker
     /// and quit (`crate::background`), or list the workers.
     Background,
@@ -574,11 +571,6 @@ fn slash_items() -> Vec<MenuItem<SlashCmd>> {
             SlashCmd::Loop,
         ),
         MenuItem::new(
-            "/schedule",
-            "Tasks the model scheduled for later (schedule_task): /schedule (list) | /schedule cancel <id|all>",
-            SlashCmd::Schedule,
-        ),
-        MenuItem::new(
             "/effort",
             "Thinking effort: /effort low | medium | high | xhigh | max | auto (bare: show what the model receives)",
             SlashCmd::Effort,
@@ -871,29 +863,18 @@ fn tui_registry(
     if let (true, Some(mcp)) = (tools_allow.is_empty(), mcp) {
         mcp.register_into(&mut registry);
     }
+    registry.make_jobs_interactive();
     Ok(registry)
 }
 
 /// The registry for a mid-session rebuild. The one thing the
 /// rebuild sites call, so that none of them can forget MCP.
 fn rebuild_registry(app: &App) -> ToolRegistry {
-    let mut r = tui_registry(&app.tools_allow, Some(&app.mcp))
-        .unwrap_or_else(|_| crate::tool::ToolRegistry::standard_with_control());
-    add_schedule_tool(&mut r, &app.tools_allow, &app.schedule);
-    r
-}
-
-/// `schedule_task` on the interactive main agent's default registry.
-/// Not under a `--tools` allowlist: that names exactly the tools the
-/// user wants, like the control tools it also leaves out.
-fn add_schedule_tool(
-    r: &mut ToolRegistry,
-    tools_allow: &[String],
-    schedule: &crate::schedule::Schedule,
-) {
-    if tools_allow.is_empty() {
-        r.add_schedule_task(schedule.tool());
-    }
+    tui_registry(&app.tools_allow, Some(&app.mcp)).unwrap_or_else(|_| {
+        let mut r = crate::tool::ToolRegistry::standard_with_control();
+        r.make_jobs_interactive();
+        r
+    })
 }
 
 // ─────────────────────────────────────────────────────────────────────
@@ -988,11 +969,6 @@ pub async fn run_tui_mode(
     // Validated before anything is spawned: a typo'd `--tools` must fail
     // without first paying for every MCP server's startup.
     let mut registry = tui_registry(&tools_allow, None).map_err(|e| anyhow::anyhow!("{e}"))?;
-    // `schedule_task`: the interactive main agent only. Made here, before
-    // the agent is built, so the tool is in the first turn's tool list;
-    // the same handle goes to `App` below.
-    let schedule = crate::schedule::Schedule::new();
-    add_schedule_tool(&mut registry, &tools_allow, &schedule);
 
     // Connect every `mcp.json` server and register their tools into the
     // standard registry. Before the Agent is built, so the tools are in
@@ -1169,7 +1145,6 @@ pub async fn run_tui_mode(
     app.bindings = crate::settings_toml::bindings_from(&settings_file);
     app.settings_file = settings_file;
     refresh_tips_lang(&mut app);
-    app.schedule = schedule;
     // v0.9.3: remember vendor pick for footer + future rebuilds. The
     // `config.provider` override has to be stashed on App too — every
     // later pick_vendor() (model swap, /new, /fork) reads it from there,
@@ -1594,15 +1569,10 @@ struct App {
     /// of its iterations.
     loop_state: Option<crate::loops::LoopState>,
     loop_turn: bool,
-    /// `schedule_task`: this session's pending tasks (shared with the
-    /// tool on the agent's registry), and whether the current turn is
-    /// one firing.
-    schedule: crate::schedule::Schedule,
-    schedule_turn: bool,
     /// Watch sidecar (design: docs/design/watch-sidecar.md): the handle,
     /// its event channel, the undelivered notices (one per watch) and
     /// whether the current turn was started by one (unattended, like a
-    /// scheduled task). NOT part of `live_work`: it never survives quit,
+    /// `/loop` iteration). NOT part of `live_work`: it never survives quit,
     /// see `App::shutdown_watch`.
     watch: Option<crate::watch::WatchSet>,
     watch_rx: Option<tokio::sync::mpsc::UnboundedReceiver<crate::watch::WatchEvent>>,
@@ -2048,8 +2018,6 @@ impl App {
             goal_kickoff: None,
             loop_state: None,
             loop_turn: false,
-            schedule: crate::schedule::Schedule::new(),
-            schedule_turn: false,
             watch: None,
             watch_rx: None,
             watch_notices: Default::default(),

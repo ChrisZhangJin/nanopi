@@ -71,7 +71,7 @@ pub(in crate::mode::tui) async fn handle_action(
         KeyAction::Nothing => {}
         KeyAction::Exit => exit_now(term, app)?,
         KeyAction::RequestQuit => {
-            let work = live_work(app);
+            let work = live_work();
             match request_quit(app, work) {
                 Some(KeyAction::QuitStop(work)) => quit_stop(term, app, agent_slot, work)?,
                 Some(KeyAction::QuitKeep(work)) => quit_keep(term, app, agent_slot, work)?,
@@ -209,11 +209,6 @@ pub(in crate::mode::tui) async fn handle_action(
             }
         }
         KeyAction::Loop(cmd) => handle_loop_cmd(term, app, cmd)?,
-        KeyAction::Schedule(cmd) => {
-            for l in schedule_cmd_lines(app, cmd, std::time::Instant::now()) {
-                goal_line(term, &l, Color::Magenta)?;
-            }
-        }
         KeyAction::GoalInline {
             preamble,
             condition,
@@ -995,7 +990,7 @@ pub(in crate::mode::tui) async fn handle_action(
                 app.user_typed_turn = true;
             }
             // A notice the watch sidecar queued: say so before the turn
-            // (dim, like `⏲ running a scheduled task`) and run it
+            // (dim) and run it
             // unattended. The staged notice is claimed by its exact text.
             if draft.is_none() {
                 if let Some(n) = app.watch_notices.take_staged_for(&msg) {

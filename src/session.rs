@@ -197,8 +197,6 @@ pub enum SessionEntry {
         mode: String,
         #[serde(default)]
         agents: Vec<QuitAgent>,
-        #[serde(default)]
-        tasks: Vec<QuitTask>,
         /// Background jobs that ended with the process.
         #[serde(default)]
         jobs_stopped: usize,
@@ -239,16 +237,6 @@ pub struct QuitAgent {
     pub dir: String,
     pub state: String,
     pub pid: Option<u32>,
-}
-
-/// One scheduled task that had not fired when the user quit.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct QuitTask {
-    pub id: u32,
-    pub text: String,
-    /// Wall-clock due time, seconds since the Unix epoch.
-    pub due_unix: u64,
 }
 
 /// Metadata extracted from the session header.

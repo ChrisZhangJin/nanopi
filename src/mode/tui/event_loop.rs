@@ -409,7 +409,6 @@ pub(super) async fn run_app(
                     || app.status_note.is_some()
                     || app.goal.is_some()
                     || app.loop_state.is_some()
-                    || !app.schedule.is_empty()
                     || !app.agents_view.is_empty()
                     || app.jobs_indicator.visible()
                     || watch_badge_changed
@@ -619,8 +618,7 @@ pub(super) async fn run_app(
                         let follow_up = pick_follow_up_held(from_agent, &mut follow_up_slot, &mut agent_report_slot, &app.steer_ledger, &mut app.watch_notices, hold);
                         // /loop: a finished iteration schedules the next.
                         after_loop_iteration(term, app, was_cancelled || withdrawn, turn_error.as_deref())?;
-                        // A scheduled task's turn is over: the next turn is attended again.
-                        app.schedule_turn = false;
+                        // A watch turn is over: the next turn is attended again.
                         app.watch_turn = false;
                         if app.background_pending && (was_cancelled || uncommitted) {
                             app.background_pending = false;

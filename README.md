@@ -958,13 +958,23 @@ same panel directly;
 into active (running or queued) and finished. Known codenames include a short
 Chinese biography. See [docs/agents.md](docs/agents.md).
 
-**Background jobs.** Commands the orchestrator starts with `job_start` show as
+#### Background jobs
+
+Commands started with `job_start` show as
 `⚙ N jobs` at the right of the status strip (highlighted for a few seconds when
 one ends, red when it failed; a red `!` stays until `/jobs clean`). `/jobs`
 lists them, `/jobs <id>` shows the last 40 lines of output, `/jobs cancel
 <id|all>` stops them (asks first while a turn is streaming) and `/jobs clean`
 hides finished ones. The command label is kept in memory only, redacted and cut
 to 60 characters; it is never written to disk or shown to the model.
+
+`job_start` takes an optional `on_done` (at most 4000 characters): what to do
+when the job ends. Success, failure, timeout and cancel each send one notice
+with the exit status, `on_done` and the last lines of output (at most 20 lines
+/ 2 KB, quoted). In an idle session the notice starts a new turn. The
+interactive agent has no `job_wait`; workers and `-p` end with their turn and
+keep it. While a `/goal` is active, its check waits for running jobs that have
+`on_done`.
 
 **Workers deliver step by step.** Every dispatch carries `goals` (each with
 its acceptance) and a plan of 1–12 steps, each tied to a goal. A worker calls
@@ -1152,21 +1162,11 @@ expire after 7 days and do not survive a restart. The first line of a
 iteration also waits while you are typing (a draft in the editor, or a key in
 the last 3 seconds) and runs once the editor is quiet.
 
-**`/schedule`** shows the one-off tasks the model set with its
-`schedule_task` tool (`delay_seconds` 60 s – 24 h, a `task`, an optional
-`reason`). Instead of holding its turn with `sleep` + `job_wait`, the model
-schedules "check back on this later" and ends the turn; when the task is due
-and the session is idle it arrives as `[Scheduled task #2, set 4m ago] <task>`
-and runs once, unattended like a `/loop` iteration (soonest first, one at a
-time, never while you are typing). At most 5 are pending per session; they
-live in memory only and end with the session (`/new`, `/resume`, fork, quit).
-The footer counts down to the next one (`⏲ #2 in 3m40s`, `+N` for more).
-Only the interactive TUI main agent has the tool — not workers, not `-p`.
-
-| Input | Behaviour |
-|---|---|
-| `/schedule` | List pending tasks: id, time left, task |
-| `/schedule cancel <id>` / `/schedule cancel all` | Drop one / all of them |
+**Later work** needs no extra command: the model starts a background job with
+`on_done`, ends its turn, and the completion notice starts a new one (see
+[Background jobs](#background-jobs)). A timer is a job such as `sleep 600` or
+`sleep 600 && <check>`; a delay over the default 3600 s job timeout needs
+`timeout_secs` (at most 86400). Jobs live only as long as the nanopi process.
 
 ### Background mode (`/background`, `nanopi --foreground`)
 

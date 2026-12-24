@@ -27,7 +27,7 @@ pub struct SettingsFile {
     pub tips_lang: Option<String>,
     pub auto_compact: Option<bool>,
     pub default_project_trust: Option<TrustLevelSer>,
-    /// Quitting while agents / scheduled tasks / jobs are in flight:
+    /// Quitting while agents / jobs are in flight:
     /// "ask" | "keep" | "stop"; None or anything else = ask. A String for
     /// the same typo tolerance as `tips_lang`. Off unix "keep" is treated
     /// as ask (agents cannot be detached there).

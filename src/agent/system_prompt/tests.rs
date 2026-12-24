@@ -227,48 +227,24 @@ fn orchestrator_prompt_never_offers_a_tool_it_does_not_have() {
     );
 }
 
-/// `schedule_task` guidance (use it and end the turn; never sleep +
-/// job_wait) appears in both prompts exactly when the tool is there.
-#[test]
-fn prompts_steer_waiting_to_schedule_task_only_when_registered() {
-    let cwd = PathBuf::from("/tmp");
-    let mut solo = tools();
-    assert!(!build(&cwd, &solo).contains("schedule_task"));
-    assert!(!build_orchestrator(&cwd, &orchestrator_tools()).contains("schedule_task"));
-    solo.push(crate::schedule::TOOL_NAME.into());
-    let mut orch = orchestrator_tools();
-    orch.push(crate::schedule::TOOL_NAME.into());
-    for p in [build(&cwd, &solo), build_orchestrator(&cwd, &orch)] {
-        assert!(
-            p.contains("call schedule_task with the delay and the task, then end your turn"),
-            "{p}"
-        );
-        assert!(p.contains("Never wait in the turn with `sleep`"));
-        assert!(p.contains("job_wait"));
-    }
-}
-
-/// Long-command guidance (job_start, tell the user, end the turn, wait
-/// for the completion notification) is for the interactive main agent
-/// and orchestrator only; workers and `-p` never see it.
+/// Long and later work (job_start with on_done, end the turn) is told to
+/// the interactive main agent and orchestrator only, which have no
+/// `job_wait`; workers and `-p` keep the job_wait line instead.
 #[test]
 fn long_job_end_turn_rule_only_for_interactive_main_and_orchestrator() {
     let cwd = PathBuf::from("/tmp");
-    let marker = "tell the user it is running in the background";
     let mut solo = tools();
+    solo.extend(["agent", "job_start", "job_wait"].map(String::from));
     let mut orch = orchestrator_tools();
-    // Worker / `-p` prompts: no schedule_task registered.
-    assert!(!build(&cwd, &solo).contains(marker));
     assert!(!build(&cwd, &solo).contains(LONG_JOB_GUIDELINE));
-    assert!(!build_orchestrator(&cwd, &orch).contains(marker));
-    solo.push(crate::schedule::TOOL_NAME.into());
-    orch.push(crate::schedule::TOOL_NAME.into());
+    assert!(build(&cwd, &solo).contains("then job_wait"));
+    assert!(!build_orchestrator(&cwd, &orch).contains(LONG_JOB_GUIDELINE));
+    solo.retain(|t| t != "job_wait");
+    orch.retain(|t| t != "job_wait");
     for p in [build(&cwd, &solo), build_orchestrator(&cwd, &orch)] {
         assert!(p.contains(LONG_JOB_GUIDELINE), "{p}");
-        assert!(p.contains("start it with job_start"));
-        assert!(p.contains("then end your turn"));
-        assert!(p.contains("read the result with job_output"));
-        assert!(p.contains("Do not hold the turn with a long job_wait"));
+        assert!(!p.contains("job_wait"), "{p}");
+        assert!(!p.contains("schedule_task"), "{p}");
     }
 }
 

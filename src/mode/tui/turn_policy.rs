@@ -89,7 +89,6 @@ pub(super) fn classify(action: &KeyAction) -> TurnClass {
         | ProfileWizardCancel
         | Goal(_)
         | Loop(_)
-        | Schedule(_)
         | GoalLoopUsage(_)
         | Background(_)
         | Effort(EffortCmd::Show)

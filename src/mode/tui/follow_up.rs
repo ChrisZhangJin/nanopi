@@ -4,7 +4,7 @@ use super::*;
 pub(super) const TYPING_QUIET: std::time::Duration = std::time::Duration::from_secs(3);
 
 impl App {
-    /// True while plugin messages, watch notices, scheduled tasks and `/loop`
+    /// True while plugin messages, watch notices and `/loop`
     /// iterations must not start a turn: the editor holds a draft
     /// (chips included) or a key reached it within [`TYPING_QUIET`].
     ///

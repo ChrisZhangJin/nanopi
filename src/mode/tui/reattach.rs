@@ -81,11 +81,11 @@ const POLL: std::time::Duration = std::time::Duration::from_secs(2);
 /// How long a vanished process gets to have its report land.
 const GONE_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
 
-/// The agents and tasks of the last `quit_state`, if it is a keep-quit
+/// The agents of the last `quit_state`, if it is a keep-quit
 /// and no message follows it (the same rule as the resume hint). Pure.
 pub(in crate::mode::tui) fn last_keep_quit(
     entries: &[crate::session::SessionEntry],
-) -> Option<(Vec<QuitAgent>, Vec<crate::session::QuitTask>)> {
+) -> Option<Vec<QuitAgent>> {
     use crate::session::SessionEntry;
     let pos = entries
         .iter()
@@ -97,12 +97,7 @@ pub(in crate::mode::tui) fn last_keep_quit(
         return None;
     }
     match &entries[pos] {
-        SessionEntry::QuitState {
-            mode,
-            agents,
-            tasks,
-            ..
-        } if mode == "keep" => Some((agents.clone(), tasks.clone())),
+        SessionEntry::QuitState { mode, agents, .. } if mode == "keep" => Some(agents.clone()),
         _ => None,
     }
 }
@@ -177,10 +172,6 @@ pub(in crate::mode::tui) struct ReattachOutcome {
     pub(in crate::mode::tui) finished: Vec<(String, String, String)>,
     /// `(previous id, label, dir)` gone without a report.
     pub(in crate::mode::tui) lost: Vec<(String, String, String)>,
-    /// Ids of the scheduled tasks brought back, and of the ones skipped
-    /// over `MAX_PENDING`.
-    pub(in crate::mode::tui) tasks: Vec<u32>,
-    pub(in crate::mode::tui) tasks_skipped: Vec<u32>,
 }
 
 /// Re-attach the kept agents of a keep-quit: re-register the running ones
@@ -228,31 +219,6 @@ pub(in crate::mode::tui) fn reattach_agents(
     poll
 }
 
-/// Bring back the kept scheduled tasks. Each is due at its recorded wall
-/// time; an overdue one fires on the next idle tick with `[late by X]`
-/// prepended. Beyond `MAX_PENDING` they are skipped (and named).
-pub(in crate::mode::tui) fn restore_tasks(
-    schedule: &crate::schedule::Schedule,
-    tasks: &[crate::session::QuitTask],
-    wall_now: u64,
-    now: std::time::Instant,
-    out: &mut ReattachOutcome,
-) {
-    for t in tasks {
-        let text = if t.due_unix < wall_now {
-            let late = std::time::Duration::from_secs(wall_now - t.due_unix);
-            format!("[late by {}] {}", crate::schedule::coarse(late), t.text)
-        } else {
-            t.text.clone()
-        };
-        let due = now + std::time::Duration::from_secs(t.due_unix.saturating_sub(wall_now));
-        match schedule.restore(t.id, &text, due, now) {
-            Ok(r) => out.tasks.push(r.id),
-            Err(_) => out.tasks_skipped.push(t.id),
-        }
-    }
-}
-
 /// Scrollback lines for `out`. Pure.
 pub(in crate::mode::tui) fn outcome_lines(out: &ReattachOutcome) -> Vec<String> {
     let mut lines = Vec::new();
@@ -267,18 +233,6 @@ pub(in crate::mode::tui) fn outcome_lines(out: &ReattachOutcome) -> Vec<String> 
     for (prev, label, dir) in &out.lost {
         lines.push(format!(
             "✗ kept agent {prev} {label} was lost (process gone, no report; brief: {dir}/brief.md)"
-        ));
-    }
-    if !out.tasks.is_empty() {
-        let ids: Vec<String> = out.tasks.iter().map(|i| format!("#{i}")).collect();
-        lines.push(format!("⏲ scheduled tasks restored: {}", ids.join(", ")));
-    }
-    if !out.tasks_skipped.is_empty() {
-        let ids: Vec<String> = out.tasks_skipped.iter().map(|i| format!("#{i}")).collect();
-        lines.push(format!(
-            "⏲ not restored ({} pending is the limit): {}",
-            crate::schedule::MAX_PENDING,
-            ids.join(", ")
         ));
     }
     lines
@@ -330,7 +284,7 @@ pub(in crate::mode::tui) fn spawn_poll(
 }
 
 /// Resume entry (startup resume and `/resume`): re-attach what the last
-/// keep-quit left running and restore its scheduled tasks, then print
+/// keep-quit left running, then print
 /// what happened. Earlier polls (previous session) are cancelled first.
 pub(in crate::mode::tui) fn reattach_on_resume(
     term: &mut super::Term,
@@ -340,7 +294,7 @@ pub(in crate::mode::tui) fn reattach_on_resume(
     if let Some(t) = app.reattach_cancel.take() {
         t.cancel();
     }
-    let Some((agents, tasks)) = last_keep_quit(entries) else {
+    let Some(agents) = last_keep_quit(entries) else {
         return Ok(());
     };
     let mut out = ReattachOutcome::default();
@@ -360,13 +314,6 @@ pub(in crate::mode::tui) fn reattach_on_resume(
         }
         app.reattach_cancel = Some(token);
     }
-    restore_tasks(
-        &app.schedule,
-        &tasks,
-        crate::background::unix_now(),
-        std::time::Instant::now(),
-        &mut out,
-    );
     for line in outcome_lines(&out) {
         let color = if line.starts_with('✗') {
             ratatui::style::Color::Red

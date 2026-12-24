@@ -808,13 +808,17 @@ impl ToolRegistry {
         self.register(Arc::new(tool));
     }
 
-    /// Add `schedule_task` ([`crate::schedule`]). Typed to that one tool
-    /// for the same reason as [`Self::add_ask_user`]: only the TUI calls
-    /// it, on its main agent's registries (default and orchestrator),
-    /// because only the TUI has an idle loop to fire a scheduled task
-    /// from. Workers, children and print mode never get it.
-    pub(crate) fn add_schedule_task(&mut self, tool: crate::schedule::ScheduleTaskTool) {
-        self.register(Arc::new(tool));
+    /// The interactive TUI agent's job tools: no `job_wait` (it would hold
+    /// the user's turn; the completion notice starts a new one), and a
+    /// `job_start` that says so. Only the TUI calls it; workers and print
+    /// mode end with their turn and must keep `job_wait`.
+    pub(crate) fn make_jobs_interactive(&mut self) {
+        self.tools.remove("job_wait");
+        if self.tools.contains_key("job_start") {
+            self.register(Arc::new(job::JobStartTool::interactive(
+                job::JobManager::shared(),
+            )));
+        }
     }
 
     /// Build the standard registry, then — if `allow` is non-empty —

@@ -1272,12 +1272,12 @@ fn expand_tabs_replaces_all_tabs_with_four_spaces() {
 }
 
 /// What the TUI's orchestrator registry holds: the closed
-/// `ToolRegistry::orchestrator()` list plus the TUI-only `ask_user`
-/// and `schedule_task`.
+/// `ToolRegistry::orchestrator()` list plus the TUI-only `ask_user`,
+/// without `job_wait`.
 fn interactive_orchestrator_names() -> Vec<String> {
     let mut n = crate::tool::ToolRegistry::orchestrator().names();
     n.push("ask_user".into());
-    n.push(crate::schedule::TOOL_NAME.into());
+    n.retain(|t| t != "job_wait");
     n.sort();
     n
 }
@@ -8481,7 +8481,11 @@ fn tui_registry_keeps_control_tools_when_no_allowlist() {
     let built = tui_registry(&[], None).expect("empty allowlist is always valid");
     assert_eq!(
         built.names(),
-        crate::tool::ToolRegistry::standard_with_control().names(),
+        {
+            let mut n = crate::tool::ToolRegistry::standard_with_control().names();
+            n.retain(|t| t != "job_wait");
+            n
+        },
         "rebuild must match what startup installs"
     );
     for t in ["list_agents", "stop_agent", "send_message"] {
@@ -10146,114 +10150,98 @@ fn watchdog_row_dock_height_matches_the_draw() {
     assert!(rows.iter().any(|r| r.starts_with("> ")), "{rows:#?}");
 }
 
-// ── schedule_task / /schedule ───────────────────────────────────
+// ── background jobs in the interactive agent ────────────────────
 
-/// `schedule_task` is on the interactive main agent (default and
-/// orchestrator registries) and nowhere else: not the generic sets that
-/// print mode, workers and children are built from, not under a
-/// `--tools` allowlist.
+/// Every interactive list (default, orchestrator, toggled back, rebuilt
+/// for `/new` and resume) has `job_start` and neither `job_wait` nor the
+/// removed `schedule_task`; workers and `-p` keep `job_wait`.
 #[test]
-fn schedule_task_is_only_on_the_interactive_main_agent() {
-    let name = crate::schedule::TOOL_NAME;
+fn interactive_agents_have_no_job_wait() {
     let app = mkapp();
-    assert!(
-        rebuild_registry(&app).get(name).is_some(),
-        "TUI default registry"
-    );
-    assert!(
-        interactive_orchestrator_registry(&app).get(name).is_some(),
-        "TUI orchestrator registry"
-    );
-    for (what, r) in [
-        (
-            "standard (workers, children)",
-            crate::tool::ToolRegistry::standard(),
-        ),
-        (
-            "standard_with_control (-p)",
-            crate::tool::ToolRegistry::standard_with_control(),
-        ),
-        (
-            "orchestrator() closed list",
-            crate::tool::ToolRegistry::orchestrator(),
-        ),
-    ] {
-        assert!(r.get(name).is_none(), "{what} must not have {name}");
-    }
-    assert!(crate::tool::ToolRegistry::standard_with_allowlist(&[name.to_string()]).is_err());
     let mut narrowed = mkapp();
-    narrowed.tools_allow = vec!["read".into()];
-    assert!(
-        rebuild_registry(&narrowed).get(name).is_none(),
-        "an allowlist names exactly its tools"
-    );
-    // The tool and the TUI share one schedule.
+    narrowed.tools_allow = vec!["job_start".into(), "job_wait".into()];
+    for r in [
+        rebuild_registry(&app),
+        rebuild_registry(&narrowed),
+        interactive_orchestrator_registry(&app),
+    ] {
+        assert!(r.get("job_wait").is_none());
+        assert!(r.get("schedule_task").is_none());
+        let start = r.get("job_start").expect("job_start").spec();
+        assert!(!start.description.contains("job_wait"));
+    }
+    let mut app = mkapp();
     let dir = tmp_dir();
-    let mut agent = agent_with_id(&dir, "sess-sched-reg", HooksConfig::default());
+    let mut agent = agent_with_id(&dir, "sess-jobs-reg", HooksConfig::default());
     agent.registry = rebuild_registry(&app);
-    let tool = agent.registry.get(name).unwrap();
-    let rt = tokio::runtime::Runtime::new().unwrap();
-    let ctx = crate::tool::ToolContext {
-        cwd: std::path::PathBuf::from("/tmp"),
-    };
-    let out = rt
-        .block_on(tool.execute(
-            serde_json::json!({"delay_seconds": 60, "task": "check CI"}),
-            &ctx,
-        ))
-        .unwrap();
-    assert!(out.content.contains("\"id\":1"), "{}", out.content);
-    assert_eq!(app.schedule.len(), 1);
+    for on in [true, false] {
+        apply_orchestrator_mode(&mut app, &mut agent, on);
+        assert!(agent.context.tools.iter().all(|t| t.name != "job_wait"));
+        assert!(agent.context.tools.iter().any(|t| t.name == "job_start"));
+        let system = agent.context.system.clone().unwrap_or_default();
+        assert!(!system.contains("job_wait"), "{system}");
+        assert!(system.contains("saying in on_done"), "{system}");
+    }
+    for r in [
+        crate::tool::ToolRegistry::standard(),
+        crate::tool::ToolRegistry::standard_with_control(),
+        crate::tool::ToolRegistry::orchestrator(),
+    ] {
+        assert!(r.get("job_wait").is_some());
+        assert!(r.get("schedule_task").is_none());
+    }
 }
 
+/// A job notice in the outbox starts a turn at idle, even while the
+/// editor holds a draft.
 #[test]
-fn due_scheduled_task_fires_once_soonest_first_and_waits_for_typing() {
-    let mut app = mkapp();
-    let t0 = std::time::Instant::now();
-    let s = |secs| std::time::Duration::from_secs(secs);
-    app.schedule.add(s(600), "later one", None, t0).unwrap();
-    app.schedule
-        .add(s(240), "check the deploy", Some("rollout".into()), t0)
-        .unwrap();
-    assert_eq!(
-        take_due_scheduled(&mut app, t0 + s(239)),
+fn job_notice_opens_a_turn_when_idle() {
+    let reg = crate::agent_registry::AgentRegistry::new(&crate::config::AgentConfig::default());
+    let notice = "[job j-1a2b exited 0 after 3s · 2 B output · use job_output to read]";
+    reg.push_entry(notice.into());
+    let next = pick_follow_up_with_registry_held(
         None,
-        "not due yet"
-    );
-    assert!(!app.schedule_turn);
-    // Due, but the user is writing: held, nothing taken.
-    seed_input(&mut app, "half a thought");
-    assert_eq!(take_due_scheduled(&mut app, t0 + s(700)), None);
-    assert_eq!(app.schedule.len(), 2);
-    app.input.clear();
-    app.last_edit_key_at = Some(t0 + s(699));
-    assert_eq!(
-        take_due_scheduled(&mut app, t0 + s(700)),
-        None,
-        "a key 1 s ago still holds"
-    );
-    // Quiet editor: one per tick, soonest due first.
-    let first = take_due_scheduled(&mut app, t0 + s(705)).expect("fires");
-    assert!(
-        first.starts_with("[Scheduled task #2, set 11m ago] check the deploy"),
-        "{first}"
-    );
-    assert!(app.schedule_turn);
-    assert!(
-        unattended_automation_turn(&app),
-        "runs unattended: ask_user hidden"
-    );
-    app.schedule_turn = false;
-    let second = take_due_scheduled(&mut app, t0 + s(705)).expect("then the next");
-    assert!(
-        second.starts_with("[Scheduled task #1, set 11m ago] later one"),
-        "{second}"
-    );
-    assert_eq!(
-        take_due_scheduled(&mut app, t0 + s(9999)),
-        None,
-        "each fires once"
-    );
+        &mut std::collections::VecDeque::new(),
+        &mut std::collections::VecDeque::new(),
+        Some(&reg),
+        &crate::steer_ledger::SteerLedger::default(),
+        &mut crate::watch::PendingNotices::default(),
+        true,
+    )
+    .expect("a turn");
+    match next.into_action() {
+        KeyAction::StartTurn(text) => assert_eq!(text, notice),
+        other => panic!("{other:?}"),
+    }
+}
+
+/// Sessions written while `schedule_task` existed still load: its tool
+/// call and fired message replay, and `quit_state.tasks` is ignored.
+#[test]
+fn old_session_with_schedule_task_still_loads() {
+    let home = crate::TempNanopiHome::new();
+    let path = home.path().join("old.jsonl");
+    std::fs::write(
+        &path,
+        concat!(
+            r#"{"type":"session","version":2,"id":"x","timestamp":"t","cwd":"/","model":"m","base_url":"u"}"#,
+            "\n",
+            r#"{"type":"message","id":"1","timestamp":"t","role":"user","content":"[Scheduled task #1, set 4m ago] check CI"}"#,
+            "\n",
+            r#"{"type":"tool_call","timestamp":"t","id":"c1","tool_name":"schedule_task","arguments":{"delay_seconds":60,"task":"check CI"}}"#,
+            "\n",
+            r#"{"type":"tool_result","timestamp":"t","id":"c1","tool_call_id":"c1","content":"{\"id\":1}","is_error":false}"#,
+            "\n",
+            r#"{"type":"quit_state","mode":"keep","tasks":[{"id":1,"text":"check CI","due_unix":1}],"jobs_stopped":0}"#,
+            "\n",
+        ),
+    )
+    .unwrap();
+    let (_, entries) = session::read_session(&path).unwrap();
+    assert_eq!(entries.len(), 4, "{entries:?}");
+    let agent = Agent::load_session(&path, home.path()).unwrap();
+    let replayed = format!("{:?}", agent.context.messages);
+    assert!(replayed.contains("schedule_task"), "{replayed}");
 }
 
 #[test]
@@ -10285,98 +10273,6 @@ fn due_loop_iteration_waits_while_the_user_types() {
     }
     assert!(app.loop_turn);
     assert_eq!(app.loop_state.as_ref().unwrap().iterations, 1);
-}
-
-#[test]
-fn schedule_command_lists_cancels_and_completes() {
-    use crate::schedule::{CancelTarget, ScheduleCmd};
-    let cases: Vec<(&str, KeyAction)> = vec![
-        ("/schedule", KeyAction::Schedule(ScheduleCmd::List)),
-        (
-            "/schedule cancel 2",
-            KeyAction::Schedule(ScheduleCmd::Cancel(CancelTarget::Id(2))),
-        ),
-        (
-            "/schedule cancel all",
-            KeyAction::Schedule(ScheduleCmd::Cancel(CancelTarget::All)),
-        ),
-    ];
-    for (typed, want) in cases {
-        let mut app = mkapp();
-        seed_input(&mut app, typed);
-        let got = interpret_key(&mut app, KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
-        assert_eq!(format!("{got:?}"), format!("{want:?}"), "{typed}");
-    }
-    let mut app = mkapp();
-    seed_input(&mut app, "/schedule cancel x");
-    let got = interpret_key(&mut app, KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
-    assert!(matches!(got, KeyAction::GoalLoopUsage(_)), "{got:?}");
-    assert!(crate::command::RESERVED_COMMAND_NAMES.contains(&"schedule"));
-    // Tab completion of the subcommands.
-    let (prefix, items) = argument_candidates("/schedule c", None, "").expect("completes");
-    assert_eq!(prefix, "/schedule ");
-    assert_eq!(
-        items.iter().map(|i| i.label.as_str()).collect::<Vec<_>>(),
-        ["cancel"]
-    );
-    let (_, items) = argument_candidates("/schedule ", None, "").unwrap();
-    assert_eq!(items.len(), 2);
-
-    let app = mkapp();
-    let now = std::time::Instant::now();
-    let s = |secs| std::time::Duration::from_secs(secs);
-    assert_eq!(
-        schedule_cmd_lines(&app, ScheduleCmd::List, now)[0],
-        "No scheduled tasks."
-    );
-    app.schedule.add(s(600), "a", None, now).unwrap();
-    app.schedule.add(s(220), "b", None, now).unwrap();
-    app.schedule.add(s(900), "c", None, now).unwrap();
-    let lines = schedule_cmd_lines(&app, ScheduleCmd::List, now);
-    assert_eq!(
-        lines[1..3],
-        [
-            "  #2 in 3m40s · b".to_string(),
-            "  #1 in 10m00s · a".to_string()
-        ]
-    );
-    assert_eq!(
-        schedule_cmd_lines(&app, ScheduleCmd::Cancel(CancelTarget::Id(2)), now),
-        ["⏲ cancelled #2: b"]
-    );
-    assert!(
-        schedule_cmd_lines(&app, ScheduleCmd::Cancel(CancelTarget::Id(2)), now)[0]
-            .contains("No scheduled task #2")
-    );
-    assert_eq!(
-        schedule_cmd_lines(&app, ScheduleCmd::Cancel(CancelTarget::All), now),
-        ["⏲ cancelled 2 scheduled task(s)"]
-    );
-    assert!(app.schedule.is_empty());
-}
-
-#[test]
-fn footer_counts_down_to_the_next_scheduled_task() {
-    let mut app = mkapp();
-    let now = std::time::Instant::now();
-    let s = |secs| std::time::Duration::from_secs(secs);
-    assert!(goal_loop_segments(&app, now).is_empty());
-    app.schedule.add(s(220), "b", None, now).unwrap();
-    assert_eq!(goal_loop_segments(&app, now), ["⏲ #1 in 3m40s"]);
-    app.schedule.add(s(600), "a", None, now).unwrap();
-    app.schedule.add(s(900), "c", None, now).unwrap();
-    assert_eq!(goal_loop_segments(&app, now), ["⏲ #1 in 3m40s +2"]);
-    app.loop_state = Some(crate::loops::LoopState::new(
-        None,
-        crate::loops::Pace::SelfPaced,
-        now,
-    ));
-    let segs = goal_loop_segments(&app, now);
-    assert_eq!(
-        segs.last().map(String::as_str),
-        Some("⏲ #1 in 3m40s +2"),
-        "{segs:?}"
-    );
 }
 
 // ── Tips in the thinking strip (docs/tips-strip-design.md §8.6) ─────
@@ -11667,7 +11563,7 @@ fn a_watch_turn_hides_ask_user() {
     assert!(unattended_automation_turn(&app));
     set_ask_user_schema_visible(&mut agent, !unattended_automation_turn(&app));
     assert!(!has(&agent));
-    // Turn over (event_loop clears it next to schedule_turn).
+    // Turn over (event_loop clears it).
     app.watch_turn = false;
     set_ask_user_schema_visible(&mut agent, !unattended_automation_turn(&app));
     assert!(has(&agent));

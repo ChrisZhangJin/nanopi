@@ -537,10 +537,6 @@ pub(in crate::mode::tui) fn dispatch_slash(cmd: SlashCmd, arg: String) -> KeyAct
             Ok(cmd) => KeyAction::Loop(cmd),
             Err(msg) => KeyAction::GoalLoopUsage(format!("{msg}\n{}", crate::loops::USAGE)),
         },
-        SlashCmd::Schedule => match crate::schedule::parse_args(&arg) {
-            Ok(cmd) => KeyAction::Schedule(cmd),
-            Err(msg) => KeyAction::GoalLoopUsage(format!("{msg}\n{}", crate::schedule::USAGE)),
-        },
     }
 }
 
@@ -595,17 +591,17 @@ pub(in crate::mode::tui) fn apply_orchestrator_mode(app: &mut App, agent: &mut A
 /// The TUI orchestrator's registry: the closed
 /// [`ToolRegistry::orchestrator`] list plus `ask_user`, which only an
 /// interactive main agent can have (someone is there to answer), and
-/// `schedule_task`, which only the TUI's idle loop can fire.
+/// without `job_wait` ([`ToolRegistry::make_jobs_interactive`]).
 pub(in crate::mode::tui) fn interactive_orchestrator_registry(app: &App) -> ToolRegistry {
     let mut r = crate::tool::ToolRegistry::orchestrator();
     r.add_ask_user(app.ask_user_tool.clone());
-    r.add_schedule_task(app.schedule.tool());
+    r.make_jobs_interactive();
     r
 }
 
 /// Whether the turn about to start is driven by unattended automation:
-/// a live (not paused) `/goal`, a `/loop` iteration, or a due
-/// `schedule_task` firing, or a watch notice. A paused goal
+/// a live (not paused) `/goal`, a `/loop` iteration, or a watch
+/// notice. A paused goal
 /// waits for the user, and a plain chat turn between loop iterations
 /// has the user at the keyboard, so both keep `ask_user`.
 ///
@@ -617,7 +613,6 @@ pub(in crate::mode::tui) fn interactive_orchestrator_registry(app: &App) -> Tool
 pub(in crate::mode::tui) fn unattended_automation_turn(app: &App) -> bool {
     app.goal.as_ref().is_some_and(|g| g.paused.is_none())
         || (app.loop_turn && app.loop_state.is_some())
-        || app.schedule_turn
         || app.watch_turn
 }
 

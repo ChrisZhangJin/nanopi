@@ -412,27 +412,3 @@ pub(in crate::mode::tui) fn handle_goal_cmd(
         }
     }
 }
-
-/// Run a `/schedule` command; the lines to print. Pure so it can be tested.
-pub(in crate::mode::tui) fn schedule_cmd_lines(
-    app: &App,
-    cmd: crate::schedule::ScheduleCmd,
-    now: std::time::Instant,
-) -> Vec<String> {
-    use crate::schedule::{CancelTarget, ScheduleCmd};
-    match cmd {
-        ScheduleCmd::List => crate::schedule::status_lines(&app.schedule.pending(), now),
-        ScheduleCmd::Cancel(CancelTarget::All) => match app.schedule.cancel_all() {
-            0 => vec!["No scheduled tasks.".into()],
-            n => vec![format!("⏲ cancelled {n} scheduled task(s)")],
-        },
-        ScheduleCmd::Cancel(CancelTarget::Id(id)) => match app.schedule.cancel(id) {
-            Some(t) => vec![format!(
-                "⏲ cancelled #{}: {}",
-                t.id,
-                t.task.split_whitespace().collect::<Vec<_>>().join(" ")
-            )],
-            None => vec![format!("No scheduled task #{id} (see /schedule)")],
-        },
-    }
-}

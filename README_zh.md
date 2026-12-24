@@ -218,14 +218,9 @@ nanopi -p "/goal 修好 auth 模块的测试"
 
 完整说明见 [docs/environment.md](docs/environment.md)（英文）。
 
-## 稍后执行（`/schedule`）
+## 稍后执行
 
-模型需要"过一会儿再看"（部署、CI、限流后重试）时，用 `schedule_task` 工具（`delay_seconds` 60 秒–24 小时、`task`、可选 `reason`）登记一个一次性任务并立即结束回合，不再用 `sleep` 加 `job_wait` 在回合里干等、占住前端。任务到期且会话空闲时，以 `[Scheduled task #2, set 4m ago] <task>` 的用户消息触发一次，按无人值守回合处理（同 `/loop`）；多个到期按先后每次一个，输入框有草稿或 3 秒内有按键时暂缓（`/loop` 到期同样暂缓）。每个会话最多 5 个待执行，只存内存，会话结束（`/new`、`/resume`、fork、退出）即作废。状态行显示最近一个的倒计时（`⏲ #2 in 3m40s`，多个加 `+N`）。只有交互式 TUI 主 agent 有这个工具，worker 和 `-p` 没有。
-
-| 输入 | 作用 |
-|---|---|
-| `/schedule` | 列出待执行任务：id、剩余时间、任务 |
-| `/schedule cancel <id>` / `/schedule cancel all` | 取消一个 / 全部 |
+不需要单独的命令：模型用 `job_start` 带 `on_done` 启动后台 job 后结束回合，job 结束时的完成通知会开启新一轮（见“后台 job”）。定时就是一个 `sleep 600` 或 `sleep 600 && <检查命令>` 的 job；超过默认 3600 秒超时的延迟需要设置 `timeout_secs`（最多 86400）。job 只在 nanopi 进程存活期间有效。
 
 ## 输入框里的长粘贴与图片
 
@@ -680,11 +675,13 @@ journal 达到大小上限时 ETA 显示未知；面板已知 worker 结束、�
 `/agents list` 简洁列出本次运行的全部 agent，分为进行中（含排队）和已结束两组；
 已知代号下方附有中文人物简传。详见 [docs/agents.md](docs/agents.md)。
 
-**后台 job。** 编排者用 `job_start` 启动的命令会显示在状态条右侧：`⚙ N jobs`，
+**后台 job。** 模型用 `job_start` 启动的命令会显示在状态条右侧：`⚙ N jobs`，
 job 结束时高亮几秒，失败显示红色，红色 `!` 会一直保留到 `/jobs clean`。
 `/jobs` 列出所有 job，`/jobs <id>` 显示输出最后 40 行，`/jobs cancel <id|all>`
 取消（streaming 时先确认），`/jobs clean` 隐藏已结束的 job。命令标签只保存在内存里，
 经过脱敏并截断到 60 字符，不写盘，也不会给模型看。
+
+`job_start` 可带 `on_done`（最多 4000 字符），说明 job 结束后该做什么。成功、失败、超时、取消都只发一条通知，含退出状态、`on_done` 和输出末尾（最多 20 行 / 2 KB，逐行引用）；会话空闲时该通知开启新一轮。交互式 agent 没有 `job_wait`；worker 和 `-p` 随回合结束而退出，仍保留它。`/goal` 生效时，带 `on_done` 的 job 未结束前暂不评估目标。
 
 **worker 逐步交付。** 每次派发都带 `goals`（各自的验收标准）和 1–12 步的计划，每步归属一个
 目标。worker 完成一步就调用 `step_done({step, summary, files?, checks?})`，nanopi 把它写成归档里的

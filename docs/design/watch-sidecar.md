@@ -29,12 +29,12 @@
 | 调用者义务 | `pick_follow_up*` 会**消费**所有来源，返回值必须真正走到 `KeyAction::StartTurn`；只有两个调用点，不要加第三个 | `follow_up.rs:28-38`；调用点 `event_loop.rs:268`（空闲 tick）、`event_loop.rs:613`（turn 结束） |
 | 打字门 | `hold_unsolicited`：输入框非空，或最近一次编辑键距今 < `TYPING_QUIET`（3s） | `follow_up.rs:64`、`79-84`；`last_edit_key_at` 在 `keymap.rs:995` 写入 |
 | 门只挡谁 | `hold=true` 只跳过 plugin overflow；**agent report 不受门限制**（ISSUE #2） | `follow_up.rs:71-78`、`168-174` |
-| 其他软件发起源同样走这道门 | `/loop` 迭代、scheduled task、goal 的部分入口 | `goal/drive.rs:657-665`（`take_due_scheduled`）、`drive.rs:685`（`poll_loop`） |
+| 其他软件发起源同样走这道门 | `/loop` 迭代、goal 的部分入口 | `drive.rs:685`（`poll_loop`） |
 | 空闲 tick 的前置条件 | 非 modal/compacting；`status != Streaming && turn_task.is_none()` 才 pick；Streaming 时只把 agent report 以 `SteerMessage::FollowUp` 送入运行中的 turn | `event_loop.rs:256-284` |
 | 被门挡住的提示 | dock 显示「N plugin message(s) waiting · send or clear input to deliver」，只统计 plugin overflow | `follow_up.rs:90-97`、`event_loop.rs:262-267`、`draw/menus.rs:196` |
 | turn 如何开始 | `QueuedTurn::Other(text)` → `KeyAction::StartTurn(text)`；`render_prompt_echo` 画一张灰色 user 卡片；`plugin_send::reset_turn()` 与 `install(Sink)` 在同一边界执行 | `tui.rs:2092-2110`；`actions/handle.rs:970`、`1031-1040` |
 | 会话如何记录 | `run_turn` 把文本原样写成 `SessionEntry::Message { role: "user" }`，**没有来源字段** | `agent/loop_/turn.rs:265-270`；`session.rs:79` |
-| 无人值守标记 | `unattended_automation_turn`：goal 在跑、loop 迭代、`schedule_turn` 时隐藏 `ask_user` | `commands/dispatch.rs:614-618`；`handle.rs:991-993` |
+| 无人值守标记 | `unattended_automation_turn`：goal 在跑、loop 迭代、watch turn 时隐藏 `ask_user` | `commands/dispatch.rs:614-618`；`handle.rs:991-993` |
 
 ### 2.2 `plugin_send` 在没有 `wasm` feature 时是否可用
 
@@ -70,7 +70,6 @@
 | `JobManager` | 面向模型的后台命令：每 agent ≤4、每会话 ≤16；进程组 `process_group(0)`；SIGTERM→3s→SIGKILL；输出落 0600 文件；`/jobs` 表带脱敏 label | `tool/job.rs:1-40`、`114-115`、`675-691`、`427-440` |
 | 进程组杀 | `GroupKill`：仅在 leader 未被 reap 时发信号 | `tool/bash.rs:718-760` |
 | hook 子进程 | `tokio::process::Command` + `kill_on_drop(true)` + `timeout` | `agent/hook.rs:559-606` |
-| `schedule_task` | 进程内存、只在交互 TUI、`MAX_PENDING=5`；到点经 `take_due_scheduled` 起一个无人值守 turn，并打印一行 dim 提示 | `schedule.rs:1-30`、`36`；`goal/drive.rs:631-633`、`657-665` |
 | `/loop` | 只在空闲触发，每会话一个，`MIN_INTERVAL=60s`，7 天过期 | `loops.rs:1-21`、`34-36`；`goal/drive.rs:640-700` |
 | 后台 worker | 是 print 模式恢复同一会话，只跑 goal/loop；没有 TUI 事件循环 | `background.rs:1-22`、`579` |
 | `-p` | 无 steer 通道、不装 sink | `plugin_send.rs:83-89` |
@@ -187,7 +186,7 @@ P1 只在 **turn 边界**投递：空闲 tick（`event_loop.rs:268`）和 turn �
 
 - turn 以 `QueuedTurn::Other(text)` 起，`render_prompt_echo` 画成普通灰色用户卡片（`handle.rs:970`）。文本是 `[watch workbench] Workbench has 2 new work item(s); run \`wb next\`.`，**不是** agent report，不会走折叠预览（`cards.rs:181-185` 只认 `[agent aN finished: …]`、`[chain …]`、`[batch …]`）。
 - 会话 JSONL 里就是这一行 user 消息（`turn.rs:265-270`），`/resume`、`/fork`、`/export` 都看得到。
-- 起 turn 前 `dim_line` 一行 `◉ watch workbench: 2 new`（仿 `drive.rs:631-633` 的 `⏲ running a scheduled task`），让用户知道这不是自己输入的。
+- 起 turn 前 `dim_line` 一行 `◉ watch workbench: 2 new`（dim 提示行），让用户知道这不是自己输入的。
 - 无人值守标记：**已决定标为无人值守，隐藏 `ask_user`**（§11 Q5，0.19.3 已实现；原 P1 草案是不标）。
 
 ### 6.4 通知合并与限额
@@ -264,12 +263,11 @@ on_new = "chat-ack-bot"      # 仅允许 ~/.nanopi/watch/ 下的可执行文件�
 |------|------|
 | `/loop` | 互不依赖。两者都只在空闲时开 turn：空闲 tick 先 `pick_follow_up_held`（`event_loop.rs:268`），之后才 `poll_goal_and_loop`（`event_loop.rs:337`）；watch turn 一旦开始，`status==Streaming`，loop 本 tick 就让位，下一个空闲 tick 再触发，且仍受同一个 `hold_unsolicited`（`drive.rs:685`）。watch 不是 loop 的迭代，不改 `app.loop_turn` |
 | `/goal` | watch 的 turn 与 plugin/agent report 的 turn 一样，会被 goal 评估看作一个 turn（turn 结束后的 `after_goal_turn`，`event_loop.rs` 约 600-640）。可能干扰 goal 判定：**未做针对性核实**，见 §11 Q4 |
-| `schedule_task` | 同类（进程内、仅 TUI、受打字门），但不共享队列 |
 | `-p` | **不适用**：没有 steer 通道也没有 sink（`plugin_send.rs:83-89`），一次性运行也没有「长期轮询」的语义。`-p` 不启动 sidecar，`--worker` 同理 |
 | 后台 worker（`/background`） | **v1 不支持**：worker 是 print 模式循环（`background.rs:1-22`），无 TUI 事件循环、无注入点。`/background` 时 TUI 退出，watch 随之结束（`effort_background.rs:404`）。若要让 worker 也能被唤醒，需要在 `run_worker` 里加一个轮询点，且 worker 不能 `ask_user`，作为 P3 单独设计 |
 | orchestrator 模式 | 通知是普通 user 文本，不依赖工具表，可用；orchestrator 的工具表封闭（`tool/mod.rs:773-798`）但含 `bash`，能执行 `wb next`。需要注意：通知里写的工具名必须是该模式可用的。`/reload` 路径的 orchestrator 特殊处理（`follow_up.rs:529-551`）与 watch 无关 |
 | idle compaction | 待投递的 watch 通知**必须**计入 `queues_empty`（`event_loop.rs:300`），否则压缩可能和通知抢时机；通知投递后 turn 在跑，`idle=false` 会重置 `last_activity`（`event_loop.rs:298-302`） |
-| Esc / 退出 | Esc 不管 watch；退出时 task 被 drop。watch **不计入** `live_work`（`quit.rs:64-76`，统计未结束的 agent、待执行的 scheduled task、未结束的 job），退出不弹确认 |
+| Esc / 退出 | Esc 不管 watch；退出时 task 被 drop。watch **不计入** `live_work`（`quit.rs:64-76`，统计未结束的 agent、未结束的 job），退出不弹确认 |
 | `/new`、`/resume`、`/fork` | 清空去重（§5.2 第 5 条）；这些入口在 `actions/session.rs:30`、`231`。watch 配置本身不重读（`/reload` 是否重读见 §10 P2） |
 | 多会话 | §5.3 |
 
@@ -317,7 +315,7 @@ Tier 2 脚本动作（§7.2）；后台 worker 支持；turn 中途 steer 投递
 2. **契约形状 — 已解决（2026-12-20）**：`wb inbox --watch` 原生输出本契约的 `{"count":N,"keys":["id",...]}`（`wb:9-10`、`workbench.py:268-279`），不需要 `jq`、`count_path`/`keys_path` 或 `--summary`。证据：README「nanopi watch sidecar」（`README.md:68-84`）直接给出 `command = "WB_TOKEN=$WB_WATCH_TOKEN wb inbox --watch"`，与 §3.1 示例一致。
 3. **「永不 ack」如何强制 — 已解决（2026-12-20）**：workbench 已有 watch token。`POST /runs` 返回 `watch_tokens`（`workbench.py:226`），`WATCH_SCOPES = {"read_inbox_summary"}`（`workbench.py:22`），`_auth` 对 kind=watch 的 token 在非 `watch_ok` 端点一律 403（`workbench.py:100-110`），`inbox_summary` 本身只读。由服务端 token scope 强制，不再依赖命令作者的约定（§4 第 9 点）。
 4. **goal 期间是否允许 watch 开 turn**：与 plugin/agent report 一致即可，还是在 goal live 时只通知不开 turn？
-5. **无人值守标记 — 已决定（0.19.3 已实现）：隐藏 `ask_user`**。watch 触发的 turn 计入 `unattended_automation_turn`（`app.watch_turn`，`commands/dispatch.rs:618-623`），与 scheduled task 一致。原问题：watch 触发的 turn 是否隐藏 `ask_user`（像 scheduled task，`dispatch.rs:614-618`）？默认「否」，因为用户可能在场，且 `ask_user` 只是挂起；但用户不在场时 turn 会一直挂着。
+5. **无人值守标记 — 已决定（0.19.3 已实现）：隐藏 `ask_user`**。watch 触发的 turn 计入 `unattended_automation_turn`（`app.watch_turn`，`commands/dispatch.rs:618-623`）。原问题：watch 触发的 turn 是否隐藏 `ask_user`？默认「否」，因为用户可能在场，且 `ask_user` 只是挂起；但用户不在场时 turn 会一直挂着。
 6. **投递前复核**：通知排队期间 key 可能已被 ack。是否在投递前同步再跑一次命令（多一次进程，少一个空 turn）？
 7. **上限数值 — 已决定（0.19.3 已实现）：按小时滚动窗口，每 watch 默认 20/h，全局 60/h**（`max_notices_per_hour`，`GLOBAL_MAX_PER_HOUR = 60`，`src/watch.rs`）；`cooldown=60s` 不变。原问题：`cooldown=60s`、`max_notices=20`、全局 60 是否合适？20 沿用了 plugin 的数，但 watch 的「正常使用」可能一天几十次，是否改为按小时滚动窗口（与 `plugin_send.rs:71-76` 的取舍相反）？
 8. **项目层 hooks 未受信任门限制**（§2.3 的顺带发现）是否要单独开 issue？watch 不跟随这个行为。
@@ -331,7 +329,7 @@ Tier 2 脚本动作（§7.2）；后台 worker 支持；turn 中途 steer 投递
 以下是评审发现的缺口，作为**建议**记录；其中 Q5（建议 2）与 Q7（建议 4）已在 0.19.3 采纳并实现，其余仍是建议。
 
 1. **退出清理（建议：P1 必做）**。watch task 由 `tokio::spawn` 起，TUI 退出时不会被 drop；`process::exit` 路径什么都不 drop，`kill_on_drop` 永远不会执行。且命令以 `process_group(0)` 起在自己的进程组里（`job.rs:691`），可能比 nanopi 活得久。建议：所有退出路径显式 abort 每个 watch task 并杀其进程组（复用 `GroupKill`）。注意 `b9c01cc` 之后 quit 默认保留 worker agent；watch **不得**继承该行为。
-2. **Q5：建议在 watch 触发的 turn 里隐藏 `ask_user`**，与 scheduled task 同样处理（`unattended_automation_turn`，`commands/dispatch.rs:614-618`）。否则无人值守的 turn 会一直挂在提问上。Q5 已决定并实现（0.19.3）。
+2. **Q5：建议在 watch 触发的 turn 里隐藏 `ask_user`**（`unattended_automation_turn`，`commands/dispatch.rs:614-618`）。否则无人值守的 turn 会一直挂在提问上。Q5 已决定并实现（0.19.3）。
 3. **从未处理的通知不会被重复提醒**（§5.2 第 6 条）。建议把 `renotify` 提前进 P1，或至少在状态行显示「已通知但仍 pending」的数量。
 4. **`max_notices = 20` 每会话对一轮 workbench run 太小**：每个 E→V→runner 步骤都是新 item。建议改为按小时滚动窗口（Q7）。
 5. **`keys` 被 summary 截断到 1000**（`workbench.py` `inbox_summary` 返回 `ids[:1000]`），超出的 id 看起来像先消失又出现。当前规模无害；已在 §3.2 契约表记录该行为。

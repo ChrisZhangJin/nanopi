@@ -178,10 +178,6 @@ pub(in crate::mode::tui) fn goal_loop_segments(app: &App, now: std::time::Instan
             None => format!("⟳ loop {pace} · running"),
         });
     }
-    out.extend(crate::schedule::footer_segment(
-        &app.schedule.pending(),
-        now,
-    ));
     out
 }
 

@@ -60,9 +60,7 @@ pub fn build(cwd: &Path, tool_names: &[String]) -> String {
                 .to_string(),
         );
     }
-    // Only the interactive TUI main agent has `schedule_task`.
-    if tool_names.iter().any(|n| n == crate::schedule::TOOL_NAME) {
-        guidelines.push(SCHEDULE_TASK_GUIDELINE.to_string());
+    if has_interactive_jobs(tool_names) {
         guidelines.push(LONG_JOB_GUIDELINE.to_string());
     }
     let guidelines_block = guidelines
@@ -116,15 +114,17 @@ Current working directory: {cwd_str}"
     )
 }
 
-/// When work has to wait (a deploy, CI, a rate limit): schedule it instead
-/// of holding the turn. Said only when `schedule_task` is registered.
-pub(crate) const SCHEDULE_TASK_GUIDELINE: &str = "When something has to be done later (check back on a deploy, CI or a rate limit, retry in a few minutes), call schedule_task with the delay and the task, then end your turn; the task comes back as a new message when it is due. Never wait in the turn with `sleep` (or job_start(\"sleep …\") plus job_wait) for that: it blocks the user.";
+/// The interactive main agent / orchestrator: it can start jobs and has no
+/// `job_wait` (only the TUI removes it). `agent` keeps a worker with a
+/// narrowed tool list, which dies with its turn, out.
+fn has_interactive_jobs(tool_names: &[String]) -> bool {
+    let has = |name: &str| tool_names.iter().any(|n| n == name);
+    has("agent") && has("job_start") && !has("job_wait")
+}
 
-/// Long commands in an interactive session: start in the background and
-/// end the turn; the job's completion notification opens a new turn.
-/// Said under the same condition as [`SCHEDULE_TASK_GUIDELINE`] (only the
-/// interactive main agent / orchestrator), never to workers or `-p`.
-pub(crate) const LONG_JOB_GUIDELINE: &str = "For a command expected to take more than 1–2 minutes (full test suite, release build, packaging), start it with job_start, tell the user it is running in the background and roughly how long it will take, then end your turn. The completion notification arrives on its own and starts a new turn: then read the result with job_output and continue the original plan. Do not hold the turn with a long job_wait. Short commands can still use job_wait or bash directly.";
+/// Long or later work in an interactive session: start a job with
+/// `on_done` and end the turn; the completion notice opens a new one.
+pub(crate) const LONG_JOB_GUIDELINE: &str = "Start long work (a full test suite, release build, packaging — more than 1–2 minutes) and later work (check back on a deploy, CI or a rate limit, retry in a few minutes) with job_start, saying in on_done what to do when it ends. Tell the user it is running in the background and roughly how long it will take, then end your turn. The completion notice arrives on its own and starts a new turn with that instruction and the end of the output (job_output reads the rest). A timer is a job such as `sleep 600` or `sleep 600 && <check>`; a delay over an hour also needs timeout_secs. Short commands run in bash directly. Never wait with `sleep` in bash.";
 
 /// Give fresh Economy workers focused verification guidance in their brief.
 pub(crate) fn with_worker_verification(
@@ -203,8 +203,8 @@ pub fn build_orchestrator(cwd: &Path, tool_names: &[String]) -> String {
     } else {
         tools_line
     };
-    let tools_line = if tool_names.iter().any(|n| n == crate::schedule::TOOL_NAME) {
-        format!("{tools_line}\n\nWaiting: {SCHEDULE_TASK_GUIDELINE}\n\nLong commands: {LONG_JOB_GUIDELINE}")
+    let tools_line = if has_interactive_jobs(tool_names) {
+        format!("{tools_line}\n\nLong or later work: {LONG_JOB_GUIDELINE}")
     } else {
         tools_line
     };

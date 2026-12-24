@@ -473,10 +473,6 @@ pub(super) fn argument_candidates_cached(
             ("run", "Poll a watch now (cooldown still applies): run <name>"),
         ]),
         "/base" => (SlashCmd::Base, &[("migrate", "Move the global data directory (asks for confirmation)")]),
-        "/schedule" => (SlashCmd::Schedule, &[
-            ("list", "List pending scheduled tasks"),
-            ("cancel", "Cancel a scheduled task: cancel <id|all>"),
-        ]),
         STATS_SLASH => (SlashCmd::Stats, &[
             ("tools", "Tool call durations per class: [--all] [filter]"),
             ("model-response", "Model response times across sessions: [filter]"),

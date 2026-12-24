@@ -27,7 +27,7 @@ pub(in crate::mode::tui) enum JobsCmd {
 
 /// Whether `/jobs` may run right now or must ask first. Only `cancel`
 /// ever asks, and only while a turn is streaming: the model may be about
-/// to `job_wait` on that job (design §5.6). Everything else is read-only
+/// to use that job (design §5.6). Everything else is read-only
 /// or harmless and runs at any time.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in crate::mode::tui) enum JobsGate {
