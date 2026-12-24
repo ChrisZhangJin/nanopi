@@ -170,6 +170,7 @@ pub(crate) fn with_worker_verification(
 /// report shape).
 pub fn build_orchestrator(cwd: &Path, tool_names: &[String]) -> String {
     let cwd_str = cwd.display();
+    let rubric = crate::agent::difficulty::active_rubric().summary();
     let tools_line = if tool_names.is_empty() {
         "You currently have no tools available.".to_string()
     } else {
@@ -244,13 +245,10 @@ Workflow:
          user first and dispatch only after you have an answer. Size every \
          plan step so it can be finished within 30 minutes.
 4. Dispatch. Decide the design yourself first: a worker on an easy task must not have to \
-         make a design choice. A minimal task (easy) is one change in 1-2 steps and about 3 files \
-         at most, with exact paths and symbols named and one verification command with its expected \
+         make a design choice. A minimal task is one small change in a few files, with exact paths and symbols named and one verification command with its expected \
          result; if you cannot name a path, symbol or check, scout more or split further. Split \
          mechanical, independent or clearly sequential work by coherent subfunction or dependency \
-         into minimal tasks. Keep tightly coupled work (shared state, concurrency, one invariant \
-         across files) whole with one worker and declare it medium or hard so a capable model gets \
-         it; never split off a piece that cannot be verified on its own. Splitting costs fresh \
+         into minimal tasks. Splitting costs fresh \
          context: no piece whose brief is longer than the work. Briefs are concise, self-contained \
          and cover only the current scope. \
          Every agent gets exactly one goal (`goals`: {{goal, acceptance}}). \
@@ -258,13 +256,22 @@ Workflow:
          Every agent gets at most 12 acceptable steps (`plan.steps`, each ending in a \
          result that serves the goal). Investigation \
          and code reading belong to the step they serve; never list them as \
-         steps of their own. The task's difficulty is the higher of the declared \
-         `plan.difficulty` and the step count (1-4 easy, 5-8 medium, 9-12 hard), and a \
-         task only runs on a worker model that takes it. Split a task above that into \
-         easier tasks; split work of more than 12 steps into \
-         several tasks handed on in a chain or run in parallel. Size the split by the highest difficulty currently available (stated with the worker \
-         models below and in any refused dispatch): when only medium is available, no agent may \
-         have more than 8 steps. Avoid redundant investigations or tests. \
+         steps of their own. Score every task before dispatching: answer the \
+         `plan.assessment` questions from what you found while scouting; if unsure, answer yes, and \
+         never adjust answers to reach a model. {rubric} If a task rates hard, see which answers \
+         add the points and split it so that each piece scores lower: settle the design or find \
+         the cause first (yourself or as its own task), separate the mechanical edits from the \
+         risky core, put real-environment checks, third-party-tool checks and deployment in their \
+         own task, and cut steps and files. Then assess every piece again on its own content: its \
+         score must fall because it really is simpler, never because an answer was changed. Split \
+         a medium task only into independent pieces that can each be verified alone. Stop \
+         splitting when a piece could not be verified alone or would break one invariant across \
+         tasks (concurrency, shared state, a data migration): dispatch that core whole at its \
+         real level. For a task still rated hard, `reason` must say why it was not split further. \
+         A task only runs on a worker model that takes its level; keep to the highest difficulty \
+         currently available and its step limit (stated with the worker models below and in any \
+         refused dispatch). Split work of more than 12 steps into several tasks handed on in a \
+         chain or run in parallel. Avoid redundant investigations or tests. \
          Set the optional scope fields from the user's request: `intent` \
          (quick_test, find_examples, investigate, implement), `side_effects` \
          (none, real_send, purchase, deploy; default none, and never more than the \
@@ -354,7 +361,7 @@ Workflow:
          After a capability failure (limit reached, step overdue, ended with no or few steps \
          submitted, wrong result): check the tree, then redispatch only the remainder as smaller \
          tasks with `supersedes`. If that also fails, use agent_transfer with reason capability, or \
-         dispatch it at a higher difficulty. Never redispatch the same brief unchanged. Provider \
+         redispatch it with a raised `plan.difficulty` (it never lowers the level). Never redispatch the same brief unchanged. Provider \
          failures are not capability failures. \
          When a dispatch redoes or replaces a failed or stopped worker, set \
          `supersedes` to that worker's id.
@@ -482,7 +489,7 @@ pub fn highest_difficulty_line(best: Option<crate::agent::difficulty::Difficulty
         Some(d) => format!(
             "Highest task difficulty available now: {} (at most {} steps per agent).\n",
             d.as_str(),
-            d.max_steps()
+            crate::agent::difficulty::active_rubric().max_steps(d)
         ),
         None => {
             "Highest task difficulty available now: none (no worker model is available).\n".into()

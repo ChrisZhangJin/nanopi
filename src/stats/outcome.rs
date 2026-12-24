@@ -1036,7 +1036,7 @@ pub fn format_outcome_stats(aggs: &[OutcomeAgg], filter: Option<&str>) -> Vec<St
     ));
     out.push(
         "Samples = scored dispatches recorded; averages are per dispatch. \
-         Difficulty: higher of declared and planned steps (easy 0–4, medium 5–8, hard 9+); unrated = not recorded."
+         Difficulty: as rated at dispatch from its assessment and step count; unrated = not recorded."
             .into(),
     );
     let mut cut: Vec<&str> = names

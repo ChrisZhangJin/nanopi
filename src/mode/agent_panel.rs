@@ -1518,6 +1518,41 @@ pub fn brief_lines(dir: &Path, worker_ended: bool) -> Vec<CardLine> {
                 Dim,
                 format!("  progress counts plan steps 1–{}", plan.steps.len()),
             ));
+            if let Some(a) = &plan.assessment {
+                let (level, computed) = (plan.difficulty(), a.result.difficulty);
+                let raised = if level > computed {
+                    format!(" (raised from {})", computed.as_str())
+                } else {
+                    String::new()
+                };
+                out.push(l(
+                    Section,
+                    format!(
+                        "  difficulty: {}{raised} · score {} (rubric v{})",
+                        level.as_str(),
+                        a.result.score,
+                        a.rubric
+                    ),
+                ));
+                let yes = a.yes_points();
+                let yes = if yes.is_empty() {
+                    "none".to_string()
+                } else {
+                    crate::agent::difficulty::points_label(&yes)
+                };
+                out.push(l(Dim, format!("    yes: {}", brief_line(&yes))));
+                out.push(l(
+                    Dim,
+                    format!(
+                        "    files changed: {} (+{}) · plan steps: {} (+{})",
+                        a.given.files_changed,
+                        a.result.files_points,
+                        plan.steps.len(),
+                        a.result.step_points
+                    ),
+                ));
+                out.push(l(Dim, format!("    reason: {}", brief_line(&a.reason))));
+            }
             // The current step: the first one not yet submitted.
             let current = (!worker_ended)
                 .then(|| (0..plan.steps.len()).find(|i| submitted & (1 << i) == 0))

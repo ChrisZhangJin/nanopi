@@ -21,7 +21,8 @@ fn with_contract(mut v: Value) -> Value {
                 || json!({"steps": [{"do": "do it", "how": "h", "verify": "v", "goal": 1}]}),
             );
             if let Some(plan) = o.get_mut("plan").and_then(Value::as_object_mut) {
-                plan.entry("difficulty").or_insert_with(|| json!("easy"));
+                plan.entry("assessment")
+                    .or_insert_with(|| crate::agent::difficulty::test_assessment(&[]));
             }
         }
     }
@@ -230,7 +231,7 @@ fn dispatch_plan_is_written_and_survives_continuation() {
     };
     let plan = crate::agent::brief::plan_from_value(&json!({
         "goals": [{"goal": "fix the bug", "acceptance": "tests pass"}],
-        "plan": {"difficulty": "easy", "steps": (["inspect", "fix", "test", "lint", "report"].map(|t| json!({"do": t, "how": "h", "verify": "v", "goal": 1}))),
+        "plan": {"assessment": crate::agent::difficulty::test_assessment(&[]), "steps": (["inspect", "fix", "test", "lint", "report"].map(|t| json!({"do": t, "how": "h", "verify": "v", "goal": 1}))),
                  "estimated_calls": {"min": 3, "max": 6}}
     }), "").unwrap();
     let p = prepare_routed_run(
@@ -296,7 +297,7 @@ fn dispatch_plan_is_written_and_survives_continuation() {
 fn contract(steps: usize) -> crate::agent::brief::DispatchPlan {
     crate::agent::brief::plan_from_value(&json!({
         "goals": [{"goal": "g", "acceptance": "a"}],
-        "plan": {"difficulty": "easy", "steps": (0..steps).map(|i| json!({"do": format!("s{i}"), "how": "h", "verify": "v", "goal": 1})).collect::<Vec<_>>()}
+        "plan": {"assessment": crate::agent::difficulty::test_assessment(&[]), "steps": (0..steps).map(|i| json!({"do": format!("s{i}"), "how": "h", "verify": "v", "goal": 1})).collect::<Vec<_>>()}
     }), "").unwrap()
 }
 
@@ -422,7 +423,7 @@ fn ensure_report_stitches_partial_steps_and_cap_still_applies() {
         let plan = crate::agent::brief::plan_from_value(
             &json!({
                 "goals": [{"goal": "g", "acceptance": "a"}],
-                "plan": {"difficulty": "easy", "steps": [{"do": "one", "how": "h", "verify": "v", "goal": 1}, {"do": "two", "how": "h", "verify": "v", "goal": 1}]}
+                "plan": {"assessment": crate::agent::difficulty::test_assessment(&[]), "steps": [{"do": "one", "how": "h", "verify": "v", "goal": 1}, {"do": "two", "how": "h", "verify": "v", "goal": 1}]}
             }),
             "",
         )
@@ -806,7 +807,7 @@ fn batch_item_fields_match_the_top_level_structure() {
 fn spec_stays_under_its_size_ceiling() {
     let spec = AgentTool::default().spec();
     let size = spec.description.len() + spec.parameters.to_string().len();
-    assert!(size <= 11_500, "agent spec is {size} bytes");
+    assert!(size <= 14_000, "agent spec is {size} bytes");
 }
 
 #[test]
@@ -869,7 +870,9 @@ fn ok_output(content: &str) -> ToolOutput {
 fn a_nested_mode_field_is_named_with_its_location() {
     let err = |args| select_mode(&args).unwrap_err();
     assert_eq!(
-        err(json!({"goals": [], "plan": {"difficulty": "easy", "steps": [], "task": "x"}})),
+        err(
+            json!({"goals": [], "plan": {"assessment": crate::agent::difficulty::test_assessment(&[]), "steps": [], "task": "x"}})
+        ),
         "`task` is inside `plan`; move it to the top level, next to `goals` and `plan`"
     );
     assert_eq!(
@@ -974,7 +977,7 @@ fn parse_item_requires_goals_and_plan_in_every_mode() {
     let item = parse_item(&json!({
         "task": "t",
         "goals": [{"goal": "fix", "acceptance": "tests pass"}],
-        "plan": {"difficulty": "easy", "steps": [{"do": "read", "how": "h", "verify": "v", "goal": 1}, {"do": "test", "how": "h", "verify": "v", "goal": 1}], "estimated_calls": {"min": 2, "max": 4}}
+        "plan": {"assessment": crate::agent::difficulty::test_assessment(&[]), "steps": [{"do": "read", "how": "h", "verify": "v", "goal": 1}, {"do": "test", "how": "h", "verify": "v", "goal": 1}], "estimated_calls": {"min": 2, "max": 4}}
     }), "").unwrap();
     assert_eq!(item.plan.step_texts(), ["read", "test"]);
     assert_eq!(
@@ -1016,13 +1019,13 @@ fn parse_item_requires_goals_and_plan_in_every_mode() {
         "{err}"
     );
     let err = parse_item(
-        &with_contract(json!({"task": "t", "plan": {"difficulty": "easy", "steps": []}})),
+        &with_contract(json!({"task": "t", "plan": {"assessment": crate::agent::difficulty::test_assessment(&[]), "steps": []}})),
         "tasks[1]",
     )
     .unwrap_err();
     assert!(err.starts_with("`tasks[1].plan.steps`"), "{err}");
     let err = parse_item(
-        &with_contract(json!({"task": "t", "plan": {"difficulty": "easy", "steps": [{"do": "a", "how": "h", "verify": "v", "goal": 1}], "estimated_calls": {"min": 0}}})),
+        &with_contract(json!({"task": "t", "plan": {"assessment": crate::agent::difficulty::test_assessment(&[]), "steps": [{"do": "a", "how": "h", "verify": "v", "goal": 1}], "estimated_calls": {"min": 0}}})),
         "",
     )
     .unwrap_err();
@@ -1030,6 +1033,44 @@ fn parse_item_requires_goals_and_plan_in_every_mode() {
         err.contains("`plan.estimated_calls.min` must be a positive integer"),
         "{err}"
     );
+}
+
+/// The schema asks exactly what the parser requires, and a missing answer
+/// is refused by name in the tool call itself.
+#[tokio::test]
+async fn the_assessment_is_required_question_by_question() {
+    use crate::agent::difficulty::{active_rubric, test_assessment};
+    let params = AgentTool::default().spec().parameters;
+    let schema = &params["properties"]["plan"]["properties"]["assessment"];
+    let rubric = active_rubric();
+    let mut want: Vec<&str> = rubric.questions.iter().map(|q| q.id.as_str()).collect();
+    want.extend(["files_changed", "reason"]);
+    assert_eq!(schema["required"], json!(want));
+    assert_eq!(
+        schema["properties"].as_object().unwrap().len(),
+        rubric.questions.len() + 2
+    );
+    let tool = AgentTool::with_parts(
+        AgentRegistry::new(&crate::config::AgentConfig::default()),
+        ChildLaunchSpec::default(),
+        ChildProgram {
+            program: PathBuf::from("true"),
+            leading_args: Vec::new(),
+        },
+    );
+    let ctx = ToolContext {
+        cwd: std::env::temp_dir(),
+    };
+    let mut assessment = test_assessment(&[]);
+    assessment.as_object_mut().unwrap().remove("deploy");
+    let args = with_contract(json!({"task": "t", "plan": {"assessment": assessment,
+        "steps": [{"do": "a", "how": "h", "verify": "v"}]}}));
+    match tool.execute(args, &ctx).await {
+        Err(ToolError::InvalidArgs(e)) => {
+            assert!(e.contains("`plan.assessment.deploy`"), "{e}")
+        }
+        _ => panic!("dispatched without an answer"),
+    }
 }
 
 /// One goal per dispatch: `goals` caps at 1, a step's `goal` is
@@ -1047,7 +1088,7 @@ fn contract_takes_exactly_one_goal_and_an_optional_step_goal() {
     let it = parse_item(
         &with_contract(json!({
             "task": "t",
-            "plan": {"difficulty": "easy", "steps": [{"do": "a", "how": "h", "verify": "v"}, {"do": "b", "how": "h", "verify": "v", "goal": 1}]}
+            "plan": {"assessment": crate::agent::difficulty::test_assessment(&[]), "steps": [{"do": "a", "how": "h", "verify": "v"}, {"do": "b", "how": "h", "verify": "v", "goal": 1}]}
         })),
         "",
     )
@@ -1078,7 +1119,7 @@ async fn the_tool_refuses_over_limit_contracts() {
             .map(|i| json!({"goal": format!("g{i}"), "acceptance": "a"}))
             .collect::<Vec<_>>())
     };
-    let steps = |n: usize, g: usize| json!({"difficulty": "easy", "steps": (0..n).map(|i| json!({"do": format!("s{i}"), "how": "h", "verify": "v", "goal": g})).collect::<Vec<_>>()});
+    let steps = |n: usize, g: usize| json!({"assessment": crate::agent::difficulty::test_assessment(&[]), "steps": (0..n).map(|i| json!({"do": format!("s{i}"), "how": "h", "verify": "v", "goal": g})).collect::<Vec<_>>()});
     for (args, want) in [
         (
             json!({"task": "t", "goals": goals(0), "plan": steps(1, 1)}),
@@ -6254,7 +6295,7 @@ async fn rotation_ignores_previews_refusals_redos_pins_and_hard_tasks() {
     let mut item = auto_item();
     item.plan = crate::agent::brief::plan_from_value(
         &json!({"goals": [{"goal": "g", "acceptance": "a"}],
-            "plan": {"difficulty": "easy", "steps": (0..12).map(|i| json!({"do": format!("s{i}"), "how": "h", "verify": "v", "goal": 1}))
+            "plan": {"assessment": crate::agent::difficulty::test_assessment(&[]), "steps": (0..12).map(|i| json!({"do": format!("s{i}"), "how": "h", "verify": "v", "goal": 1}))
                 .collect::<Vec<_>>()}}),
         "",
     )
@@ -6507,7 +6548,7 @@ fn a_declared_hard_one_step_task_never_reaches_an_easy_only_model() {
     use crate::agent::difficulty::Difficulty;
     let plan = crate::agent::brief::plan_from_value(
         &json!({"goals": [{"goal": "g", "acceptance": "a"}],
-            "plan": {"difficulty": "hard", "steps": [{"do": "review", "how": "h", "verify": "v"}]}}),
+            "plan": {"difficulty": "hard", "assessment": crate::agent::difficulty::test_assessment(&[]), "steps": [{"do": "review", "how": "h", "verify": "v"}]}}),
         "",
     )
     .unwrap();
@@ -6562,7 +6603,7 @@ fn a_declared_hard_one_step_task_never_reaches_an_easy_only_model() {
         .expect("refused")
         .content;
         assert!(err.contains("declared hard"), "{err}");
-        assert!(err.contains("Do not declare a lower difficulty"), "{err}");
+        assert!(!err.contains("declare a lower"), "{err}");
         assert!(!err.contains("steps"), "{err}");
     }
 }

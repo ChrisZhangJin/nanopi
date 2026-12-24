@@ -5,7 +5,7 @@ use std::{collections::BTreeMap, path::Path};
 
 use crate::{
     account::{AccountStore, ModelRef, ResolvedEndpoint},
-    agent::difficulty::{Difficulty, TaskRating},
+    agent::difficulty::{active_rubric, Difficulty, Rubric, TaskRating},
     config::{Config, RoutingPolicy, RoutingWeights, WorkPreference, WorkersSection},
     discovery,
     models::{Tags, Tier},
@@ -81,24 +81,30 @@ pub fn account_ceiling_in(home: &Path, account: &str, model: &str) -> Difficulty
     })
 }
 
+/// How to make a task that is too hard by content simpler.
+const SPLIT_ADVICE: &str = "Split off simpler tasks: settle the design or find the cause first, \
+     separate mechanical edits from the risky core, and give real-environment checks and \
+     deployment their own task";
+
 /// The refusal for a task harder than every eligible model takes. `best`
 /// is the highest difficulty some eligible model takes; `None` means no
 /// model is available at all (a plain error, nothing to split for).
-pub fn difficulty_error(task: impl Into<TaskRating>, best: Option<Difficulty>) -> String {
+pub fn difficulty_error(
+    rubric: &Rubric,
+    task: impl Into<TaskRating>,
+    best: Option<Difficulty>,
+) -> String {
     let task = task.into();
     let Some(best) = best else {
         return "No worker models are available in the active profile/project pool".into();
     };
-    if let Some(declared) = task.declared.filter(|d| *d > best) {
+    if let Some(cause) = task.content_cause(best) {
         return format!(
-            "No eligible worker model takes a {} task (declared {} in `plan.difficulty`). The \
-             highest difficulty available now is {}. Split off the easier parts into their own \
-             tasks (chain or parallel), or ask the user to enable a stronger worker model. Do not \
-             declare a lower difficulty to get past this.{}",
+            "No eligible worker model takes a {} task ({cause}). The highest difficulty available \
+             now is {}. {SPLIT_ADVICE}; or ask the user to enable a stronger worker model.{}",
             task.effective().as_str(),
-            declared.as_str(),
             best.as_str(),
-            step_cap_note(task, best)
+            step_cap_note(rubric, &task, best)
         );
     }
     format!(
@@ -108,17 +114,17 @@ pub fn difficulty_error(task: impl Into<TaskRating>, best: Option<Difficulty>) -
         task.effective().as_str(),
         task.steps,
         best.as_str(),
-        best.max_steps(),
-        best.max_steps()
+        rubric.max_steps(best),
+        rubric.max_steps(best)
     )
 }
 
-/// For a declared-difficulty refusal whose step count is over the ceiling too.
-fn step_cap_note(task: TaskRating, max: Difficulty) -> String {
-    if task.steps > max.max_steps() {
+/// For a refusal by content whose step count is over the ceiling too.
+fn step_cap_note(rubric: &Rubric, task: &TaskRating, max: Difficulty) -> String {
+    if task.steps > rubric.max_steps(max) {
         format!(
             " Each of those tasks takes at most {} steps.",
-            max.max_steps()
+            rubric.max_steps(max)
         )
     } else {
         String::new()
@@ -127,20 +133,22 @@ fn step_cap_note(task: TaskRating, max: Difficulty) -> String {
 
 /// The refusal for an explicitly chosen model (inline `model`, override or
 /// agent file) below the task's difficulty.
-pub fn pinned_difficulty_error(id: &str, max: Difficulty, task: impl Into<TaskRating>) -> String {
+pub fn pinned_difficulty_error(
+    rubric: &Rubric,
+    id: &str,
+    max: Difficulty,
+    task: impl Into<TaskRating>,
+) -> String {
     let task = task.into();
     let need = task.effective().as_str();
     let ceiling = "a model's ceiling is set in /account Models → Difficulty, and \
                    `[workers.max_difficulty]` can only lower it";
-    if let Some(declared) = task.declared.filter(|d| *d > max) {
+    if let Some(cause) = task.content_cause(max) {
         return format!(
-            "Worker model {id} takes at most {} tasks, but this task is {need} (declared {} in \
-             `plan.difficulty`). Split off the easier parts into their own tasks, or pin a model \
-             that takes {need} tasks ({ceiling}). Do not declare a lower difficulty to get past \
-             this.{}",
+            "Worker model {id} takes at most {} tasks, but this task is {need} ({cause}). \
+             {SPLIT_ADVICE}; or pin a stronger model that takes {need} tasks ({ceiling}).{}",
             max.as_str(),
-            declared.as_str(),
-            step_cap_note(task, max)
+            step_cap_note(rubric, &task, max)
         );
     }
     format!(
@@ -148,9 +156,9 @@ pub fn pinned_difficulty_error(id: &str, max: Difficulty, task: impl Into<TaskRa
          ({} steps). Split the work into tasks of at most {} steps and dispatch them as a \
          chain (one after another) or in parallel, or pin a model that takes {need} tasks ({ceiling}).",
         max.as_str(),
-        max.max_steps(),
+        rubric.max_steps(max),
         task.steps,
-        max.max_steps()
+        rubric.max_steps(max)
     )
 }
 
@@ -385,7 +393,11 @@ impl WorkerRouting {
                 .first()
                 .and_then(|s| candidates.iter().copied().find(|m| m.id == s.id))
                 .ok_or_else(|| {
-                    difficulty_error(task, self.highest_difficulty(additional, |_| true))
+                    difficulty_error(
+                        &active_rubric(),
+                        task,
+                        self.highest_difficulty(additional, |_| true),
+                    )
                 })?;
             return Ok((
                 m,
@@ -441,9 +453,9 @@ impl WorkerRouting {
             .ok_or_else(reject)?;
         if m.max_difficulty < difficulty {
             return Err(if source == "default" {
-                difficulty_error(task, Some(m.max_difficulty))
+                difficulty_error(&active_rubric(), task, Some(m.max_difficulty))
             } else {
-                pinned_difficulty_error(&m.id, m.max_difficulty, task)
+                pinned_difficulty_error(&active_rubric(), &m.id, m.max_difficulty, task)
             });
         }
         Ok((

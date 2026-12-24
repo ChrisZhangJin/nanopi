@@ -43,7 +43,7 @@ use crate::agent::brief::{
     ReportMeta, POSTBATCH_TIMING, WORKER_TIMINGS, WORKTREE_TIMINGS,
 };
 use crate::agent::context::ToolSpec;
-use crate::agent::difficulty::{Difficulty, TaskRating};
+use crate::agent::difficulty::{active_rubric, Difficulty, TaskRating};
 use crate::agent_registry::{self, AgentRegistry, AgentState, ChildGuard};
 use crate::archive;
 use crate::mode::print::JsonEnvelope;
@@ -523,6 +523,37 @@ fn batch_item(top: &Value, differing: &[(&str, Option<&str>)], extra: Value) -> 
     json!({"type": "object", "properties": props, "required": ["task", "goals", "plan"]})
 }
 
+/// `plan.assessment`: one required boolean per yes/no question of the
+/// rubric, the number of files changed, and the reason. The points stay out of it.
+fn assessment_schema() -> Value {
+    use crate::agent::difficulty::{FILES_CHANGED, REASON_CHARS};
+    let mut props = serde_json::Map::new();
+    let mut required = Vec::new();
+    for q in &active_rubric().questions {
+        props.insert(
+            q.id.clone(),
+            json!({"type": "boolean", "description": q.text}),
+        );
+        required.push(q.id.clone());
+    }
+    props.insert(
+        FILES_CHANGED.into(),
+        json!({"type": "integer", "minimum": 0, "description": "expected number of files changed"}),
+    );
+    required.push(FILES_CHANGED.into());
+    props.insert(
+        "reason".into(),
+        json!({"type": "string", "maxLength": REASON_CHARS, "description": "what the answers rest on; if hard, why not split further."}),
+    );
+    required.push("reason".into());
+    json!({
+        "type": "object",
+        "description": "answer from what scouting found; unsure means true. Never adjust answers to reach a model.",
+        "properties": props,
+        "required": required
+    })
+}
+
 /// Remove the `description` annotations; a property *named* `description`
 /// holds an object and stays.
 fn strip_descriptions(schema: &mut Value) {
@@ -555,19 +586,19 @@ impl Tool for AgentTool {
         // removed below whenever a profile routes workers, and an explicit
         // `model` is then refused, so the LLM never chooses worker models.
         let model = json!({"type":"string", "description":"optional: model id; must be served by the active provider; defaults to yours."});
-        let intent = json!({"type": "string", "enum": ["quick_test", "find_examples", "investigate", "implement"], "description": "optional: what the user asked for. `quick_test`: the brief keeps only the test itself, the safety limits and the necessary output. Controls task scope only, never routing."});
+        let intent = json!({"type": "string", "enum": ["quick_test", "find_examples", "investigate", "implement"], "description": "optional: what the user asked for. `quick_test`: only the test itself, the safety limits and the necessary output. Never affects routing."});
         let side_effects = json!({"type": "array", "items": {"type": "string", "enum": ["none", "real_send", "purchase", "deploy"]}, "description": "optional: the largest external impact the task may have; default none. Only what the user explicitly asked for."});
-        let max_actions = json!({"type": "integer", "minimum": 0, "description": "optional: most external actions (real sends, paid calls) the agent may take; it stops and reports when reached."});
+        let max_actions = json!({"type": "integer", "minimum": 0, "description": "optional: most external actions (real sends, paid calls) allowed."});
         let report = json!({"type": "string", "enum": ["minimal", "evidence", "full"], "description": "optional: report detail. minimal: result, exit code and one key piece of evidence."});
         let goals_schema = json!({
             "type": "array",
-            "description": "required: the agent's exactly one goal, with how its result is accepted. More than one goal: split into several tasks (chain or parallel).",
+            "description": "required: the agent's exactly one goal, with how its result is accepted.",
             "items": {
                 "type": "object",
                 "properties": {
                     "goal": {"type": "string", "maxLength": 300, "description": "what this agent must achieve, one line."},
                     "acceptance": {"type": "string", "maxLength": 500, "description": "the checkable result that shows the goal is met."},
-                    "tag": {"type": "string", "maxLength": 40, "description": "For new dispatches, give each goal a short task-kind tag such as `coding` or `docs`; reuse a listed known tag when one fits. The first goal's tag is the task's tag and steers routing toward models the user tagged for it. May be omitted for compatibility."}
+                    "tag": {"type": "string", "maxLength": 40, "description": "short task-kind tag such as `coding` or `docs`; reuse a listed known tag when one fits. Steers routing toward models the user tagged for it."}
                 },
                 "required": ["goal", "acceptance"]
             },
@@ -576,7 +607,7 @@ impl Tool for AgentTool {
         });
         let plan_schema = json!({
             "type": "object",
-            "description": "required: the agent's steps (1-12) Fold investigation and code reading into the step they serve; do not list them as steps. Difficulty is the higher of `difficulty` and the step count (1-4 easy, 5-8 medium, 9-12 hard); only worker models that take it run the task, else it is refused. Too hard, or more than 12 steps: split into several smaller tasks (chain or parallel). `estimated_calls` is optional: your estimate, never a quota.",
+            "description": "required: the agent's steps (1-12). Fold investigation and code reading into the step they serve. Difficulty is computed from `assessment` and the step count; a task above every worker model's ceiling is refused. Too hard, or more than 12 steps: split into smaller tasks (chain or parallel).",
             "properties": {
                 "steps": {
                     "type": "array",
@@ -596,28 +627,28 @@ impl Tool for AgentTool {
                 "difficulty": {
                     "type": "string",
                     "enum": ["easy", "medium", "hard"],
-                    "description": "by content, not step count. easy: change already decided, local, mechanical. medium: some local judgement or several related files. hard: design choices, cross-module coupling, concurrency, data safety, or open investigation or review."
+                    "description": "optional: raise the computed level, e.g. after a capability failure; never lower."
                 },
+                "assessment": assessment_schema(),
                 "estimated_calls": {
                     "type": "object",
                     "properties": {
                         "min": {"type": "integer", "minimum": 1, "description": "fewest you realistically expect."},
                         "max": {"type": "integer", "minimum": 1, "description": "most before the plan needs revisiting."}
                     },
-                    "description": "estimated model calls; at least one of min/max; omit entirely when unknown."
+                    "description": "optional estimate of model calls, never a quota; at least one of min/max; omit when unknown."
                 }
             },
-            "required": ["steps", "difficulty"]
+            "required": ["steps", "assessment"]
         });
         let mut spec = ToolSpec {
             name: "agent".into(),
             description: concat!(
                 "Delegate independent or exploratory work, or reads that would flood ",
                 "your own context (recon, planning, review, large file scans), to an ",
-                "agent that runs in an isolated context window (a separate nanopi ",
-                "process). Give it a complete, self-contained task: the agent sees ",
-                "none of your conversation. It returns a capped report, not its ",
-                "transcript. Prefer one agent ",
+                "agent in an isolated context window (a separate nanopi process). Give ",
+                "it a complete, self-contained task: it sees none of your conversation. ",
+                "It returns a capped report, not its transcript. Prefer one agent ",
                 "working through a sequence of dependent steps (chain mode) over ",
                 "several short, separate dispatches.\n\n",
                 "Put repeated verification (builds, tests, lint, diff --check, packaging) ",
@@ -636,17 +667,14 @@ impl Tool for AgentTool {
                 "the agent, review its work, split the rest into smaller steps and ",
                 "redispatch.\n\n",
                 "Provide EXACTLY ONE of three modes:\n",
-                "- single: {task, goals, plan, agent?, role?, tools?, model?, description?} — one ",
-                "agent, returns its final answer.\n",
-                "- parallel: {tasks: [{task, goals, plan, agent?, role?, tools?, model?, ",
-                "description?, cwd?}, ...]} — runs concurrently (max 8 tasks, 4 at a ",
-                "time); returns a section per task.\n",
-                "- chain: {chain: [{task, goals, plan, agent?, role?, tools?, model?, ",
-                "description?, cwd?}, ...]} — runs sequentially; the literal ",
-                "`{previous}` in each task is replaced by the prior step's output ",
-                "(empty for the first step); stops at the first failed step.\n",
-                "Fields inside `tasks`/`chain` items mean the same as the top-level ",
-                "fields of the same name."
+                "- single: top-level `task`, `goals`, `plan` — one agent, returns its ",
+                "final answer.\n",
+                "- parallel: `tasks` — runs concurrently (max 8 tasks, 4 at a time); ",
+                "returns a section per task.\n",
+                "- chain: `chain` — runs sequentially; the literal `{previous}` in each ",
+                "task is replaced by the prior step's output (empty for the first); stops ",
+                "at the first failed step.\n",
+                "Fields of `tasks`/`chain` items mean the same as the top-level ones."
             )
             .into(),
             parameters: json!({
@@ -654,7 +682,7 @@ impl Tool for AgentTool {
                 "properties": {
                     "agent": {
                         "type": "string",
-                        "description": "optional: name of a predefined agent, a markdown file in ~/.nanopi/agents (user) or .nanopi/agents (project); omit to use the built-in general-purpose agent."
+                        "description": "optional: a predefined agent, a markdown file in ~/.nanopi/agents (user) or .nanopi/agents (project); default: the built-in general-purpose agent."
                     },
                     "task": {
                         "type": "string",
@@ -676,7 +704,7 @@ impl Tool for AgentTool {
                     },
                     "name": {
                         "type": "string",
-                        "description": "optional: the agent's name, shown to the user in place of its id: pick the one that suits the task from this session's agent names in your instructions; never reuse one."
+                        "description": "optional: name shown to the user in place of the id: pick a suitable one from this session's agent names; never reuse one."
                     },
                     "goals": goals_schema,
                     "intent": intent,
@@ -687,7 +715,7 @@ impl Tool for AgentTool {
                     "isolation": {
                         "type": "string",
                         "enum": ["worktree"],
-                        "description": "optional: run the agent in its own git worktree/branch (opt-in). The task is not dispatched if Git or the worktree is unavailable; on finish an unchanged worktree is removed, a changed one is merged or (on conflict) kept with the branch for manual follow-up."
+                        "description": "optional: run in its own git worktree/branch; not dispatched if unavailable. On finish an unchanged worktree is removed, a changed one merged or, on conflict, kept for manual follow-up."
                     },
                     "supersedes": {
                         "type": "string",
@@ -704,7 +732,7 @@ impl Tool for AgentTool {
                     },
                     "background": {
                         "type": "boolean",
-                        "description": "any mode: if true, return immediately (single: {id, state, archive_path}; parallel: one {id, name, state, archive_path} per task; chain: a chain id and its queued steps) and run the agents in the background; each report is injected into your context when that agent finishes, and a chain also ends with one [chain cN finished: ...] notice. Default true in the interactive TUI, false otherwise; pass false to wait for the result. Never poll or sleep waiting for background agents."
+                        "description": "any mode: if true, return ids and archive paths immediately and run in the background; reports are injected into your context as agents finish. Default true in the interactive TUI, false otherwise (waits for the result). Never poll or sleep waiting."
                     }
                 }
             }),
@@ -715,9 +743,12 @@ impl Tool for AgentTool {
             &[
                 ("task", None),
                 ("cwd", Some("working directory; default: the current one.")),
-                ("isolation", Some("own git worktree/branch, merged into the main tree through a serialized queue on finish; not dispatched if unavailable.")),
+                (
+                    "isolation",
+                    Some("own git worktree/branch, merged through a serialized queue."),
+                ),
             ],
-            json!({"scope": {"type": "array", "items": {"type": "string"}, "description": "optional: path globs this task will write (e.g. [\"src/net/**\"]). Advisory: told to the agent, and overlapping scopes across the batch produce a warning."}}),
+            json!({"scope": {"type": "array", "items": {"type": "string"}, "description": "optional: path globs this task will write (e.g. [\"src/net/**\"]). Advisory: overlaps across the batch produce a warning."}}),
         );
         let chain = batch_item(
             top,

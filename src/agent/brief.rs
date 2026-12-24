@@ -218,8 +218,8 @@ fn default_step_goal() -> usize {
 /// steps, each tied to a goal.
 /// Stored as `plan.json` beside the brief and rendered into the brief body
 /// (`## Goals`, `## Steps`), never into `timeline.jsonl` (the journal has no
-/// free-text fields by design). The declared difficulty and the step count
-/// rate the task ([`DispatchPlan::difficulty`]).
+/// free-text fields by design). The assessment, or in older plans the
+/// declared difficulty and the step count, rates the task ([`DispatchPlan::difficulty`]).
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct DispatchPlan {
     pub v: u8,
@@ -228,7 +228,11 @@ pub struct DispatchPlan {
     /// Steps in order.
     #[serde(default)]
     pub steps: Vec<PlanStep>,
-    /// `plan.difficulty` as declared; absent in older `plan.json` files.
+    /// The answered questions and their result; absent in older files.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assessment: Option<crate::agent::difficulty::Assessment>,
+    /// `plan.difficulty` as declared: beside an assessment only ever a raise
+    /// of its level, so when present it is the resulting difficulty.
     #[serde(
         default,
         rename = "difficulty",
@@ -251,11 +255,12 @@ pub struct DispatchPlan {
 }
 
 impl DispatchPlan {
-    /// The declared difficulty and step count of this plan.
+    /// What rates this plan.
     pub fn rating(&self) -> crate::agent::difficulty::TaskRating {
         crate::agent::difficulty::TaskRating {
             steps: self.steps.len(),
             declared: self.declared_difficulty,
+            assessment: self.assessment.clone(),
         }
     }
 
@@ -387,7 +392,7 @@ pub fn plan_from_value(item: &serde_json::Value, prefix: &str) -> Result<Dispatc
         return err(
             "plan",
             format!(
-                "is required: {{steps: [{{do, how, verify}}, ...]}} with 1-{PLAN_MAX_STEPS} steps"
+                "is required: {{steps: [{{do, how, verify}}, ...], assessment}} with 1-{PLAN_MAX_STEPS} steps"
             ),
         );
     };
@@ -506,28 +511,130 @@ pub fn plan_from_value(item: &serde_json::Value, prefix: &str) -> Result<Dispatc
             Some(EstimatedCalls { min, max })
         }
     };
-    let Some(declared) = obj
-        .get("difficulty")
-        .and_then(Value::as_str)
-        .and_then(crate::agent::difficulty::Difficulty::parse)
-    else {
-        return err(
-            "plan.difficulty",
-            "is required: one of `easy`, `medium`, `hard`, judged by what the task needs".into(),
-        );
+    let assessment = assessment_from_value(obj.get("assessment"), steps.len(), &key)?;
+    let declared_difficulty = match obj.get("difficulty") {
+        None | Some(Value::Null) => None,
+        Some(v) => {
+            let Some(d) = v
+                .as_str()
+                .and_then(crate::agent::difficulty::Difficulty::parse)
+            else {
+                return err(
+                    "plan.difficulty",
+                    "must be one of `easy`, `medium`, `hard`; omit it unless you raise the \
+assessed level"
+                        .into(),
+                );
+            };
+            let assessed = &assessment.result;
+            if d < assessed.difficulty {
+                return err(
+                    "plan.difficulty",
+                    format!(
+                        "is {}, below the assessed level {} (score {}). It can only raise that \
+level; omit it",
+                        d.as_str(),
+                        assessed.difficulty.as_str(),
+                        assessed.score
+                    ),
+                );
+            }
+            Some(d)
+        }
     };
     let (intent, side_effects, max_actions, report) = scope_from_value(item, &key)?;
     Ok(DispatchPlan {
         v: PLAN_VERSION,
         goals,
         steps,
-        declared_difficulty: Some(declared),
+        assessment: Some(assessment),
+        declared_difficulty,
         estimated_calls,
         intent,
         side_effects,
         max_actions,
         report,
     })
+}
+
+/// The required `plan.assessment`: every yes/no question answered with a
+/// boolean, the number of files changed, and a one-line reason. Scored here, once, with the current rubric.
+fn assessment_from_value(
+    v: Option<&serde_json::Value>,
+    steps: usize,
+    key: &dyn Fn(&str) -> String,
+) -> Result<crate::agent::difficulty::Assessment, String> {
+    use crate::agent::difficulty::{
+        active_rubric, Answers, Assessment, FILES_CHANGED, REASON_CHARS,
+    };
+    use serde_json::Value;
+    let rubric = active_rubric();
+    let field = |name: &str| key(&format!("plan.assessment.{name}"));
+    let Some(v) = v.filter(|v| !v.is_null()) else {
+        let ids: Vec<&str> = rubric.questions.iter().map(|q| q.id.as_str()).collect();
+        return Err(format!(
+            "`{}` is required: true or false for each of {}; `{FILES_CHANGED}` (a number) and a \
+one-line `reason`",
+            key("plan.assessment"),
+            ids.join(", ")
+        ));
+    };
+    let Some(obj) = v.as_object() else {
+        return Err(format!("`{}` must be an object", key("plan.assessment")));
+    };
+    let answer = |id: &str| obj.get(id).filter(|v| !v.is_null());
+    let missing: Vec<String> = rubric
+        .questions
+        .iter()
+        .map(|q| q.id.as_str())
+        .filter(|id| answer(id).is_none())
+        .chain(answer(FILES_CHANGED).is_none().then_some(FILES_CHANGED))
+        .map(|id| format!("`{}`", field(id)))
+        .collect();
+    if !missing.is_empty() {
+        return Err(format!(
+            "{} not answered: every question of `plan.assessment` is required",
+            missing.join(", ")
+        ));
+    }
+    let mut answers = std::collections::BTreeMap::new();
+    for q in &rubric.questions {
+        let Some(yes) = answer(&q.id).and_then(Value::as_bool) else {
+            return Err(format!("`{}` must be true or false", field(&q.id)));
+        };
+        answers.insert(q.id.clone(), yes);
+    }
+    let Some(files_changed) = answer(FILES_CHANGED).and_then(Value::as_u64) else {
+        return Err(format!(
+            "`{}` must be a whole number, 0 or more",
+            field(FILES_CHANGED)
+        ));
+    };
+    if let Some(k) = obj
+        .keys()
+        .find(|k| *k != "reason" && *k != FILES_CHANGED && !answers.contains_key(*k))
+    {
+        return Err(format!("`{}` is not a question", field(k)));
+    }
+    let reason = obj
+        .get("reason")
+        .and_then(Value::as_str)
+        .map(one_line)
+        .unwrap_or_default();
+    if reason.is_empty() {
+        return Err(format!("`{}` must be a non-empty string", field("reason")));
+    }
+    if reason.chars().count() > REASON_CHARS {
+        return Err(format!(
+            "`{}` is longer than {REASON_CHARS} characters; keep it to one short line",
+            field("reason")
+        ));
+    }
+    let given = Answers {
+        answers,
+        files_changed,
+    };
+    Ok(Assessment::new(&rubric, given, reason, steps))
 }
 
 type Scope = (
@@ -637,7 +744,8 @@ fn capitalize(s: &str) -> String {
 /// for keys and numbers.
 pub(crate) const PLAN_FILE_CAP: usize = 6
     * (PLAN_MAX_STEPS * (STEP_DO_CHARS + STEP_HOW_CHARS + STEP_VERIFY_CHARS)
-        + ARCHIVE_GOALS_MAX * (GOAL_CHARS + ACCEPTANCE_CHARS + TAG_CHARS))
+        + ARCHIVE_GOALS_MAX * (GOAL_CHARS + ACCEPTANCE_CHARS + TAG_CHARS)
+        + crate::agent::difficulty::REASON_CHARS)
     + 4 * 1024;
 
 /// Read `plan.json`; `None` when absent, oversized, or from another shape.

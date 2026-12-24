@@ -375,6 +375,7 @@ fn stepped_archive() -> tempfile::TempDir {
     let dir = tempfile::tempdir().unwrap();
     let plan = DispatchPlan {
         declared_difficulty: None,
+        assessment: None,
         v: PLAN_VERSION,
         goals: vec![
             DispatchGoal {
@@ -708,6 +709,7 @@ fn role_and_model_cannot_inject_amendments() {
 fn plan(steps: &[&str], min: Option<u64>, max: Option<u64>) -> DispatchPlan {
     DispatchPlan {
         declared_difficulty: None,
+        assessment: None,
         v: PLAN_VERSION,
         goals: vec![DispatchGoal {
             goal: "fix the bug".into(),
@@ -733,7 +735,7 @@ fn plan(steps: &[&str], min: Option<u64>, max: Option<u64>) -> DispatchPlan {
 }
 
 fn item(goals: serde_json::Value, steps: serde_json::Value) -> serde_json::Value {
-    serde_json::json!({"task": "t", "goals": goals, "plan": {"difficulty": "easy", "steps": steps}})
+    serde_json::json!({"task": "t", "goals": goals, "plan": {"assessment": crate::agent::difficulty::test_assessment(&[]), "steps": steps}})
 }
 
 fn goal(n: usize) -> serde_json::Value {
@@ -875,7 +877,7 @@ fn goals_zero_or_two_are_refused() {
             "{n}: {err}"
         );
     }
-    let missing = json!({"task": "t", "plan": {"difficulty": "easy", "steps": steps(1, 1)}});
+    let missing = json!({"task": "t", "plan": {"assessment": crate::agent::difficulty::test_assessment(&[]), "steps": steps(1, 1)}});
     assert!(plan_from_value(&missing, "")
         .unwrap_err()
         .contains("`goals` is required"));
@@ -981,8 +983,8 @@ fn difficulty_follows_the_step_count() {
         );
     }
     assert_eq!(
-        (Easy.max_steps(), Medium.max_steps(), Hard.max_steps()),
-        (4, 8, 12)
+        [Easy, Medium, Hard].map(|d| crate::agent::difficulty::active_rubric().max_steps(d)),
+        [4, 8, 12]
     );
 }
 
@@ -1072,7 +1074,20 @@ fn the_largest_escaped_plan_loads_and_oversized_files_do_not() {
                 goal: ARCHIVE_GOALS_MAX,
             })
             .collect(),
-        declared_difficulty: Some(crate::agent::difficulty::Difficulty::Medium),
+        declared_difficulty: Some(crate::agent::difficulty::Difficulty::Hard),
+        assessment: Some(crate::agent::difficulty::Assessment::new(
+            &crate::agent::difficulty::active_rubric(),
+            crate::agent::difficulty::Answers {
+                answers: crate::agent::difficulty::active_rubric()
+                    .questions
+                    .iter()
+                    .map(|q| (q.id.to_string(), true))
+                    .collect(),
+                files_changed: u64::MAX,
+            },
+            max(crate::agent::difficulty::REASON_CHARS),
+            PLAN_MAX_STEPS,
+        )),
         estimated_calls: Some(EstimatedCalls {
             min: Some(u64::MAX),
             max: Some(u64::MAX),
@@ -1246,25 +1261,25 @@ fn goal_tags_are_normalised_and_rendered() {
     assert_eq!(normalize_tag("   "), None);
     let v = serde_json::json!({"task": "t", "goals": [
         {"goal": "g", "acceptance": "ok", "tag": " Data  Fix "}],
-        "plan": {"difficulty": "easy", "steps": [{"do": "s", "how": "h", "verify": "v", "goal": 1}]}});
+        "plan": {"assessment": crate::agent::difficulty::test_assessment(&[]), "steps": [{"do": "s", "how": "h", "verify": "v", "goal": 1}]}});
     let p = plan_from_value(&v, "").unwrap();
     assert_eq!(p.tag(), Some("data-fix"));
     assert!(render_plan_section(&p).contains("   Tag: data-fix\n"));
     let long = serde_json::json!({"task": "t", "goals": [
         {"goal": "g", "acceptance": "ok", "tag": "x".repeat(41)}],
-        "plan": {"difficulty": "easy", "steps": [{"do": "s", "how": "h", "verify": "v", "goal": 1}]}});
+        "plan": {"assessment": crate::agent::difficulty::test_assessment(&[]), "steps": [{"do": "s", "how": "h", "verify": "v", "goal": 1}]}});
     assert!(plan_from_value(&long, "")
         .unwrap_err()
         .contains("goals[0].tag"));
     let none = serde_json::json!({"task": "t", "goals": [{"goal": "g", "acceptance": "ok"}],
-        "plan": {"difficulty": "easy", "steps": [{"do": "s", "how": "h", "verify": "v", "goal": 1}]}});
+        "plan": {"assessment": crate::agent::difficulty::test_assessment(&[]), "steps": [{"do": "s", "how": "h", "verify": "v", "goal": 1}]}});
     assert_eq!(plan_from_value(&none, "").unwrap().tag(), None);
 }
 
 fn scoped(extra: serde_json::Value) -> serde_json::Value {
     let mut v = serde_json::json!({"task": "t", "goals": [
         {"goal": "g", "acceptance": "ok"}],
-        "plan": {"difficulty": "easy", "steps": [{"do": "s", "how": "h", "verify": "v", "goal": 1}]}});
+        "plan": {"assessment": crate::agent::difficulty::test_assessment(&[]), "steps": [{"do": "s", "how": "h", "verify": "v", "goal": 1}]}});
     v.as_object_mut()
         .unwrap()
         .extend(extra.as_object().unwrap().clone());
@@ -1355,40 +1370,127 @@ fn invalid_scope_values_name_the_field_and_choices() {
 }
 
 #[test]
-fn declared_difficulty_is_required_and_the_higher_of_it_and_the_band_wins() {
-    use crate::agent::difficulty::Difficulty;
-    let with = |declared: serde_json::Value, n: usize| {
-        let mut v = item(goal(1), steps(n, 1));
+fn assessment_errors_name_the_field() {
+    use serde_json::{json, Value};
+    let with = |edit: &dyn Fn(&mut Value)| {
+        let mut v = item(goal(1), steps(1, 1));
+        edit(&mut v["plan"]);
+        plan_from_value(&v, "chain[0]").unwrap_err()
+    };
+    let e = with(&|p| p["assessment"] = Value::Null);
+    assert!(
+        e.starts_with("`chain[0].plan.assessment` is required"),
+        "{e}"
+    );
+    let ids = crate::agent::difficulty::active_rubric();
+    let ids = ids.questions.iter().map(|q| q.id.as_str());
+    for id in ids.chain(["files_changed"]) {
+        let field = format!("`chain[0].plan.assessment.{id}`");
+        let e = with(&|p| {
+            p["assessment"].as_object_mut().unwrap().remove(id);
+        });
+        assert!(e.starts_with(&format!("{field} not answered")), "{e}");
+        let e = with(&|p| p["assessment"][id] = "yes".into());
+        assert!(e.starts_with(&format!("{field} must be")), "{e}");
+    }
+    for bad in [json!(-1), json!(1.5), json!(true)] {
+        let e = with(&|p| p["assessment"]["files_changed"] = bad.clone());
+        assert!(e.contains("files_changed` must be a whole number"), "{e}");
+    }
+    for (reason, want) in [
+        (Value::Null, "non-empty"),
+        (json!("  "), "non-empty"),
+        (json!("x".repeat(201)), "longer than 200"),
+    ] {
+        let e = with(&|p| p["assessment"]["reason"] = reason.clone());
+        assert!(
+            e.starts_with("`chain[0].plan.assessment.reason`") && e.contains(want),
+            "{e}"
+        );
+    }
+    let e = with(&|p| p["assessment"]["many_files"] = true.into());
+    assert!(e.contains("many_files` is not a question"), "{e}");
+}
+
+/// `plan.difficulty` is optional and only raises; the stored result is read
+/// back as written, and older plans keep the declared value and step band.
+#[test]
+fn difficulty_only_raises_and_stored_results_are_never_rescored() {
+    use crate::agent::difficulty::{test_assessment, Difficulty};
+    let with = |declared: serde_json::Value, yes: &[&str]| {
+        let mut v = item(goal(1), steps(1, 1));
+        v["plan"]["assessment"] = test_assessment(yes);
         v["plan"]["difficulty"] = declared;
         plan_from_value(&v, "chain[0]")
     };
-    for bad in [serde_json::Value::Null, "trivial".into(), 2.into()] {
-        let err = with(bad, 1).unwrap_err();
-        assert!(
-            err.starts_with("`chain[0].plan.difficulty` is required"),
-            "{err}"
-        );
-    }
-    for (declared, n, want) in [
-        ("hard", 1, Difficulty::Hard),
-        ("medium", 4, Difficulty::Medium),
-        ("easy", 5, Difficulty::Medium),
-        ("medium", 9, Difficulty::Hard),
-    ] {
-        assert_eq!(with(declared.into(), n).unwrap().difficulty(), want);
-    }
+    let none = serde_json::Value::Null;
+    assert_eq!(
+        with(none, &["open_design"]).unwrap().difficulty(),
+        Difficulty::Medium
+    );
+    let raised = with("hard".into(), &["open_design"]).unwrap();
+    assert_eq!(raised.difficulty(), Difficulty::Hard);
+    let e = with("easy".into(), &["open_design"]).unwrap_err();
+    assert!(
+        e.starts_with("`chain[0].plan.difficulty` is easy, below the assessed level medium"),
+        "{e}"
+    );
+    let e = with("trivial".into(), &[]).unwrap_err();
+    assert!(e.contains("plan.difficulty` must be one of"), "{e}");
 
-    // The declared value is stored; a file without it still loads by steps.
     let dir = tempfile::tempdir().unwrap();
-    write_plan(dir.path(), &with("hard".into(), 1).unwrap()).unwrap();
-    let loaded = load_plan(dir.path()).unwrap();
-    assert_eq!(loaded.declared_difficulty, Some(Difficulty::Hard));
-    std::fs::write(
-        dir.path().join(PLAN_FILE),
-        r#"{"v":2,"goals":[{"goal":"g","acceptance":"a"}],"steps":[{"text":"s"}]}"#,
-    )
-    .unwrap();
-    let old = load_plan(dir.path()).unwrap();
-    assert_eq!(old.declared_difficulty, None);
-    assert_eq!(old.difficulty(), Difficulty::Easy);
+    let path = dir.path().join(PLAN_FILE);
+    write_plan(dir.path(), &raised).unwrap();
+    assert_eq!(load_plan(dir.path()), Some(raised.clone()));
+    // The worker's brief carries none of it.
+    assert!(!render_plan_section(&raised).contains("open_design"));
+    let mut v: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    assert_eq!(
+        v["assessment"],
+        serde_json::json!({
+            "rubric": 1,
+            "answers": {
+                "open_design": true, "open_cause": false, "concurrency": false,
+                "data_safety": false, "cross_module": false, "large_context": false,
+                "no_pattern": false, "no_single_check": false, "new_tests": false,
+                "remote_access": false, "deploy": false, "algorithm_or_refactor": false,
+                "real_env_check": false, "external_tool_check": false
+            },
+            "files_changed": 1,
+            "reason": "fixture",
+            "score": 4,
+            "points": {"open_design": 4},
+            "files_points": 0,
+            "step_points": 0,
+            "answers_difficulty": "medium",
+            "steps_difficulty": "easy",
+            "difficulty": "medium"
+        })
+    );
+    // Another version's result stands, whatever today's table would say.
+    v.as_object_mut().unwrap().remove("difficulty");
+    v["assessment"]["rubric"] = 7.into();
+    v["assessment"]["score"] = 1.into();
+    v["assessment"]["difficulty"] = "easy".into();
+    std::fs::write(&path, v.to_string()).unwrap();
+    let other = load_plan(dir.path()).unwrap();
+    assert_eq!(other.difficulty(), Difficulty::Easy);
+    assert_eq!(other.assessment.unwrap().result.score, 1);
+
+    for (declared, n, want) in [
+        ("", 1, Difficulty::Easy),
+        ("", 5, Difficulty::Medium),
+        (r#""difficulty":"hard","#, 1, Difficulty::Hard),
+        (r#""difficulty":"easy","#, 9, Difficulty::Hard),
+    ] {
+        let steps = vec![r#"{"text":"s"}"#; n].join(",");
+        std::fs::write(
+            &path,
+            format!(
+                r#"{{"v":2,{declared}"goals":[{{"goal":"g","acceptance":"a"}}],"steps":[{steps}]}}"#
+            ),
+        )
+        .unwrap();
+        assert_eq!(load_plan(dir.path()).unwrap().difficulty(), want);
+    }
 }

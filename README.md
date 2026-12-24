@@ -560,7 +560,10 @@ vision = true   # remove the key for automatic
 
 Each model has a difficulty ceiling, set in `/account` (Models tab, expanded
 model); **every model defaults to `hard`**. Set a weak model to `easy`, or it
-still receives hard tasks. The orchestrator sees the ceilings, splits work into
+still receives hard tasks. A task's difficulty is computed from
+questions the orchestrator answers and the step count (see
+[docs/agents.md](docs/agents.md#report)); a declared difficulty can only raise
+it. The orchestrator sees the ceilings, splits work into
 small verifiable tasks for weak models, and after a capability failure splits
 the remainder further before transferring it to a stronger model.
 

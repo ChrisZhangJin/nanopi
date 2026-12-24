@@ -514,6 +514,7 @@ fn choose_target(
         }
         if m.max_difficulty < difficulty {
             return Err(crate::worker_routing::pinned_difficulty_error(
+                &active_rubric(),
                 &m.id,
                 m.max_difficulty,
                 task,

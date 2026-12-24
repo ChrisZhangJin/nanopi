@@ -18,8 +18,19 @@ pub fn with_contract(mut v: serde_json::Value) -> serde_json::Value {
             o.entry("goals").or_insert_with(
                 || serde_json::json!([{"goal": "do the task", "acceptance": "it is done"}]),
             );
-            o.entry("plan")
-                .or_insert_with(|| serde_json::json!({"difficulty": "easy", "steps": [{"do": "do it", "how": "h", "verify": "v", "goal": 1}]}));
+            o.entry("plan").or_insert_with(|| {
+                serde_json::json!({
+                    "assessment": {
+                        "open_design": false, "open_cause": false, "concurrency": false,
+                        "data_safety": false, "cross_module": false, "large_context": false,
+                        "no_pattern": false, "no_single_check": false, "new_tests": false,
+                        "remote_access": false, "deploy": false, "algorithm_or_refactor": false,
+                        "real_env_check": false, "external_tool_check": false, "files_changed": 1,
+                        "reason": "fixture"
+                    },
+                    "steps": [{"do": "do it", "how": "h", "verify": "v", "goal": 1}]
+                })
+            });
         }
     }
     if v.get("task").is_some() {

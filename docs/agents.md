@@ -123,14 +123,46 @@ exact target (at most 200 characters), `how` the method and limits (600) and
 `verify` the check and its expected result (300); all three are required and an
 over-long one is refused, never cut. The worker's brief shows all three, while
 panels, lists and reports show only `do`. `plan.json` files with `text` steps
-still load. New dispatches also declare
-`plan.difficulty`, judged by content: `easy` (the change is already decided,
-local and mechanical), `medium` (some local judgement or several related files)
-or `hard` (design choices, cross-module coupling, concurrency, data safety, or
-an open investigation or review). The effective difficulty is the higher of that
-value and the step band (1–4 easy, 5–8 medium, 9–12 hard); only worker models
-whose ceiling covers it run the task. `plan.json` files without the field are
-rated by steps alone. Each model's ceiling is set in `/account` and defaults to
+still load.
+
+New dispatches also carry `plan.assessment`: fourteen yes/no questions,
+`files_changed` (the expected number of files changed) and a one-line `reason`
+(at most 200 characters). All are required; an answer that is missing or of the
+wrong type is refused by name and nothing is dispatched. Code adds up the points
+(rubric version 1, built in):
+
+| Yes to | Points |
+|---|---|
+| `open_design`: a design choice is still open | 4 |
+| `open_cause`: cause unknown, or an open investigation or review | 4 |
+| `concurrency`: concurrency, shared state or process lifecycle | 4 |
+| `data_safety`: data format, migration, deletion, permissions or secrets | 4 |
+| `deploy`: deploys a service | 4 |
+| `remote_access`: needs access to a remote server | 1 |
+| `algorithm_or_refactor`: involves an algorithm or a refactoring | 3 |
+| `cross_module`: crosses modules or changes a public interface | 2 |
+| `large_context`: much code to understand for a safe change | 1 |
+| `no_pattern`: no existing pattern to follow | 1 |
+| `real_env_check`: test data is not enough: needs real data or environment | 4 |
+| `no_single_check`: one command cannot verify the result | 3 |
+| `external_tool_check`: needs a tool outside the toolchain (browser, device; not cargo, git) | 2 |
+| `new_tests`: existing tests do not cover it | 1 |
+
+`files_changed` adds 0 (0–3), 1 (4–9) or 2 (10 or more). Steps add 0 (1–2), 1
+(3–4), 4 (5–8) or 9 (9–12). The score alone decides the level: 0–3 `easy`, 4–7
+`medium`, 8 or more `hard`. So 5–8 steps are always at least `medium` and 9–12
+steps `hard`. The optional `plan.difficulty` can only raise that level, for
+example when redispatching after a capability failure; a lower value is
+refused. Only worker models whose ceiling covers the result run the task, and a
+refusal names the answers that added most points. A hard task is first a reason
+to split: the orchestrator is told to settle the design, separate risky from
+mechanical work and assess each piece on its own; what stays hard says why in
+`reason`. `plan.json` keeps the answers, reason, score, rubric version and
+level, and is never scored again; the Brief page of the agent panel shows them.
+`plan.json` files without an assessment are rated as before: the higher of
+their declared `difficulty`, if any, and the step band.
+
+Each model's ceiling is set in `/account` and defaults to
 `hard`; set a weak model to `easy` so that it only receives minimal tasks (one
 change, 1–2 steps, about 3 files, one verification). The orchestrator sees the
 ceilings in its worker table. When a worker fails for lack of capability

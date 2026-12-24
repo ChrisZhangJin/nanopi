@@ -361,15 +361,76 @@ fn account_ceiling_applies_to_default_and_override_paths() {
     let declared = crate::agent::difficulty::TaskRating {
         steps: 1,
         declared: Some(Difficulty::Hard),
+        ..Default::default()
     };
     for name in ["agent", "verifier"] {
-        let err = r.select(declared, name, None, None, None).unwrap_err();
+        let err = r
+            .select(declared.clone(), name, None, None, None)
+            .unwrap_err();
         assert!(err.contains("declared hard"), "{err}");
         assert!(!err.contains("steps"), "{err}");
     }
     assert!(r
         .select(Difficulty::Medium, "verifier", None, None, None)
         .is_ok());
+}
+
+/// A refusal names the answers that added most points; when only the step
+/// count is to blame it keeps the split-by-steps advice. Neither hints at
+/// answering differently.
+#[test]
+fn refusals_name_the_top_answers_or_the_step_count() {
+    use crate::agent::difficulty::{Answers, Assessment, TaskRating};
+    let task = |yes: &[&str], files_changed, steps| TaskRating {
+        steps,
+        declared: None,
+        assessment: Some(Assessment::new(
+            &active_rubric(),
+            Answers {
+                answers: yes.iter().map(|id| (id.to_string(), true)).collect(),
+                files_changed,
+            },
+            "r".into(),
+            steps,
+        )),
+    };
+    let both = |t: TaskRating, max| {
+        [
+            difficulty_error(&active_rubric(), t.clone(), Some(max)),
+            pinned_difficulty_error(&active_rubric(), "a/m", max, t),
+        ]
+    };
+    let hard = task(
+        &[
+            "new_tests",
+            "no_single_check",
+            "open_design",
+            "cross_module",
+        ],
+        0,
+        2,
+    );
+    for err in both(hard, Difficulty::Medium) {
+        assert!(
+            err.contains(
+                "score 10, mostly from open_design +4, no_single_check +3, cross_module +2)"
+            ),
+            "{err}"
+        );
+        assert!(
+            err.contains("settle the design or find the cause first"),
+            "{err}"
+        );
+        assert!(err.contains("stronger"), "{err}");
+        assert!(!err.contains("answer") && !err.contains("steps"), "{err}");
+    }
+    for err in both(task(&["no_pattern"], 10, 4), Difficulty::Easy) {
+        assert!(err.contains("files_changed +2, no_pattern +1"), "{err}");
+    }
+    for err in both(task(&["new_tests"], 0, 9), Difficulty::Medium) {
+        assert!(err.contains("at most 8 steps"), "{err}");
+        assert!(!err.contains("new_tests"), "{err}");
+    }
 }
 
 /// The idle age comes from an injected clock and is recorded, not scored:
@@ -505,7 +566,7 @@ fn routing_filters_by_difficulty_hard_medium_and_none() {
     );
     assert!(err.contains("chain") && err.contains("parallel"), "{err}");
     assert_eq!(
-        difficulty_error(Difficulty::Easy, None),
+        difficulty_error(&active_rubric(), Difficulty::Easy, None),
         "No worker models are available in the active profile/project pool"
     );
 }

@@ -3,7 +3,7 @@ use super::*;
 pub(crate) fn fixture(dir: &Path) -> PathBuf {
     let value = json!({
         "goals": [{"goal": "fix parser", "acceptance": "tests pass"}],
-        "plan": {"difficulty": "easy", "steps": [{"do": "build it", "how": "h", "verify": "v", "goal": 1}, {"do": "test it", "how": "h", "verify": "v", "goal": 1}]}
+        "plan": {"assessment": crate::agent::difficulty::test_assessment(&[]), "steps": [{"do": "build it", "how": "h", "verify": "v", "goal": 1}, {"do": "test it", "how": "h", "verify": "v", "goal": 1}]}
     });
     brief::write_plan(dir, &brief::plan_from_value(&value, "").unwrap()).unwrap();
     let path = dir.join("brief.md");

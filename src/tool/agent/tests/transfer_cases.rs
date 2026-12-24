@@ -1108,7 +1108,7 @@ fn one_failure_hint_matches_how_the_worker_ended() {
     let plan = crate::agent::brief::plan_from_value(
         &json!({
             "goals": [{"goal": "g", "acceptance": "a"}],
-            "plan": {"difficulty": "easy", "steps": [{"do": "one", "how": "h", "verify": "v"}]}
+            "plan": {"assessment": crate::agent::difficulty::test_assessment(&[]), "steps": [{"do": "one", "how": "h", "verify": "v"}]}
         }),
         "",
     )

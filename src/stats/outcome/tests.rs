@@ -467,8 +467,7 @@ fn outcome_stats_render_groups_by_model_and_n() {
         "{out:?}"
     );
     assert!(
-        out[6].contains("Samples = scored dispatches")
-            && out[6].contains("easy 0–4, medium 5–8, hard 9+"),
+        out[6].contains("Samples = scored dispatches") && out[6].contains("as rated at dispatch"),
         "{out:?}"
     );
     // Model filter keeps the sort and the notes.

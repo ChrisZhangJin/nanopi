@@ -1136,6 +1136,56 @@ fn brief_panel_updates_when_a_step_is_submitted() {
     );
 }
 
+/// The Brief page explains the difficulty; the reason is cleaned like other
+/// brief text and wraps in a narrow panel. Older plans show nothing new.
+#[test]
+fn brief_tab_shows_the_assessment() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path();
+    write_brief(path, "assessed");
+    let mut assessment =
+        crate::agent::difficulty::test_assessment(&["new_tests", "no_single_check"]);
+    assessment["files_changed"] = 4.into();
+    assessment["reason"] =
+        "red \u{1b}[31mtext, the rollout needs a manual look at the dashboard END".into();
+    let item = serde_json::json!({"goals": [{"goal": "g", "acceptance": "a"}],
+        "plan": {"difficulty": "hard", "assessment": assessment,
+            "steps": [{"do": "s", "how": "h", "verify": "v"}]}});
+    let plan = crate::agent::brief::plan_from_value(&item, "").unwrap();
+    crate::agent::brief::write_plan(path, &plan).unwrap();
+    let t = card_text(&brief_lines(path, false));
+    for want in [
+        "difficulty: hard (raised from medium) · score 5 (rubric v1)",
+        "yes: no_single_check +3, new_tests +1",
+        "files changed: 4 (+1) · plan steps: 1 (+0)",
+        "reason: red ",
+    ] {
+        assert!(t.contains(want), "{want}: {t}");
+    }
+    assert!(!t.contains('\u{1b}'), "{t}");
+    let mut panel = PanelView::new(&entry(path, AgentState::Running), None);
+    panel.show_tab(Tab::Brief);
+    let narrow = draw_text(&panel, Rect::new(0, 0, 40, 60));
+    // Wrapped, not cut: joining the rows gives the whole reason back.
+    let joined: String = narrow
+        .lines()
+        .map(|row| row.trim_matches('║').trim_end())
+        .collect::<String>()
+        .replace(' ', "");
+    assert!(joined.contains("manuallookatthedashboardEND"), "{narrow}");
+
+    std::fs::write(
+        path.join("plan.json"),
+        r#"{"v":2,"goals":[{"goal":"g","acceptance":"a"}],"steps":[{"text":"s"}]}"#,
+    )
+    .unwrap();
+    let old = card_text(&brief_lines(path, false));
+    assert!(
+        !old.contains("difficulty:") && !old.contains("reason:"),
+        "{old}"
+    );
+}
+
 /// Steps grouped under their goal with `k/n`, submitted ones ticked
 /// with time and summary line, the first unsubmitted one highlighted.
 #[test]

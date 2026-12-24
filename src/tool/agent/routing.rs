@@ -196,9 +196,9 @@ pub(super) fn resolve_worker_model(
             });
         if max < task.effective() {
             return Err(soft_error(if agent.model.is_some() {
-                crate::worker_routing::pinned_difficulty_error(model, max, task)
+                crate::worker_routing::pinned_difficulty_error(&active_rubric(), model, max, task)
             } else {
-                crate::worker_routing::difficulty_error(task, Some(max))
+                crate::worker_routing::difficulty_error(&active_rubric(), task, Some(max))
             }));
         }
     }
@@ -849,7 +849,9 @@ pub(super) fn select_profile_worker(
                 && worker_block(&l.registry, &l.spec, &m.account, &m.model).is_none()
         });
         return Err(soft_error(crate::worker_routing::difficulty_error(
-            task, best,
+            &active_rubric(),
+            task,
+            best,
         )));
     }
     // Availability is a hard gate: unavailable matches must not constrain
@@ -1012,11 +1014,5 @@ pub(super) fn select_profile_worker(
 /// The rating of a dispatch: from its plan, else (internal dispatches
 /// without a plan) easy.
 pub(super) fn dispatch_difficulty(plan: Option<&crate::agent::brief::DispatchPlan>) -> TaskRating {
-    plan.map_or(
-        TaskRating {
-            steps: 0,
-            declared: None,
-        },
-        |p| p.rating(),
-    )
+    plan.map_or_else(TaskRating::default, |p| p.rating())
 }

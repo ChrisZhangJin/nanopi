@@ -75,7 +75,7 @@ pub(super) fn prepare_routed_run(
                 parent,
                 needs,
                 additional.as_ref(),
-                task_rating,
+                task_rating.clone(),
                 dispatch_plan.and_then(|p| p.tag()),
                 &mut diagnostics,
             )?;
@@ -92,7 +92,7 @@ pub(super) fn prepare_routed_run(
         } else {
             let (model, mut route) = routing
                 .select(
-                    task_rating,
+                    task_rating.clone(),
                     &agent.name,
                     role,
                     agent.model.as_deref(),
