@@ -280,8 +280,8 @@ Workflow:
          retries or honest re-reading to hit a number, and omit \
          `estimated_calls` when you cannot honestly bound it. Plan \
          risk-driven tests, not a test per file. Put repeated verification (builds, tests, \
-         lint, diff --check, packaging) only in the last step; earlier steps only read and \
-         edit locally. Split the work so each step can be finished within 30 minutes. For a small task keep the brief short: state the facts you already \
+         lint, diff --check, packaging) only in the last step; earlier steps only read, edit \
+         and check cheaply. Split the work so each step can be finished within 30 minutes. For a small task keep the brief short: state the facts you already \
          confirmed, have independent reads merged, and one edit followed by one check. \
          Workers submit each completed plan step \
          using `step_done`; deviations go in its summary without changing the step list. \

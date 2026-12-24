@@ -1544,7 +1544,7 @@ pub fn brief_lines(dir: &Path, worker_ended: bool) -> Vec<CardLine> {
                     format!("    acceptance: {}", brief_line(&goal.acceptance)),
                 ));
                 for i in members {
-                    let text = brief_line(&plan.steps[i].text);
+                    let text = brief_line(&plan.steps[i].action);
                     if submitted & (1 << i) != 0 {
                         // One bounded header read per submitted step.
                         let (at, first) =

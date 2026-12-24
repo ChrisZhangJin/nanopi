@@ -576,21 +576,22 @@ impl Tool for AgentTool {
         });
         let plan_schema = json!({
             "type": "object",
-            "description": "required: the agent's steps (1-12), each ending in a checkable result. Fold investigation and code reading into the step they serve; do not list them as steps. Difficulty is the higher of `difficulty` and the step count (1-4 easy, 5-8 medium, 9-12 hard); only worker models that take it run the task, else it is refused. Too hard, or more than 12 steps: split into several smaller tasks (chain or parallel). `estimated_calls`: {min?, max?}, optional: your estimate of the model requests the worker will need, shown as an estimate, never a quota.",
+            "description": "required: the agent's steps (1-12) Fold investigation and code reading into the step they serve; do not list them as steps. Difficulty is the higher of `difficulty` and the step count (1-4 easy, 5-8 medium, 9-12 hard); only worker models that take it run the task, else it is refused. Too hard, or more than 12 steps: split into several smaller tasks (chain or parallel). `estimated_calls` is optional: your estimate, never a quota.",
             "properties": {
                 "steps": {
                     "type": "array",
                     "items": {
                         "type": "object",
                         "properties": {
-                            "text": {"type": "string", "maxLength": 200, "description": "the step, one short line."},
-                            "goal": {"type": "integer", "minimum": 1, "maximum": 1, "description": "optional: the goal this step serves; defaults to 1 (the agent's only goal)."}
+                            "do": {"type": "string", "maxLength": 200, "description": "action and exact target (file, symbol or command)."},
+                            "how": {"type": "string", "maxLength": 600, "description": "method, limits, what not to touch."},
+                            "verify": {"type": "string", "maxLength": 300, "description": "the check and its expected result."},
+                            "goal": {"type": "integer", "minimum": 1, "maximum": 1, "description": "optional; defaults to 1, the only goal."}
                         },
-                        "required": ["text"]
+                        "required": ["do", "how", "verify"]
                     },
                     "minItems": 1,
-                    "maxItems": 12,
-                    "description": "the steps, in order."
+                    "maxItems": 12
                 },
                 "difficulty": {
                     "type": "string",
@@ -600,8 +601,8 @@ impl Tool for AgentTool {
                 "estimated_calls": {
                     "type": "object",
                     "properties": {
-                        "min": {"type": "integer", "minimum": 1, "description": "fewest model calls you realistically expect."},
-                        "max": {"type": "integer", "minimum": 1, "description": "most model calls before the plan should be revisited."}
+                        "min": {"type": "integer", "minimum": 1, "description": "fewest you realistically expect."},
+                        "max": {"type": "integer", "minimum": 1, "description": "most before the plan needs revisiting."}
                     },
                     "description": "estimated model calls; at least one of min/max; omit entirely when unknown."
                 }
@@ -620,7 +621,7 @@ impl Tool for AgentTool {
                 "working through a sequence of dependent steps (chain mode) over ",
                 "several short, separate dispatches.\n\n",
                 "Put repeated verification (builds, tests, lint, diff --check, packaging) ",
-                "only in the last step; earlier steps only read and edit locally. Keep a ",
+                "only in the last step; earlier steps only read, edit and check cheaply. Keep a ",
                 "small task's brief short: give the facts already confirmed, merge ",
                 "independent reads, one edit then one check. State the report shape in the ",
                 "brief: steps are the ledger, the report is the conclusion — exactly four ",

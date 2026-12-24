@@ -1241,8 +1241,10 @@ fn plan(min: Option<u64>, max: Option<u64>) -> DispatchPlan {
         }],
         steps: ["a", "b"]
             .map(|t| crate::agent::brief::PlanStep {
-                text: t.into(),
+                action: t.into(),
                 goal: 1,
+
+                ..Default::default()
             })
             .to_vec(),
         estimated_calls: Some(EstimatedCalls { min, max }),

@@ -17,8 +17,9 @@ fn with_contract(mut v: Value) -> Value {
         if let Some(o) = it.as_object_mut() {
             o.entry("goals")
                 .or_insert_with(|| json!([{"goal": "do the task", "acceptance": "it is done"}]));
-            o.entry("plan")
-                .or_insert_with(|| json!({"steps": [{"text": "do it", "goal": 1}]}));
+            o.entry("plan").or_insert_with(
+                || json!({"steps": [{"do": "do it", "how": "h", "verify": "v", "goal": 1}]}),
+            );
             if let Some(plan) = o.get_mut("plan").and_then(Value::as_object_mut) {
                 plan.entry("difficulty").or_insert_with(|| json!("easy"));
             }
@@ -229,7 +230,7 @@ fn dispatch_plan_is_written_and_survives_continuation() {
     };
     let plan = crate::agent::brief::plan_from_value(&json!({
         "goals": [{"goal": "fix the bug", "acceptance": "tests pass"}],
-        "plan": {"difficulty": "easy", "steps": (["inspect", "fix", "test", "lint", "report"].map(|t| json!({"text": t, "goal": 1}))),
+        "plan": {"difficulty": "easy", "steps": (["inspect", "fix", "test", "lint", "report"].map(|t| json!({"do": t, "how": "h", "verify": "v", "goal": 1}))),
                  "estimated_calls": {"min": 3, "max": 6}}
     }), "").unwrap();
     let p = prepare_routed_run(
@@ -295,7 +296,7 @@ fn dispatch_plan_is_written_and_survives_continuation() {
 fn contract(steps: usize) -> crate::agent::brief::DispatchPlan {
     crate::agent::brief::plan_from_value(&json!({
         "goals": [{"goal": "g", "acceptance": "a"}],
-        "plan": {"difficulty": "easy", "steps": (0..steps).map(|i| json!({"text": format!("s{i}"), "goal": 1})).collect::<Vec<_>>()}
+        "plan": {"difficulty": "easy", "steps": (0..steps).map(|i| json!({"do": format!("s{i}"), "how": "h", "verify": "v", "goal": 1})).collect::<Vec<_>>()}
     }), "").unwrap()
 }
 
@@ -421,7 +422,7 @@ fn ensure_report_stitches_partial_steps_and_cap_still_applies() {
         let plan = crate::agent::brief::plan_from_value(
             &json!({
                 "goals": [{"goal": "g", "acceptance": "a"}],
-                "plan": {"difficulty": "easy", "steps": [{"text": "one", "goal": 1}, {"text": "two", "goal": 1}]}
+                "plan": {"difficulty": "easy", "steps": [{"do": "one", "how": "h", "verify": "v", "goal": 1}, {"do": "two", "how": "h", "verify": "v", "goal": 1}]}
             }),
             "",
         )
@@ -973,7 +974,7 @@ fn parse_item_requires_goals_and_plan_in_every_mode() {
     let item = parse_item(&json!({
         "task": "t",
         "goals": [{"goal": "fix", "acceptance": "tests pass"}],
-        "plan": {"difficulty": "easy", "steps": [{"text": "read", "goal": 1}, {"text": "test", "goal": 1}], "estimated_calls": {"min": 2, "max": 4}}
+        "plan": {"difficulty": "easy", "steps": [{"do": "read", "how": "h", "verify": "v", "goal": 1}, {"do": "test", "how": "h", "verify": "v", "goal": 1}], "estimated_calls": {"min": 2, "max": 4}}
     }), "").unwrap();
     assert_eq!(item.plan.step_texts(), ["read", "test"]);
     assert_eq!(
@@ -1021,7 +1022,7 @@ fn parse_item_requires_goals_and_plan_in_every_mode() {
     .unwrap_err();
     assert!(err.starts_with("`tasks[1].plan.steps`"), "{err}");
     let err = parse_item(
-        &with_contract(json!({"task": "t", "plan": {"difficulty": "easy", "steps": [{"text": "a", "goal": 1}], "estimated_calls": {"min": 0}}})),
+        &with_contract(json!({"task": "t", "plan": {"difficulty": "easy", "steps": [{"do": "a", "how": "h", "verify": "v", "goal": 1}], "estimated_calls": {"min": 0}}})),
         "",
     )
     .unwrap_err();
@@ -1040,13 +1041,13 @@ fn contract_takes_exactly_one_goal_and_an_optional_step_goal() {
     let props = &params["properties"];
     assert_eq!(props["goals"]["maxItems"], json!(1));
     let step = &props["plan"]["properties"]["steps"]["items"];
-    assert_eq!(step["required"], json!(["text"]));
+    assert_eq!(step["required"], json!(["do", "how", "verify"]));
     assert_eq!(step["properties"]["goal"]["maximum"], json!(1));
 
     let it = parse_item(
         &with_contract(json!({
             "task": "t",
-            "plan": {"difficulty": "easy", "steps": [{"text": "a"}, {"text": "b", "goal": 1}]}
+            "plan": {"difficulty": "easy", "steps": [{"do": "a", "how": "h", "verify": "v"}, {"do": "b", "how": "h", "verify": "v", "goal": 1}]}
         })),
         "",
     )
@@ -1077,7 +1078,7 @@ async fn the_tool_refuses_over_limit_contracts() {
             .map(|i| json!({"goal": format!("g{i}"), "acceptance": "a"}))
             .collect::<Vec<_>>())
     };
-    let steps = |n: usize, g: usize| json!({"difficulty": "easy", "steps": (0..n).map(|i| json!({"text": format!("s{i}"), "goal": g})).collect::<Vec<_>>()});
+    let steps = |n: usize, g: usize| json!({"difficulty": "easy", "steps": (0..n).map(|i| json!({"do": format!("s{i}"), "how": "h", "verify": "v", "goal": g})).collect::<Vec<_>>()});
     for (args, want) in [
         (
             json!({"task": "t", "goals": goals(0), "plan": steps(1, 1)}),
@@ -6253,7 +6254,7 @@ async fn rotation_ignores_previews_refusals_redos_pins_and_hard_tasks() {
     let mut item = auto_item();
     item.plan = crate::agent::brief::plan_from_value(
         &json!({"goals": [{"goal": "g", "acceptance": "a"}],
-            "plan": {"difficulty": "easy", "steps": (0..12).map(|i| json!({"text": format!("s{i}"), "goal": 1}))
+            "plan": {"difficulty": "easy", "steps": (0..12).map(|i| json!({"do": format!("s{i}"), "how": "h", "verify": "v", "goal": 1}))
                 .collect::<Vec<_>>()}}),
         "",
     )
@@ -6506,7 +6507,7 @@ fn a_declared_hard_one_step_task_never_reaches_an_easy_only_model() {
     use crate::agent::difficulty::Difficulty;
     let plan = crate::agent::brief::plan_from_value(
         &json!({"goals": [{"goal": "g", "acceptance": "a"}],
-            "plan": {"difficulty": "hard", "steps": [{"text": "review"}]}}),
+            "plan": {"difficulty": "hard", "steps": [{"do": "review", "how": "h", "verify": "v"}]}}),
         "",
     )
     .unwrap();

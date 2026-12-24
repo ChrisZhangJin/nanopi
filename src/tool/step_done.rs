@@ -150,7 +150,7 @@ impl Tool for StepDoneTool {
         let step = &plan.steps[num - 1];
         let goal = &plan.goals[step.goal - 1];
         let at = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
-        let mut body = format!("# Step {num}: {}\n\nGoal {}: {}\n\nAcceptance: {}\n\nCompleted: {at}\n\n## Summary\n\n{}\n", step.text, step.goal, goal.goal, goal.acceptance, summary.trim());
+        let mut body = format!("# Step {num}: {}\n\nGoal {}: {}\n\nAcceptance: {}\n\nCompleted: {at}\n\n## Summary\n\n{}\n", step.action, step.goal, goal.goal, goal.acceptance, summary.trim());
         for (heading, entries) in [("Files", files), ("Checks", checks)] {
             body.push_str(&format!("\n## {heading}\n\n"));
             if entries.is_empty() {

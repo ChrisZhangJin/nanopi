@@ -193,7 +193,16 @@ impl DispatchPlan {
 /// `goal` is optional and defaults to 1 (the agent's only goal).
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct PlanStep {
-    pub text: String,
+    /// `do`: the action and its exact target; the only part compact views
+    /// show. Older `plan.json` files hold it as `text`.
+    #[serde(rename = "do", alias = "text")]
+    pub action: String,
+    /// Method and limits; empty only in a step loaded from an older file.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub how: String,
+    /// The check and its expected result; empty as `how` is.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub verify: String,
     #[serde(default = "default_step_goal")]
     pub goal: usize,
 }
@@ -216,7 +225,7 @@ pub struct DispatchPlan {
     pub v: u8,
     #[serde(default)]
     pub goals: Vec<DispatchGoal>,
-    /// Steps in order, one short line each.
+    /// Steps in order.
     #[serde(default)]
     pub steps: Vec<PlanStep>,
     /// `plan.difficulty` as declared; absent in older `plan.json` files.
@@ -257,9 +266,9 @@ impl DispatchPlan {
         self.rating().effective()
     }
 
-    /// The step lines, in order.
+    /// Each step's `do` line, in order.
     pub fn step_texts(&self) -> Vec<String> {
-        self.steps.iter().map(|s| s.text.clone()).collect()
+        self.steps.iter().map(|s| s.action.clone()).collect()
     }
 }
 
@@ -272,7 +281,9 @@ pub const PLAN_FILE: &str = "plan.json";
 pub const GOALS_MAX: usize = 1;
 pub const ARCHIVE_GOALS_MAX: usize = 2;
 pub const PLAN_MAX_STEPS: usize = 12;
-pub const PLAN_STEP_CHARS: usize = 200;
+pub const STEP_DO_CHARS: usize = 200;
+pub const STEP_HOW_CHARS: usize = 600;
+pub const STEP_VERIFY_CHARS: usize = 300;
 pub const GOAL_CHARS: usize = 300;
 pub const ACCEPTANCE_CHARS: usize = 500;
 const PLAN_VERSION: u8 = 2;
@@ -375,7 +386,9 @@ pub fn plan_from_value(item: &serde_json::Value, prefix: &str) -> Result<Dispatc
     let Some(plan_v) = item.get("plan").filter(|v| !v.is_null()) else {
         return err(
             "plan",
-            format!("is required: {{steps: [{{text}}, ...]}} with 1-{PLAN_MAX_STEPS} steps"),
+            format!(
+                "is required: {{steps: [{{do, how, verify}}, ...]}} with 1-{PLAN_MAX_STEPS} steps"
+            ),
         );
     };
     let Some(obj) = plan_v.as_object() else {
@@ -384,7 +397,7 @@ pub fn plan_from_value(item: &serde_json::Value, prefix: &str) -> Result<Dispatc
     let Some(Value::Array(arr)) = obj.get("steps") else {
         return err(
             "plan.steps",
-            "is required: an array of {text} objects".into(),
+            "is required: an array of {do, how, verify} objects".into(),
         );
     };
     if arr.is_empty() {
@@ -403,13 +416,37 @@ pub fn plan_from_value(item: &serde_json::Value, prefix: &str) -> Result<Dispatc
     let mut steps = Vec::with_capacity(arr.len());
     for (i, s) in arr.iter().enumerate() {
         let k = format!("plan.steps[{i}]");
-        let Some(text) = s.get("text").and_then(Value::as_str) else {
-            return err(&k, "must be an object with a string `text`".into());
-        };
-        let text = one_line(text);
-        if text.is_empty() {
-            return err(&format!("{k}.text"), "must not be empty".into());
+        if !s.is_object() {
+            return err(&k, "must be an object {do, how, verify}".into());
         }
+        if s.get("text").is_some() {
+            return err(
+                &format!("{k}.text"),
+                "is no longer accepted: give the step as `do` (action and target), `how` \
+(method and limits) and `verify` (check and expected result)"
+                    .into(),
+            );
+        }
+        let part = |name: &str, cap: usize| -> Result<String, String> {
+            let k = key(&format!("{k}.{name}"));
+            let text = s
+                .get(name)
+                .and_then(Value::as_str)
+                .map(one_line)
+                .unwrap_or_default();
+            if text.is_empty() {
+                return Err(format!("`{k}` must be a non-empty string"));
+            }
+            if text.chars().count() > cap {
+                return Err(format!(
+                    "`{k}` is longer than {cap} characters; shorten it or split the step"
+                ));
+            }
+            Ok(text)
+        };
+        let action = part("do", STEP_DO_CHARS)?;
+        let how = part("how", STEP_HOW_CHARS)?;
+        let verify = part("verify", STEP_VERIFY_CHARS)?;
         // `goal` is optional: a step without one serves the agent's
         // only goal.
         let goal = match s.get("goal") {
@@ -427,12 +464,12 @@ pub fn plan_from_value(item: &serde_json::Value, prefix: &str) -> Result<Dispatc
                 }
             },
         };
-        let long = text.chars().count() > PLAN_STEP_CHARS;
-        let mut text = text.chars().take(PLAN_STEP_CHARS).collect::<String>();
-        if long {
-            text.push('…');
-        }
-        steps.push(PlanStep { text, goal });
+        steps.push(PlanStep {
+            action,
+            how,
+            verify,
+            goal,
+        });
     }
     let estimated_calls = match obj.get("estimated_calls") {
         None | Some(Value::Null) => None,
@@ -595,13 +632,18 @@ fn capitalize(s: &str) -> String {
         .unwrap_or_default()
 }
 
+/// Size cap of `plan.json`: every text field of the largest plan that still
+/// loads at its worst-case JSON escape (six bytes per character), plus room
+/// for keys and numbers.
+pub(crate) const PLAN_FILE_CAP: usize = 6
+    * (PLAN_MAX_STEPS * (STEP_DO_CHARS + STEP_HOW_CHARS + STEP_VERIFY_CHARS)
+        + ARCHIVE_GOALS_MAX * (GOAL_CHARS + ACCEPTANCE_CHARS + TAG_CHARS))
+    + 4 * 1024;
+
 /// Read `plan.json`; `None` when absent, oversized, or from another shape.
 pub fn load_plan(dir: &Path) -> Option<DispatchPlan> {
-    // Allow for worst-case JSON escapes (six bytes per input character)
-    // as well as the structural overhead of a maximum-sized valid plan.
-    const CAP: usize = 32 * 1024;
-    let bytes = read_head_bounded(&dir.join(PLAN_FILE), CAP as u64 + 1)?;
-    if bytes.len() > CAP {
+    let bytes = read_head_bounded(&dir.join(PLAN_FILE), PLAN_FILE_CAP as u64 + 1)?;
+    if bytes.len() > PLAN_FILE_CAP {
         return None;
     }
     let plan: DispatchPlan = serde_json::from_slice(&bytes).ok()?;
@@ -685,9 +727,14 @@ diagnosis unless the task asks for it; suggest those as a follow-up instead.\n",
         out.push_str(&format!(
             "{}. {} (goal {})\n",
             i + 1,
-            escape_body(&step.text),
+            escape_body(&step.action),
             step.goal
         ));
+        for (label, part) in [("How", &step.how), ("Verify", &step.verify)] {
+            if !part.is_empty() {
+                out.push_str(&format!("   {label}: {}\n", escape_body(part)));
+            }
+        }
     }
     out.push_str(&format!(
         "\nEach step must end in a result you can check. Never skip verification to hit an \
@@ -700,7 +747,7 @@ estimate. Estimated model calls: {} — an estimate, not a measurement or a targ
 /// Worker-side verification policy, in every planned brief and the pinned
 /// context: repeated checks belong to the last step only.
 pub(crate) const WORKER_VERIFY_POLICY: &str = "Run repeated verification (builds, tests, lint, \
-diff --check, packaging) only in the last step; earlier steps only read and edit locally. \
+diff --check, packaging) only in the last step; earlier steps only read, edit and run cheap checks (rg, reading the result, a type check). \
 On a small task merge independent reads, make one edit, then check it once. \
 Call `step_done` for each step within 30 minutes; if a step runs longer, first submit \
 the facts you have confirmed so far.";
@@ -1474,7 +1521,7 @@ pub fn render_report(
                 .filter(|(_, step)| step.goal == i + 1)
             {
                 let num = j + 1;
-                let step_text = escape_body(&step.text);
+                let step_text = escape_body(&step.action);
                 if submitted & (1 << j) == 0 {
                     out.push_str(&format!("- Step {num}: {step_text} — incomplete\n"));
                 } else {

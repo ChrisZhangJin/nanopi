@@ -485,7 +485,7 @@ fn render(
             out.push(l(Section, "  steps".into()));
             let mut current_shown = false;
             for (i, step) in p.steps.iter().enumerate() {
-                let text = super::agent_panel::brief_line(&step.text);
+                let text = super::agent_panel::brief_line(&step.action);
                 if submitted & (1 << i) != 0 {
                     let (at, _) = crate::agent::brief::step_preview(dir, i + 1).unwrap_or_default();
                     let at = chrono::DateTime::parse_from_rfc3339(&at)

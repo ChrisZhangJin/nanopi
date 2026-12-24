@@ -118,7 +118,12 @@ worker timeouts still apply while paused.
 `report.md` always gets written — when the worker finishes, and also when it
 is stopped or fails (then nanopi writes a partial report from what was
 submitted). Every dispatch carries `goals` (`{goal, acceptance}`, at most two)
-and `plan.steps` (`{text, goal}`, 1–12). New dispatches also declare
+and `plan.steps` (`{do, how, verify, goal?}`, 1–12). `do` is the action and its
+exact target (at most 200 characters), `how` the method and limits (600) and
+`verify` the check and its expected result (300); all three are required and an
+over-long one is refused, never cut. The worker's brief shows all three, while
+panels, lists and reports show only `do`. `plan.json` files with `text` steps
+still load. New dispatches also declare
 `plan.difficulty`, judged by content: `easy` (the change is already decided,
 local and mechanical), `medium` (some local judgement or several related files)
 or `hard` (design choices, cross-module coupling, concurrency, data safety, or
@@ -127,7 +132,7 @@ value and the step band (1–4 easy, 5–8 medium, 9–12 hard); only worker mod
 whose ceiling covers it run the task. `plan.json` files without the field are
 rated by steps alone. A worker started from such a brief
 gets the worker-only `step_done` tool and calls it right after each step:
-`step_done({step, summary, files?, checks?})` writes `steps/NN.md` (step text,
+`step_done({step, summary, files?, checks?})` writes `steps/NN.md` (the step's `do` line,
 goal and acceptance, UTC completion time, summary, files, checks) and a `step`
 timeline event; resubmitting a step replaces it. The report is stitched from
 those files:

@@ -390,16 +390,22 @@ fn stepped_archive() -> tempfile::TempDir {
         ],
         steps: vec![
             PlanStep {
-                text: "stitch report".into(),
+                action: "stitch report".into(),
                 goal: 1,
+
+                ..Default::default()
             },
             PlanStep {
-                text: "partial report".into(),
+                action: "partial report".into(),
                 goal: 1,
+
+                ..Default::default()
             },
             PlanStep {
-                text: "step_stalled".into(),
+                action: "step_stalled".into(),
                 goal: 2,
+
+                ..Default::default()
             },
         ],
         estimated_calls: None,
@@ -711,8 +717,10 @@ fn plan(steps: &[&str], min: Option<u64>, max: Option<u64>) -> DispatchPlan {
         steps: steps
             .iter()
             .map(|s| PlanStep {
-                text: s.to_string(),
+                action: s.to_string(),
                 goal: 1,
+
+                ..Default::default()
             })
             .collect(),
         estimated_calls: if min.is_none() && max.is_none() {
@@ -736,7 +744,9 @@ fn goal(n: usize) -> serde_json::Value {
 
 fn steps(n: usize, goal: usize) -> serde_json::Value {
     serde_json::json!((0..n)
-        .map(|i| serde_json::json!({"text": format!("s{i}"), "goal": goal}))
+        .map(
+            |i| serde_json::json!({"do": format!("s{i}"), "how": "h", "verify": "v", "goal": goal})
+        )
         .collect::<Vec<_>>())
 }
 
@@ -758,8 +768,10 @@ fn goals_and_steps_render_after_the_task() {
         tag: None,
     });
     p.steps.push(PlanStep {
-        text: "update README".into(),
+        action: "update README".into(),
         goal: 2,
+
+        ..Default::default()
     });
     s.plan = Some(p);
     let b = render_brief(&s);
@@ -814,7 +826,10 @@ fn plan_steps_cannot_inject_amendments_or_headings() {
 fn plan_from_value_parses_goals_steps_and_estimate() {
     use serde_json::json;
     // A step may omit `goal`; it then serves the agent's only goal.
-    let mut v = item(goal(1), json!([{"text": "a"}, {"text": "b", "goal": 1}]));
+    let mut v = item(
+        goal(1),
+        json!([{"do": "a", "how": "h", "verify": "v"}, {"do": "b", "how": "h", "verify": "v", "goal": 1}]),
+    );
     v["plan"]["estimated_calls"] = json!({"min": 2, "max": 5});
     let ok = plan_from_value(&v, "").unwrap();
     assert_eq!(ok.goals.len(), 1);
@@ -822,11 +837,15 @@ fn plan_from_value_parses_goals_steps_and_estimate() {
         ok.steps,
         [
             PlanStep {
-                text: "a".into(),
+                action: "a".into(),
+                how: "h".into(),
+                verify: "v".into(),
                 goal: 1
             },
             PlanStep {
-                text: "b".into(),
+                action: "b".into(),
+                how: "h".into(),
+                verify: "v".into(),
                 goal: 1
             }
         ]
@@ -899,11 +918,16 @@ fn steps_thirteen_or_bad_goal_are_refused() {
     assert!(plan_from_value(&item(goal(1), steps(2, 0)), "").is_err());
     // A step without a `goal` field is accepted: it serves goal 1.
     assert_eq!(
-        plan_from_value(&item(goal(1), json!([{"text": "a"}])), "")
-            .unwrap()
-            .steps,
+        plan_from_value(
+            &item(goal(1), json!([{"do": "a", "how": "h", "verify": "v"}])),
+            ""
+        )
+        .unwrap()
+        .steps,
         [PlanStep {
-            text: "a".into(),
+            action: "a".into(),
+            how: "h".into(),
+            verify: "v".into(),
             goal: 1
         }]
     );
@@ -913,7 +937,10 @@ fn steps_thirteen_or_bad_goal_are_refused() {
         (item(goal(1), json!("a")), "not array"),
         (item(goal(1), json!(["a"])), "plain strings"),
         (
-            item(goal(1), json!([{"text": " ", "goal": 1}])),
+            item(
+                goal(1),
+                json!([{"do": " ", "how": "h", "verify": "v", "goal": 1}]),
+            ),
             "empty step",
         ),
     ] {
@@ -1022,27 +1049,130 @@ fn two_goal_archive_from_an_earlier_version_still_loads_and_renders() {
     assert!(plan_from_value(&item(goal(2), steps(1, 1)), "").is_err());
 }
 
+/// The largest plan that can load (a two-goal archive, every text at its
+/// limit, every character a six-byte JSON escape) fits under the cap.
 #[test]
-fn archived_plan_accepts_max_size_escaped_text_but_rejects_oversized_files() {
-    use serde_json::json;
+fn the_largest_escaped_plan_loads_and_oversized_files_do_not() {
     let dir = tempfile::tempdir().unwrap();
-    let goals = vec![
-        json!({"goal": "\0".repeat(GOAL_CHARS), "acceptance": "\0".repeat(ACCEPTANCE_CHARS)});
-        GOALS_MAX
-    ];
-    let steps = vec![json!({"text": "\0".repeat(PLAN_STEP_CHARS), "goal": 1}); PLAN_MAX_STEPS];
-    let plan = plan_from_value(
-        &json!({"goals": goals, "plan": {"difficulty": "easy", "steps": steps}}),
-        "",
-    )
-    .unwrap();
+    let max = |n: usize| "\0".repeat(n);
+    let plan = DispatchPlan {
+        v: PLAN_VERSION,
+        goals: (0..ARCHIVE_GOALS_MAX)
+            .map(|_| DispatchGoal {
+                goal: max(GOAL_CHARS),
+                acceptance: max(ACCEPTANCE_CHARS),
+                tag: Some(max(TAG_CHARS)),
+            })
+            .collect(),
+        steps: (0..PLAN_MAX_STEPS)
+            .map(|_| PlanStep {
+                action: max(STEP_DO_CHARS),
+                how: max(STEP_HOW_CHARS),
+                verify: max(STEP_VERIFY_CHARS),
+                goal: ARCHIVE_GOALS_MAX,
+            })
+            .collect(),
+        declared_difficulty: Some(crate::agent::difficulty::Difficulty::Medium),
+        estimated_calls: Some(EstimatedCalls {
+            min: Some(u64::MAX),
+            max: Some(u64::MAX),
+        }),
+        intent: Some(Intent::FindExamples),
+        side_effects: SideEffect::ALL.to_vec(),
+        max_actions: Some(u64::MAX),
+        report: Some(ReportLevel::Evidence),
+    };
     write_plan(dir.path(), &plan).unwrap();
     assert_eq!(load_plan(dir.path()), Some(plan));
     let path = dir.path().join(PLAN_FILE);
     let mut contents = std::fs::read_to_string(&path).unwrap();
-    contents.push_str(&" ".repeat(32 * 1024));
+    contents.push_str(&" ".repeat(PLAN_FILE_CAP));
     std::fs::write(path, contents).unwrap();
     assert!(load_plan(dir.path()).is_none());
+}
+
+/// Each of the three parts is required and bounded in characters; a
+/// refusal names the step and field and nothing is cut.
+#[test]
+fn step_parts_are_required_and_bounded() {
+    use serde_json::json;
+    let parts = [
+        ("do", STEP_DO_CHARS),
+        ("how", STEP_HOW_CHARS),
+        ("verify", STEP_VERIFY_CHARS),
+    ];
+    let ok = json!({"do": "a", "how": "b", "verify": "c"});
+    let parse = |second: &serde_json::Value| {
+        plan_from_value(&item(goal(1), json!([ok, second])), "tasks[0]")
+    };
+    for (name, cap) in parts {
+        let k = format!("`tasks[0].plan.steps[1].{name}`");
+        let mut missing = ok.clone();
+        missing.as_object_mut().unwrap().remove(name);
+        let mut bad = vec![missing];
+        for value in [json!(null), json!(7), json!(""), json!(" \n\t ")] {
+            let mut step = ok.clone();
+            step[name] = value;
+            bad.push(step);
+        }
+        for step in bad {
+            let err = parse(&step).unwrap_err();
+            assert_eq!(err, format!("{k} must be a non-empty string"), "{step}");
+        }
+        let mut step = ok.clone();
+        step[name] = json!(format!("  {}  ", "界".repeat(cap)));
+        let plan = parse(&step).unwrap();
+        let kept = serde_json::to_value(&plan.steps[1]).unwrap();
+        assert_eq!(kept[name], json!("界".repeat(cap)), "{name}");
+        step[name] = json!("界".repeat(cap + 1));
+        let err = parse(&step).unwrap_err();
+        assert!(
+            err.starts_with(&k) && err.contains(&format!("longer than {cap} characters")),
+            "{err}"
+        );
+    }
+    let mut both = ok.clone();
+    both["text"] = json!("old");
+    for step in [json!({"text": "old", "goal": 1}), both] {
+        let err = parse(&step).unwrap_err();
+        for name in ["plan.steps[1].text", "`do`", "`how`", "`verify`"] {
+            assert!(err.contains(name), "{err}");
+        }
+    }
+}
+
+/// The brief and pinned context show all three parts, escaped; compact
+/// views get `do` only. An old `text` step loads and renders as before.
+#[test]
+fn step_parts_render_and_old_text_steps_still_load() {
+    let plan = plan_from_value(
+        &item(
+            goal(1),
+            serde_json::json!([{"do": "edit x", "how": "only x", "verify": "rg x finds it"}]),
+        ),
+        "",
+    )
+    .unwrap();
+    let body = render_plan_section(&plan);
+    assert!(
+        body.contains("1. edit x (goal 1)\n   How: only x\n   Verify: rg x finds it\n"),
+        "{body}"
+    );
+    assert_eq!(plan.step_texts(), ["edit x"]);
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join(PLAN_FILE),
+        r#"{"v":2,"goals":[{"goal":"g","acceptance":"a"}],"steps":[{"text":"old step","goal":1}]}"#,
+    )
+    .unwrap();
+    let old = load_plan(dir.path()).unwrap();
+    assert_eq!(old.step_texts(), ["old step"]);
+    let pinned = pinned_context(&dir.path().join("brief.md")).unwrap();
+    assert!(
+        pinned.contains("1. old step (goal 1)\n\nEach step"),
+        "{pinned}"
+    );
+    assert!(!pinned.contains("How:") && !pinned.contains("Verify:"));
 }
 
 fn brief_with_plan(dir: &Path, task: &str, steps: &[&str]) -> std::path::PathBuf {
@@ -1116,25 +1246,25 @@ fn goal_tags_are_normalised_and_rendered() {
     assert_eq!(normalize_tag("   "), None);
     let v = serde_json::json!({"task": "t", "goals": [
         {"goal": "g", "acceptance": "ok", "tag": " Data  Fix "}],
-        "plan": {"difficulty": "easy", "steps": [{"text": "s", "goal": 1}]}});
+        "plan": {"difficulty": "easy", "steps": [{"do": "s", "how": "h", "verify": "v", "goal": 1}]}});
     let p = plan_from_value(&v, "").unwrap();
     assert_eq!(p.tag(), Some("data-fix"));
     assert!(render_plan_section(&p).contains("   Tag: data-fix\n"));
     let long = serde_json::json!({"task": "t", "goals": [
         {"goal": "g", "acceptance": "ok", "tag": "x".repeat(41)}],
-        "plan": {"difficulty": "easy", "steps": [{"text": "s", "goal": 1}]}});
+        "plan": {"difficulty": "easy", "steps": [{"do": "s", "how": "h", "verify": "v", "goal": 1}]}});
     assert!(plan_from_value(&long, "")
         .unwrap_err()
         .contains("goals[0].tag"));
     let none = serde_json::json!({"task": "t", "goals": [{"goal": "g", "acceptance": "ok"}],
-        "plan": {"difficulty": "easy", "steps": [{"text": "s", "goal": 1}]}});
+        "plan": {"difficulty": "easy", "steps": [{"do": "s", "how": "h", "verify": "v", "goal": 1}]}});
     assert_eq!(plan_from_value(&none, "").unwrap().tag(), None);
 }
 
 fn scoped(extra: serde_json::Value) -> serde_json::Value {
     let mut v = serde_json::json!({"task": "t", "goals": [
         {"goal": "g", "acceptance": "ok"}],
-        "plan": {"difficulty": "easy", "steps": [{"text": "s", "goal": 1}]}});
+        "plan": {"difficulty": "easy", "steps": [{"do": "s", "how": "h", "verify": "v", "goal": 1}]}});
     v.as_object_mut()
         .unwrap()
         .extend(extra.as_object().unwrap().clone());
