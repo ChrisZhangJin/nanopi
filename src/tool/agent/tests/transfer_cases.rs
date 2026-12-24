@@ -328,9 +328,12 @@ async fn only_a_capability_transfer_counts_against_the_old_model() {
         let store =
             crate::stats::tool_durations::Store::open_with_timeout(&db, Duration::from_secs(1))
                 .unwrap();
-        drop(store);
+        // Not `load_outcomes`: a parallel test may have cached this path
+        // while the store was still empty.
         let now = chrono::Utc::now().timestamp_millis();
-        let rows = crate::worker_routing::load_outcomes(now).unwrap_or_default();
+        let rows = store
+            .query_outcome_stats(now, crate::stats::outcome::OUTCOME_HALF_LIFE_DAYS)
+            .unwrap();
         let old = rows.iter().find(|r| r.model == "gpt-5.4");
         assert_eq!(
             old.is_some_and(|r| r.n == 1 && r.w_fail > 0.9),
@@ -338,6 +341,32 @@ async fn only_a_capability_transfer_counts_against_the_old_model() {
             "{rows:?}"
         );
     }
+}
+
+#[tokio::test]
+async fn a_busy_stats_store_does_not_lose_the_capability_outcome() {
+    let _stats = crate::TempNanopiHome::new();
+    let db = crate::stats::db_path().unwrap();
+    let wait = Duration::from_secs(5);
+    drop(crate::stats::tool_durations::Store::open_with_timeout(&db, wait).unwrap());
+    let (locked, ready) = std::sync::mpsc::channel();
+    let path = db.clone();
+    let holder = std::thread::spawn(move || {
+        let conn = rusqlite::Connection::open(path).unwrap();
+        conn.execute_batch("BEGIN IMMEDIATE").unwrap();
+        locked.send(()).unwrap();
+        std::thread::sleep(Duration::from_secs(2));
+        conn.execute_batch("COMMIT").unwrap();
+    });
+    ready.recv().unwrap();
+    let agent = tempfile::tempdir().unwrap();
+    crate::agent_registry::record_transfer_outcome(agent.path(), "alpha", "gpt-5.4", 1);
+    holder.join().unwrap();
+    let rows: i64 = rusqlite::Connection::open(db)
+        .unwrap()
+        .query_row("SELECT COUNT(*) FROM dispatch_outcomes", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(rows, 1);
 }
 
 #[tokio::test]
@@ -1025,6 +1054,30 @@ async fn the_limit_is_checked_again_when_the_switch_is_applied() {
     });
     assert!(out.is_error);
     assert_eq!(transfer_records(&agent_dir(&l)).len(), 3);
+}
+
+#[tokio::test]
+async fn only_the_agents_own_process_is_interrupted() {
+    use std::os::unix::process::{CommandExt, ExitStatusExt};
+    let first = r#"d="$(dirname "$4")"; trap 'touch "$d/interrupted"; exit 1' INT; touch "$d/ready"; while :; do sleep 0.01; done"#;
+    let (cwd, l) = setup(&worker(first, &ok()));
+    // Stands in for a process that got the worker's pid after it was reaped.
+    let mut bystander = std::process::Command::new("sleep")
+        .arg("60")
+        .process_group(0)
+        .spawn()
+        .unwrap();
+    let (out, ()) = tokio::join!(run(&l, cwd.path(), None), async {
+        running(&l).await;
+        l.registry.set_pid("a1", bystander.id());
+        let started = transfer(&l, cwd.path(), TransferReason::Other, None).unwrap();
+        started.done.unwrap().await.unwrap().unwrap();
+    });
+    bystander.kill().unwrap();
+    let signal = bystander.wait().unwrap().signal();
+    assert_eq!(signal, Some(libc::SIGKILL), "the bystander was interrupted");
+    assert!(agent_dir(&l).join("interrupted").exists());
+    assert!(!out.is_error, "{}", out.content);
 }
 
 #[tokio::test]

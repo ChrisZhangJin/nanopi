@@ -124,10 +124,12 @@ pub(super) async fn drain_tail<R: tokio::io::AsyncRead + Unpin>(
 /// fault (spawn error, non-zero exit, signal, timeout, garbage stdout)
 /// maps to an in-band `failed_output`; this never returns `Err`.
 /// `on_pid` is invoked with the child pid right after spawn (used to
-/// record it in the registry).
+/// record it in the registry). When `interrupt` resolves while the child
+/// runs, its process group gets one SIGINT.
 pub(super) async fn spawn_and_collect_with(
     mut command: Command,
     timeout: Duration,
+    interrupt: impl std::future::Future<Output = ()>,
     on_pid: impl FnOnce(u32),
 ) -> ToolOutput {
     command
@@ -178,7 +180,21 @@ pub(super) async fn spawn_and_collect_with(
         // zombie keeps the pgid reserved, so the group sweep below cannot
         // hit an unrelated group that reused the id.
         let waited = tokio::time::timeout(timeout, async {
-            let exit = wait_exited(&mut child, pid);
+            // The child is not reaped before this block ends, so `pid`
+            // cannot name another process when the signal is sent.
+            let exit = async {
+                let exited = wait_exited(&mut child, pid);
+                tokio::pin!(exited);
+                tokio::select! {
+                    biased;
+                    r = &mut exited => return r,
+                    _ = interrupt => {}
+                }
+                if let Some(pid) = pid {
+                    crate::agent_registry::interrupt_group(pid);
+                }
+                exited.await
+            };
             tokio::pin!(exit);
             tokio::select! {
                 t = &mut drains => {

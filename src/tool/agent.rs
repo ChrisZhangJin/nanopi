@@ -79,7 +79,8 @@ pub(crate) use self::routing::{block_replay, replay_read_only, PreparedRun};
 pub use self::run::run_single;
 pub(crate) use self::transfer::Switch;
 pub(crate) use self::transfer::{
-    transfer_agent, transfer_records, undo_switch, PendingTransfer, TransferReason, MAX_TRANSFERS,
+    transfer_agent, transfer_records, undo_switch, PendingTransfer, TransferReason, TransferStage,
+    MAX_TRANSFERS,
 };
 pub(crate) const BACKGROUND_NOTE_TRANSFER: &str =
     "Its report arrives when it finishes. Do not wait or poll.";

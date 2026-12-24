@@ -17,7 +17,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::archive;
 use crate::config::{AgentConfig, BudgetSection};
-use crate::tool::agent::{PendingTransfer, Switch};
+use crate::tool::agent::{PendingTransfer, Switch, TransferStage};
 use crate::worker_routing::RouteRecord;
 
 /// Lifecycle state of a tracked child.
@@ -510,15 +510,15 @@ impl AgentRegistry {
             .is_some_and(|t| t.seq() == seq)
     }
 
-    /// `None` without a pending transfer, else whether to kill the worker.
-    pub(crate) fn pending_transfer_kill(&self, id: &str) -> Option<bool> {
-        self.transfers_lock().get(id).map(|t| t.kill)
+    /// `None` without a pending transfer.
+    pub(crate) fn pending_transfer_stage(&self, id: &str) -> Option<TransferStage> {
+        self.transfers_lock().get(id).map(|t| t.stage)
     }
 
-    pub(crate) fn force_transfer(&self, id: &str, seq: u64) {
+    pub(crate) fn advance_transfer(&self, id: &str, seq: u64, stage: TransferStage) {
         if let Some(t) = self.transfers_lock().get_mut(id) {
             if t.seq() == seq {
-                t.kill = true;
+                t.stage = stage;
             }
         }
     }
@@ -1467,6 +1467,10 @@ pub(crate) fn interrupt_group(pgid: u32) {
     let _ = pgid;
 }
 
+/// How long an outcome writer, always off the async runtime, waits for a
+/// locked store before it gives the row up.
+const OUTCOME_STORE_WAIT: Duration = Duration::from_secs(5);
+
 /// A capability transfer counts as a failure of the model it left. The row
 /// has its own key, so the agent's final outcome (the last model's) is not
 /// counted twice.
@@ -1514,7 +1518,7 @@ pub(crate) fn record_transfer_outcome(dir: &Path, account: &str, model: &str, n:
     // Off the async runtime: a locked database must not stall it.
     let writer = std::thread::spawn(move || {
         let written =
-            crate::stats::tool_durations::Store::open_with_timeout(&path, Duration::from_secs(1))
+            crate::stats::tool_durations::Store::open_with_timeout(&path, OUTCOME_STORE_WAIT)
                 .and_then(|mut store| store.record_outcome(&row));
         if let Err(e) = written {
             crate::note!("nanopi: debug: transfer outcome: {e}");
@@ -1542,7 +1546,7 @@ fn store_outcome(dir: &Path, path: &Path, route: &RouteRecord) {
     if cfg!(test) && !path.parent().is_some_and(|d| d.exists()) {
         return; // the scratch home it belonged to is already gone
     }
-    match crate::stats::tool_durations::Store::open_with_timeout(path, Duration::from_secs(5)) {
+    match crate::stats::tool_durations::Store::open_with_timeout(path, OUTCOME_STORE_WAIT) {
         Ok(mut store) => {
             if let Err(e) = store.record_outcome(&row) {
                 crate::note!(

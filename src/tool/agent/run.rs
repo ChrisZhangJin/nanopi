@@ -560,7 +560,7 @@ pub(super) async fn attempt_loop(
         // A transfer must not wait for a slot on the account it leaves.
         let permits = tokio::select! {
             biased;
-            _ = transfer_signal(reg, id, false) => None,
+            _ = transfer_signal(reg, id, TransferStage::Pause) => None,
             permits = reg.acquire_worker(account_limit, frontier_limit) => Some(permits),
         };
         sg.clock.stop();
@@ -722,7 +722,8 @@ pub(super) async fn attempt_loop(
         let startup_from = crate::agent::worker_timeline::mono_now();
         sg.clock.start(WorkerPhase::Execution);
         let startup_writer = timeline.clone();
-        let spawned = spawn_and_collect_with(cmd, timeout, |pid| {
+        let interrupt = transfer_signal(reg, id, TransferStage::Interrupt);
+        let spawned = spawn_and_collect_with(cmd, timeout, interrupt, |pid| {
             reg.set_pid(&id, pid);
             grant.bind(pid);
             startup_writer.complete_span(
@@ -738,7 +739,7 @@ pub(super) async fn attempt_loop(
         let mut out = tokio::select! {
             biased;
             out = spawned => out,
-            _ = transfer_signal(reg, id, true) => {
+            _ = transfer_signal(reg, id, TransferStage::Kill) => {
                 failed_output("worker stopped for a model transfer", "")
             }
         };
@@ -913,7 +914,7 @@ pub(super) async fn attempt_loop(
                 );
                 tokio::select! {
                     _ = wait => {}
-                    _ = transfer_signal(reg, id, false) => {}
+                    _ = transfer_signal(reg, id, TransferStage::Pause) => {}
                 }
                 if reg.is_closed() {
                     return (

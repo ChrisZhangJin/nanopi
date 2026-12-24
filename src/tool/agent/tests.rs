@@ -2,7 +2,7 @@ use super::*;
 
 /// [`spawn_and_collect_with`] without a pid hook.
 async fn spawn_and_collect(command: Command, timeout: Duration) -> ToolOutput {
-    spawn_and_collect_with(command, timeout, |_| {}).await
+    spawn_and_collect_with(command, timeout, std::future::pending(), |_| {}).await
 }
 
 /// A valid dispatch contract (1 goal, 1 step) for fixtures.

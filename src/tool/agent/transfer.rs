@@ -224,11 +224,21 @@ pub(super) fn route_explained(
         && base_url.is_none_or(|b| last.to_base_url == b)
 }
 
+/// What a pending transfer asks the dispatch task to do to a live worker.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum TransferStage {
+    /// Let it reach its pause.
+    Pause,
+    /// Interrupt it, so it still reports its usage.
+    Interrupt,
+    /// It ignored both: kill its process group.
+    Kill,
+}
+
 /// A transfer waiting for the agent's own dispatch task to apply it.
 pub(crate) struct PendingTransfer {
     pub(super) seq: u64,
-    /// Set once the worker ignored the pause and the interrupt.
-    pub(crate) kill: bool,
+    pub(crate) stage: TransferStage,
     pub(super) switch: Switch,
     pub(super) done: oneshot::Sender<Result<(), String>>,
 }
@@ -237,7 +247,7 @@ impl PendingTransfer {
     pub(crate) fn new(seq: u64, switch: Switch, done: oneshot::Sender<Result<(), String>>) -> Self {
         Self {
             seq,
-            kill: false,
+            stage: TransferStage::Pause,
             switch,
             done,
         }
@@ -556,8 +566,9 @@ fn choose_target(
         .and_then(|m| gate(m))
 }
 
-/// Ask a live worker to pause at a safe boundary, then interrupt it (so it
-/// reports its usage), and finally have its task kill the process group.
+/// Ask a live worker to pause at a safe boundary, then have its own task
+/// interrupt it (so it reports its usage) and finally kill its process group.
+/// Only that task signals: it holds the unreaped child, so the pid is its own.
 async fn interrupt_worker(reg: Arc<AgentRegistry>, id: String, dir: PathBuf, seq: u64) {
     let pid = |reg: &AgentRegistry| reg.snapshot().into_iter().find(|e| e.id == id)?.pid;
     // No process yet (queued, or cooling down): the dispatch task applies
@@ -586,7 +597,7 @@ async fn interrupt_worker(reg: Arc<AgentRegistry>, id: String, dir: PathBuf, seq
     if !reg.transfer_is(&id, seq) || pid(&reg) != Some(worker) {
         return;
     }
-    crate::agent_registry::interrupt_group(worker);
+    reg.advance_transfer(&id, seq, TransferStage::Interrupt);
     let since = Instant::now();
     while since.elapsed() < EXIT_WAIT {
         if !reg.transfer_is(&id, seq) {
@@ -594,16 +605,15 @@ async fn interrupt_worker(reg: Arc<AgentRegistry>, id: String, dir: PathBuf, seq
         }
         tokio::time::sleep(POLL).await;
     }
-    reg.force_transfer(&id, seq);
+    reg.advance_transfer(&id, seq, TransferStage::Kill);
 }
 
-/// Resolves once the dispatch task must kill the worker (`kill`), or as soon
-/// as a transfer is pending.
-pub(super) async fn transfer_signal(reg: &AgentRegistry, id: &str, kill: bool) {
+/// Resolves once a transfer is pending and has reached `stage`.
+pub(super) async fn transfer_signal(reg: &AgentRegistry, id: &str, stage: TransferStage) {
     loop {
         if reg
-            .pending_transfer_kill(id)
-            .is_some_and(|forced| forced || !kill)
+            .pending_transfer_stage(id)
+            .is_some_and(|reached| reached >= stage)
         {
             return;
         }
