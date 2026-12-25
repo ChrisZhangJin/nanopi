@@ -710,17 +710,16 @@ pub(in crate::mode::tui) fn orchestrator_aware_base_prompt(
                 best,
             )));
         }
-        if let Some(home) = crate::paths::nanopi_home() {
-            let tags = crate::stats::outcome::known_tags_in(
+        let tags = crate::paths::nanopi_home().map_or_else(Vec::new, |home| {
+            crate::stats::outcome::known_tags_in(
                 &home,
                 crate::agent::system_prompt::KNOWN_TAGS_IN_PROMPT,
-            );
-            let line = crate::agent::system_prompt::known_tags_line(&tags);
-            if !line.is_empty() && !prompt.ends_with('\n') {
-                prompt.push_str("\n\n");
-            }
-            prompt.push_str(&line);
+            )
+        });
+        if !prompt.ends_with('\n') {
+            prompt.push_str("\n\n");
         }
+        prompt.push_str(&crate::agent::system_prompt::known_tags_line(&tags));
     }
     prompt
 }

@@ -613,6 +613,14 @@ sum of five components, each from 0 to 1 (higher is better):
   input at the cache price). An unknown cost scores a neutral 0.5.
 - `speed`: fastest mean time ÷ this one; 0.5 without samples.
 - `tag`: 1 if the model has the task's preference tag, else 0.
+
+  Built-in task-type suggestions, offered to the orchestrator and in the
+  `/account` tag picker even with no history: `browser`, `file-management`,
+  `research`, `ui-design`, `web-frontend`, `mobile-app`, `hardware`,
+  `algorithm-research`, `performance`, `bugfix`, `backend`, `refactor`,
+  `testing`, `code-inspection`, `devops`, `data-analysis`, `docs`, `release`,
+  `coding`. The most specific primary deliverable is preferred; `coding` is
+  the fallback. Your own tags are kept, and nothing is tagged automatically.
 - `health`: 1 minus load, network slowdown and low balance, multiplied together.
 
 A model whose running and queued workers fill the account's concurrency, or

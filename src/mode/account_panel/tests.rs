@@ -4,6 +4,47 @@ fn key(code: KeyCode) -> KeyEvent {
     KeyEvent::new(code, KeyModifiers::NONE)
 }
 
+fn with_builtins(first: &[&str]) -> Vec<String> {
+    let mut out: Vec<String> = first.iter().map(|t| t.to_string()).collect();
+    for t in crate::stats::outcome::BUILTIN_TASK_TAGS {
+        if !first.contains(&t) {
+            out.push(t.to_string());
+        }
+    }
+    out
+}
+
+/// Built-in suggestions are pickable with no history at all; custom tags
+/// stay, and opening the picker saves nothing.
+#[test]
+fn tag_picker_offers_built_ins_without_history() {
+    let (dir, mut p) = fixture();
+    let model = p.models[0].id.clone();
+    AccountStore::set_model_tags(dir.path(), "office", &model, &["sms-test".to_string()]).unwrap();
+    p.reload().unwrap();
+    typ(&mut p, "2");
+    p.handle_key(key(KeyCode::Right));
+    p.handle_key(key(KeyCode::Enter));
+    for _ in 0..6 {
+        p.handle_key(key(KeyCode::Down));
+    }
+    p.handle_key(key(KeyCode::Right));
+    assert_eq!(
+        p.tag_edit.as_ref().unwrap().candidates,
+        with_builtins(&["sms-test"])
+    );
+    let tags = || {
+        AccountStore::load_in(dir.path()).unwrap().accounts()["office"]
+            .model_settings(&model)
+            .map(|s| s.tags.clone())
+            .unwrap_or_default()
+    };
+    assert_eq!(tags(), ["sms-test"]);
+    typ(&mut p, "browser");
+    assert_eq!(p.handle_key(key(KeyCode::Enter)), PanelEvent::Changed);
+    assert_eq!(tags(), ["sms-test", "browser"]);
+}
+
 fn typ(p: &mut AccountPanel, s: &str) {
     for c in s.chars() {
         p.handle_key(key(KeyCode::Char(c)));
@@ -1021,9 +1062,13 @@ fn tag_edit_filters_history_and_never_creates() {
     p.handle_key(key(KeyCode::Down)); // Tags
     p.handle_key(key(KeyCode::Right)); // open the tag editor
     let candidates = |p: &AccountPanel| p.tag_edit.as_ref().unwrap().candidates.clone();
-    assert_eq!(candidates(&p), ["coding", "docs"], "history, newest first");
+    assert_eq!(
+        candidates(&p),
+        with_builtins(&["coding", "docs"]),
+        "history, newest first"
+    );
     // Typing only filters: "co" narrows to `coding`.
-    typ(&mut p, "co");
+    typ(&mut p, "codi");
     let text = render(&p, 120, 22);
     assert!(
         text.contains("[ ] coding") && !text.contains("] docs"),
@@ -1044,11 +1089,7 @@ fn tag_edit_filters_history_and_never_creates() {
     // into the empty editor.)
     typ(&mut p, "zzz");
     assert_eq!(p.handle_key(key(KeyCode::Enter)), PanelEvent::None);
-    assert!(p
-        .note
-        .as_deref()
-        .unwrap_or_default()
-        .contains("无匹配历史标签"));
+    assert!(p.note.as_deref().unwrap_or_default().contains("无匹配标签"));
     assert!(
         AccountStore::load_in(dir.path()).unwrap().accounts()["office"]
             .model_settings(&model)
@@ -1061,11 +1102,7 @@ fn tag_edit_filters_history_and_never_creates() {
     p.handle_key(key(KeyCode::Backspace));
     p.handle_key(key(KeyCode::Backspace));
     p.handle_key(key(KeyCode::Backspace));
-    assert!(p
-        .note
-        .as_deref()
-        .unwrap_or_default()
-        .contains("无匹配历史标签"));
+    assert!(p.note.as_deref().unwrap_or_default().contains("无匹配标签"));
     assert_eq!(p.handle_key(key(KeyCode::Enter)), PanelEvent::None);
     // Tags configured on the model remain candidates (still offered).
     assert!(candidates(&p).contains(&"coding".to_string()));
@@ -1101,16 +1138,12 @@ fn non_history_tag_of_one_model_cannot_be_added_to_another() {
     p.handle_key(key(KeyCode::Right)); // open the tag editor
     assert_eq!(
         p.tag_edit.as_ref().unwrap().candidates,
-        ["coding"],
-        "only history tags for a model without its own tags"
+        with_builtins(&["coding"]),
+        "no other model's custom tag"
     );
     typ(&mut p, "sms-test");
     assert_eq!(p.handle_key(key(KeyCode::Enter)), PanelEvent::None);
-    assert!(p
-        .note
-        .as_deref()
-        .unwrap_or_default()
-        .contains("无匹配历史标签"));
+    assert!(p.note.as_deref().unwrap_or_default().contains("无匹配标签"));
     let tags = |m: &str| {
         AccountStore::load_in(dir.path()).unwrap().accounts()["office"]
             .model_settings(m)

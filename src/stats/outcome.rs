@@ -1053,6 +1053,31 @@ pub fn format_outcome_stats(aggs: &[OutcomeAgg], filter: Option<&str>) -> Vec<St
     out
 }
 
+/// Built-in task-type suggestions, shared by the orchestrator prompt and the
+/// `/account` tag picker. Suggestions only: custom tags stay valid, and these
+/// carry no usage counts and are never saved by themselves.
+pub const BUILTIN_TASK_TAGS: [&str; 19] = [
+    "browser",
+    "file-management",
+    "research",
+    "ui-design",
+    "web-frontend",
+    "mobile-app",
+    "hardware",
+    "algorithm-research",
+    "performance",
+    "bugfix",
+    "backend",
+    "refactor",
+    "testing",
+    "code-inspection",
+    "devops",
+    "data-analysis",
+    "docs",
+    "release",
+    "coding",
+];
+
 /// Known task tags for the orchestrator prompt and the `/account` panel,
 /// read from `home`'s store (never created); empty when unavailable.
 pub fn known_tags_in(home: &std::path::Path, limit: usize) -> Vec<TagCount> {

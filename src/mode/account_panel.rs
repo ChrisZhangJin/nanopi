@@ -132,7 +132,8 @@ pub(crate) struct TagEdit {
     pub model: String,
     pub input: String,
     /// Known tags: tags set on this model when the editor opened, then
-    /// the rest of the `goal_tags` history (most recently used first).
+    /// the rest of the `goal_tags` history (most recently used first),
+    /// then the built-in suggestions not listed yet.
     /// The order stays put while toggling.
     pub candidates: Vec<String>,
     /// Index into `candidates` of the last Tab pick.
@@ -970,20 +971,20 @@ impl AccountPanel {
     }
 
     /// Candidate tags for the tag editor of `model` (todo 0.19.1 #3).
-    /// Only goal tags from the `goal_tags` history (most recently used
-    /// first) can be added. Tags already set on `model` itself are
-    /// appended so a configured tag that is not in the history stays
-    /// visible and can be removed (Enter on a set tag removes it). Tags
-    /// configured on *other* models are not candidates, so a tag that is
-    /// not in the history can never spread to another model. Deduplicated;
+    /// Goal tags from the `goal_tags` history (most recently used first),
+    /// tags already set on `model` itself (so a configured custom tag stays
+    /// visible and removable), then [`BUILTIN_TASK_TAGS`]. Custom tags
+    /// configured only on *other* models are not candidates. Deduplicated;
     /// typed input only filters these and never creates a tag.
+    ///
+    /// [`BUILTIN_TASK_TAGS`]: crate::stats::outcome::BUILTIN_TASK_TAGS
     fn tag_candidates(&self, model: &str) -> Vec<String> {
         let mut out: Vec<String> = crate::stats::outcome::known_goal_tags_in(&self.home, 100);
-        if let Some(m) = self.models.iter().find(|m| m.id == model) {
-            for t in &m.tags {
-                if !out.contains(t) {
-                    out.push(t.clone());
-                }
+        let set = self.models.iter().find(|m| m.id == model);
+        let builtin = crate::stats::outcome::BUILTIN_TASK_TAGS.map(str::to_owned);
+        for t in set.iter().flat_map(|m| &m.tags).chain(&builtin) {
+            if !out.contains(t) {
+                out.push(t.clone());
             }
         }
         out
@@ -1103,7 +1104,7 @@ impl AccountPanel {
                         .filter(|c| c.starts_with(&typed))
                         .count();
                     if n != 1 {
-                        self.note = Some(format!("无匹配历史标签（不可新建）: {typed}"));
+                        self.note = Some(format!("无匹配标签（不可新建）: {typed}"));
                         return PanelEvent::None;
                     }
                     e.candidates
@@ -1871,13 +1872,11 @@ impl AccountPanel {
             if let Some(e) = tag_edit {
                 let visible = e.visible();
                 if visible.is_empty() {
-                    let empty = if e.candidates.is_empty() {
-                        "    no known tags yet"
-                    } else {
-                        "    no matching tag"
-                    };
                     tag_cursor = Some(out.len());
-                    out.push(Line::styled(truncate_to_width(empty, width), dim()));
+                    out.push(Line::styled(
+                        truncate_to_width("    no matching tag", width),
+                        dim(),
+                    ));
                 }
                 for (row, tag) in visible.into_iter().enumerate() {
                     let mark = if m.tags.contains(tag) { "✓" } else { " " };

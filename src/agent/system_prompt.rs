@@ -254,7 +254,7 @@ Workflow:
          whose brief is longer than the work. Briefs are concise \
          and cover only the current scope. \
          Every agent gets exactly one goal (`goals`: {{goal, acceptance}}). \
-         Give each goal a short `tag`; reuse a suitable known tag when available. \
+         Give each goal a short `tag` naming its most specific primary deliverable. \
          Every agent gets at most 12 acceptable steps (`plan.steps`, each ending in a \
          result that serves the goal); each step can be finished within 30 minutes. Investigation \
          and code reading belong to the step they serve; never list them as \
@@ -466,21 +466,32 @@ pub(crate) fn worker_roster_table(
 /// How many known task tags the orchestrator prompt lists.
 pub const KNOWN_TAGS_IN_PROMPT: usize = 12;
 
-/// The orchestrator's known task tags (design §6.1–§6.2), most used first,
-/// with a hint to reuse them. Empty when none were recorded yet.
+/// The orchestrator's task tags (design §6.1–§6.2): the recorded ones, most
+/// used first, then the built-in suggestions not already listed, with a hint
+/// to pick the most specific. Never empty.
 pub fn known_tags_line(tags: &[crate::stats::outcome::TagCount]) -> String {
-    if tags.is_empty() {
-        return String::new();
+    let mut out = String::new();
+    if !tags.is_empty() {
+        let list: Vec<String> = tags
+            .iter()
+            .map(|t| format!("`{}` ({})", t.tag, t.count))
+            .collect();
+        out = format!("Known task tags (uses): {}. ", list.join(", "));
     }
-    let list: Vec<String> = tags
+    let suggested: Vec<String> = crate::stats::outcome::BUILTIN_TASK_TAGS
         .iter()
-        .map(|t| format!("`{}` ({})", t.tag, t.count))
+        .filter(|s| !tags.iter().any(|t| t.tag == **s))
+        .map(|s| format!("`{s}`"))
         .collect();
-    format!(
-        "Known task tags (uses): {}. Give each goal a `tag`; reuse one of these when it fits and \
-         create a new short tag only when none does.\n",
-        list.join(", ")
-    )
+    if !suggested.is_empty() {
+        out.push_str(&format!("Suggested task tags: {}. ", suggested.join(", ")));
+    }
+    out.push_str(
+        "Give each goal the `tag` that most specifically names its primary deliverable, even \
+         when a generic tag is used more often; `coding` is the fallback. A new short tag is \
+         fine when none fits.\n",
+    );
+    out
 }
 
 /// One line for the orchestrator's context: the hardest task any worker

@@ -453,6 +453,12 @@ worker 打分。打分在本地完成，不调用模型或外部服务，结果�
 - `cost`：最低预估成本 ÷ 本模型成本（目录价 × 平均 token，缓存命中的输入按缓存价）。成本未知时取中性值 0.5。
 - `speed`：最短平均耗时 ÷ 本模型耗时；没有样本时取 0.5。
 - `tag`：模型带有任务的偏好标签为 1，否则为 0。
+
+  内置任务类型建议（即使没有历史记录，也会提供给编排器和 `/account` 标签选择器）：`browser`、
+  `file-management`、`research`、`ui-design`、`web-frontend`、`mobile-app`、`hardware`、
+  `algorithm-research`、`performance`、`bugfix`、`backend`、`refactor`、`testing`、
+  `code-inspection`、`devops`、`data-analysis`、`docs`、`release`、`coding`。优先选用最能说明主要交付物的
+  具体标签，`coding` 仅作兜底。自定义标签照常保留，也不会自动给模型打标签。
 - `health`：负载、网络变慢、余额偏低三项各自扣减后相乘。
 
 运行和排队中的 worker 占满账号并发，或最近一小时网络严重变差的模型，不论总分多高都排在健康候选之后。

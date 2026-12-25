@@ -598,7 +598,7 @@ impl Tool for AgentTool {
                 "properties": {
                     "goal": {"type": "string", "maxLength": 300, "description": "what this agent must achieve, one line."},
                     "acceptance": {"type": "string", "maxLength": 500, "description": "the checkable result that shows the goal is met."},
-                    "tag": {"type": "string", "maxLength": 40, "description": "short task-kind tag such as `coding` or `docs`; reuse a listed known tag when one fits. Steers routing toward models the user tagged for it."}
+                    "tag": {"type": "string", "maxLength": 40, "description": "most specific task type, e.g. `browser`, `bugfix`, `research`; fallback `coding`; new ok. Steers routing toward models the user tagged for it."}
                 },
                 "required": ["goal", "acceptance"]
             },

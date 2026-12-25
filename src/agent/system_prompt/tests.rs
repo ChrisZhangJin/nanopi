@@ -290,10 +290,40 @@ fn prompts_offer_the_runs_agent_names_with_the_agent_tool() {
 
 #[test]
 fn orchestrator_prompt_tags_each_goal_without_tag_history() {
-    assert!(known_tags_line(&[]).is_empty());
     let p = build_orchestrator(&PathBuf::from("/tmp"), &orchestrator_tools());
     assert!(p.contains("Give each goal a short `tag`"));
-    assert!(p.contains("reuse a suitable known tag when available"));
+    assert!(p.contains("most specific primary deliverable"));
+}
+
+#[test]
+fn known_tags_line_suggests_built_ins_with_and_without_history() {
+    use crate::stats::outcome::{TagCount, BUILTIN_TASK_TAGS};
+    let empty = known_tags_line(&[]);
+    assert!(!empty.contains("(uses)"), "no invented counts: {empty}");
+    for tag in BUILTIN_TASK_TAGS {
+        assert_eq!(
+            empty.matches(&format!("`{tag}`,")).count()
+                + empty.matches(&format!("`{tag}`. ")).count(),
+            1,
+            "{tag}"
+        );
+    }
+    let history = [("coding", 40), ("sms-test", 2)].map(|(tag, count)| TagCount {
+        tag: tag.into(),
+        count,
+        last_at: 0,
+    });
+    let line = known_tags_line(&history);
+    assert!(
+        line.starts_with("Known task tags (uses): `coding` (40), `sms-test` (2). "),
+        "{line}"
+    );
+    assert!(line.contains("Suggested task tags: `browser`, "), "{line}");
+    assert!(
+        line.contains("`release`. "),
+        "coding is listed once: {line}"
+    );
+    assert!(line.contains("even when a generic tag is used more often"));
 }
 
 #[test]
