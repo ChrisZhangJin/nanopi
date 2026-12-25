@@ -1148,6 +1148,7 @@ pub(in crate::mode::tui) async fn handle_action(
                 }
                 Ok(crate::command::CommandAction::SendUserMessage(text)) => {
                     if app.status == Status::Streaming {
+                        app.reply_group = Default::default();
                         steer_or_queue(term, steer_tx.as_ref(), follow_up, text).await?;
                     } else {
                         // Echo first, always. The user must see verbatim

@@ -11783,7 +11783,8 @@ fn replay_message(role: &str, content: &str, model: Option<&str>) -> session::Se
     }
 }
 
-/// A late first reply shows one header per message, live and replayed.
+/// A late first reply shows one header per user card and reply, live and
+/// replayed.
 #[test]
 fn delayed_echo_and_replay_show_one_header_per_message() {
     let _g = crate::test_lock();
@@ -11817,7 +11818,7 @@ fn delayed_echo_and_replay_show_one_header_per_message() {
     assert_eq!(live[..6], ["", you.as_str(), "  one", "  two", "", ""]);
     assert_eq!(
         live[6..],
-        [model.as_str(), "answer", "more", &model, "second reply"]
+        [model.as_str(), "answer", "more", "second reply"]
     );
 
     let replayed = held_rows(|term| {
@@ -11838,8 +11839,8 @@ fn delayed_echo_and_replay_show_one_header_per_message() {
     );
 }
 
-/// Tool calls add no header of their own: each reply text around them gets
-/// exactly one, and a tool-only exchange gets none, live and replayed.
+/// Tool calls add no header and do not split a group: the reply texts around
+/// them share one, and a tool-only exchange gets none, live and replayed.
 #[test]
 fn tool_calls_add_no_reply_header() {
     let _g = crate::test_lock();
@@ -11887,7 +11888,7 @@ fn tool_calls_add_no_reply_header() {
             on_agent_event(term, &mut app, ev).unwrap();
         }
     });
-    assert_eq!(headers(live), [header.as_str(), header.as_str()]);
+    assert_eq!(headers(live), [header.as_str()]);
 
     let tool: Vec<session::SessionEntry> = [
         serde_json::json!({"type": "tool_call", "id": "c1", "tool_name": "bash",
@@ -11908,7 +11909,163 @@ fn tool_calls_add_no_reply_header() {
     entries.extend(tool.clone());
     entries.push(replay_message("assistant", "after", None));
     entries.extend(tool);
-    assert_eq!(replay(&entries), [header.as_str(), header.as_str()]);
+    assert_eq!(replay(&entries), [header.as_str()]);
+}
+
+/// One model's replies share a header until 60 s pass between neighbouring
+/// segments, or an input, notice or model switch comes between them.
+#[test]
+fn reply_headers_group_live_and_replayed() {
+    let _g = crate::test_lock();
+    let at = |secs: u32| format!("2026-01-02T18:{:02}:{:02}Z", secs / 60, secs % 60);
+    let entry = |role: &str, content: &str, model: &str, secs: u32| {
+        let mut entry = replay_message(role, content, Some(model));
+        if let session::SessionEntry::Message { timestamp, .. } = &mut entry {
+            *timestamp = at(secs);
+        }
+        entry
+    };
+    // (text, model, seconds, gets a header); "" as model marks an input.
+    let steps: &[(&str, &str, u32, bool)] = &[
+        ("go", "", 0, false),
+        // Seven short gaps, well over 60 s in total.
+        ("s0", "m1", 0, true),
+        ("s1", "m1", 13, false),
+        ("s2", "m1", 43, false),
+        ("s3", "m1", 66, false),
+        ("s4", "m1", 90, false),
+        ("s5", "m1", 110, false),
+        ("s6", "m1", 140, false),
+        ("just under", "m1", 199, false),
+        ("long wait", "m1", 259, true),
+        ("after it", "m1", 260, false),
+        ("again", "", 261, false),
+        ("answer", "m1", 262, true),
+        ("[agent a1 finished: done] ok", "", 263, false),
+        ("noted", "m1", 264, true),
+        ("[watch ci] 1 new", "", 265, false),
+        ("seen", "m1", 266, true),
+        ("switched", "m2", 267, true),
+        ("same", "m2", 268, false),
+    ];
+    let want: Vec<&str> = steps.iter().filter(|s| s.3).map(|s| s.0).collect();
+    // The body row under each header, and every reply body present.
+    let check = |rows: Vec<String>, want: &[&str], bodies: &[&str]| {
+        let under: Vec<&str> = rows
+            .windows(2)
+            .filter(|w| w[0].starts_with('◆'))
+            .map(|w| w[1].as_str())
+            .collect();
+        assert_eq!(under, want, "{rows:#?}");
+        for body in bodies {
+            assert!(rows.iter().any(|r| r == body), "{body}: {rows:#?}");
+        }
+    };
+    let bodies: Vec<&str> = steps
+        .iter()
+        .filter(|s| !s.1.is_empty())
+        .map(|s| s.0)
+        .collect();
+
+    let mut app = mkapp();
+    let live = held_rows(|term| {
+        for &(text, model, secs, _) in steps {
+            if model.is_empty() {
+                let auto = text.starts_with('[');
+                render_prompt_echo(term, &mut app, text, None, auto).unwrap();
+                continue;
+            }
+            for ev in [
+                AgentEvent::ReplyStart {
+                    model: model.into(),
+                    sent_at: at(secs),
+                },
+                AgentEvent::TextDelta {
+                    content_index: 0,
+                    text: format!("{text}\n"),
+                },
+                AgentEvent::ToolCall {
+                    content_index: 0,
+                    call: crate::event::ToolCall {
+                        id: "c".into(),
+                        name: "bash".into(),
+                        arguments: serde_json::json!({"command": "true"}),
+                    },
+                },
+                AgentEvent::ToolResult {
+                    call_id: "c".into(),
+                    tool_name: "bash".into(),
+                    content: "ok".into(),
+                    is_error: false,
+                    elapsed_ms: 1,
+                },
+            ] {
+                on_agent_event(term, &mut app, ev).unwrap();
+            }
+        }
+    });
+    check(live, &want, &bodies);
+
+    let entries: Vec<_> = steps
+        .iter()
+        .map(|&(text, model, secs, _)| {
+            let role = if model.is_empty() {
+                "user"
+            } else {
+                "assistant"
+            };
+            entry(role, text, model, secs)
+        })
+        .collect();
+    let replayed = held_rows(|term| replay_history(term, &mut app, &entries, "m1").unwrap());
+    check(replayed, &want, &bodies);
+
+    // A hidden prefix or an earlier repaint never swallows the first header.
+    app.max_replay_entries = 2;
+    for _ in 0..2 {
+        let tail = held_rows(|term| replay_history(term, &mut app, &entries, "m1").unwrap());
+        check(tail, &["switched"], &["switched", "same"]);
+    }
+    // Nor the first live reply after the repaint.
+    let next = held_rows(|term| {
+        for ev in [
+            AgentEvent::ReplyStart {
+                model: "m2".into(),
+                sent_at: at(269),
+            },
+            AgentEvent::TextDelta {
+                content_index: 0,
+                text: "live\n".into(),
+            },
+        ] {
+            on_agent_event(term, &mut app, ev).unwrap();
+        }
+    });
+    check(next, &["live"], &["live"]);
+    // An answer given through `ask_user` is user input too.
+    let asked = held_rows(|term| {
+        for ev in [
+            AgentEvent::ToolCall {
+                content_index: 0,
+                call: crate::event::ToolCall {
+                    id: "q".into(),
+                    name: crate::tool::ask_user::NAME.into(),
+                    arguments: serde_json::json!({}),
+                },
+            },
+            AgentEvent::ReplyStart {
+                model: "m2".into(),
+                sent_at: at(270),
+            },
+            AgentEvent::TextDelta {
+                content_index: 0,
+                text: "answered\n".into(),
+            },
+        ] {
+            on_agent_event(term, &mut app, ev).unwrap();
+        }
+    });
+    check(asked, &["answered"], &["answered"]);
 }
 
 /// Sessions without a per-message model use the header model and recorded

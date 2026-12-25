@@ -89,6 +89,7 @@ pub(in crate::mode::tui) async fn session_actions(
             app.model_probe = None;
             app.session_id = new_header.id.clone();
             app.trace = Trace::default();
+            app.reply_group = Default::default();
             app.usage = crate::event::Usage::default();
             app.endpoint_usage = crate::event::Usage::default();
             app.context_chars = 0;

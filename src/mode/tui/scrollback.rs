@@ -100,7 +100,7 @@ pub(super) fn on_agent_event(term: &mut Term, app: &mut App, ev: AgentEvent) -> 
                 flush_stream_buf(term, app)?;
             }
             end_thinking(app);
-            render_reply_header(term, Some(&model), Some(&sent_at))?;
+            render_reply_header(term, &mut app.reply_group, &model, &sent_at)?;
         }
         AgentEvent::TextDelta { text, .. } => {
             // Real assistant text → thinking is over, then accumulate + emit full lines through the
@@ -125,6 +125,10 @@ pub(super) fn on_agent_event(term: &mut Term, app: &mut App, ev: AgentEvent) -> 
             }
             flush_stream_buf(term, app)?;
             end_thinking(app);
+            // What follows answers the user.
+            if call.name == crate::tool::ask_user::NAME {
+                app.reply_group = Default::default();
+            }
             let (leading, body) = tool_call_bar_text(&call.name, &call.arguments);
             let bg_default =
                 crate::agent_registry::global().is_some_and(|r| r.background_default());
@@ -273,6 +277,7 @@ pub(super) fn on_agent_event(term: &mut Term, app: &mut App, ev: AgentEvent) -> 
         } => {
             flush_stream_buf(term, app)?;
             end_thinking(app);
+            app.reply_group = Default::default();
             render_skill_card(term, &name)?;
             // Stash for Ctrl-O expansion, using a second slot alongside
             // last_tool_output so tool + skill expand paths don't

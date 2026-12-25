@@ -258,6 +258,7 @@ pub(super) async fn run_app(
                 for p in crate::plugin_send::take_echoes() {
                     // No time: it joins a running turn, not a new one.
                     let text = format!("[steer from {}] {}", p.plugin, p.text);
+                    app.reply_group = Default::default();
                     render_notice_echo(term, &text, None)?;
                 }
                 // Watch sidecar events: notices are queued (one per

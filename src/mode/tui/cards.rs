@@ -312,6 +312,7 @@ pub(super) fn render_prompt_echo(
     sent_at: Option<&str>,
     auto: bool,
 ) -> Result<()> {
+    app.reply_group = Default::default();
     if !auto {
         render_user_echo(term, msg, true, sent_at)
     } else if is_agent_report(msg) {
@@ -415,13 +416,40 @@ pub(super) fn reply_header(
     ))
 }
 
+/// Same-model replies closer together than this share one header.
+const REPLY_HEADER_GAP_SECS: i64 = 60;
+
+/// The last visible reply segment since the latest input or session
+/// boundary; reset to `default()` at each boundary.
+#[derive(Default)]
+pub(super) struct ReplyGroup(Option<(String, chrono::DateTime<chrono::FixedOffset>)>);
+
+impl ReplyGroup {
+    /// Record a visible segment and say whether it needs a header. Live
+    /// output and replay both decide here. An unreadable time always does.
+    fn starts(&mut self, model: &str, sent_at: &str) -> bool {
+        let now = chrono::DateTime::parse_from_rfc3339(sent_at).ok();
+        let grouped = matches!(
+            (&self.0, now),
+            (Some((last, at)), Some(now))
+                if last == model && (now - *at).num_seconds() < REPLY_HEADER_GAP_SECS
+        );
+        self.0 = now.map(|now| (model.to_owned(), now));
+        !grouped
+    }
+}
+
 pub(super) fn render_reply_header(
     term: &mut Term,
-    model: Option<&str>,
-    sent_at: Option<&str>,
+    group: &mut ReplyGroup,
+    model: &str,
+    sent_at: &str,
 ) -> Result<()> {
+    if !group.starts(model, sent_at) {
+        return Ok(());
+    }
     let width = usize::from(term.size()?.width);
-    insert_line(term, reply_header(model, sent_at, width))
+    insert_line(term, reply_header(Some(model), Some(sent_at), width))
 }
 
 /// Rows of the user card as `(line, row_background)` pairs. The `You`
@@ -509,6 +537,7 @@ pub(super) fn replay_history(
     end_thinking(app);
     app.pending_tool_calls.clear();
     app.collapsed_reports.clear();
+    app.reply_group = Default::default();
 
     // The replay below also feeds the trace; keep what it replaces aside.
     let trace = Trace::from_entries(entries);
@@ -566,8 +595,9 @@ pub(super) fn replay_history(
                         flush_stream_buf(term, app)?;
                         render_reply_header(
                             term,
-                            Some(reply_model.as_deref().unwrap_or(&model)),
-                            Some(timestamp),
+                            &mut app.reply_group,
+                            reply_model.as_deref().unwrap_or(&model),
+                            timestamp,
                         )?;
                     }
                     let mut text = content.clone();
@@ -648,6 +678,7 @@ pub(super) fn replay_history(
                 )?;
             }
             session::SessionEntry::BranchSummary { summary, .. } => {
+                app.reply_group = Default::default();
                 let preview: String = summary
                     .split_whitespace()
                     .collect::<Vec<_>>()
@@ -693,5 +724,7 @@ pub(super) fn replay_history(
     // Replayed calls are history, not the running turn's.
     app.panes.clear();
     app.trace = trace;
+    // The next live reply is the first one after this boundary.
+    app.reply_group = Default::default();
     Ok(())
 }

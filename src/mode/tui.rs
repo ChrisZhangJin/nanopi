@@ -1592,6 +1592,8 @@ struct App {
     /// else so a queued or refused submission cannot leak its form
     /// into a later turn's preview.
     pending_chat_shown: Option<String>,
+    /// Which replies share a `◆ model · time` header.
+    reply_group: ReplyGroup,
     /// Manual steering messages typed while a turn runs that the model
     /// has not taken yet: the dock's `Queued` area, retrievable with ↑
     /// on the first editor line. Shared with the running turn by
@@ -2015,6 +2017,7 @@ impl App {
             user_typed_turn: false,
             pending_chat: None,
             pending_chat_shown: None,
+            reply_group: Default::default(),
             recovered_chats: Default::default(),
             chat_withdrawn: false,
             steer_ledger: Default::default(),

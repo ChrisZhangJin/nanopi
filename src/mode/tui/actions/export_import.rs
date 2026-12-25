@@ -214,6 +214,7 @@ pub(in crate::mode::tui) async fn export_import_actions(
             swap_agent_with_reason(agent_slot, new_agent, "import").await;
             app.model_probe = None;
             app.session_id = new_session_id.clone();
+            app.reply_group = Default::default();
             app.trace = session::read_session(&dest)
                 .map(|(_, e)| Trace::from_entries(&e))
                 .unwrap_or_default();

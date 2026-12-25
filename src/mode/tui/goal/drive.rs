@@ -812,6 +812,7 @@ pub(in crate::mode::tui) fn poll_watchdog(
     // animated frames follow.
     let wrote_scrollback = idle && !app.agent_watch_lines.is_empty();
     if wrote_scrollback {
+        app.reply_group = Default::default();
         for (text, colour, _) in std::mem::take(&mut app.agent_watch_lines) {
             goal_line(term, &text, colour)?;
         }
