@@ -1095,10 +1095,9 @@ pub async fn run_tui_mode(
     };
     // Decide inline-image support now, before the TUI reads the keyboard
     // (the terminal may be asked its name), and greet with the logo.
-    if *inline_image::init_support() == Support::Iterm2 {
-        print_startup_logo();
-    }
-    print_startup_banner(model, &header.id, &loaded_skills);
+    println!();
+    let logo_printed = *inline_image::init_support() == Support::Iterm2 && print_startup_logo();
+    print_startup_banner(model, &header.id, &loaded_skills, logo_printed);
 
     // Installed only now: before this point there is nothing to shut
     // down in an orderly way that `_mcp_kill_guard`'s default-disposition
@@ -1371,7 +1370,7 @@ pub async fn run_tui_mode(
 /// has not started). Rows are reserved first and the cursor is saved
 /// below them, so wherever the terminal leaves the cursor after the
 /// image, the banner starts on the line under it.
-fn print_startup_logo() {
+fn print_startup_logo() -> bool {
     let (cols, rows) = crossterm::terminal::size().unwrap_or((80, 24));
     let Some((width, height)) = inline_image::image_box(
         cols.min(40),
@@ -1379,10 +1378,10 @@ fn print_startup_logo() {
         0,
         inline_image::dimensions(inline_image::LOGO_PNG),
     ) else {
-        return;
+        return false;
     };
     let Ok(sequence) = inline_image::encode(inline_image::LOGO_PNG, width, height) else {
-        return;
+        return false;
     };
     let mut out = io::stdout();
     let _ = write!(
@@ -1391,57 +1390,170 @@ fn print_startup_logo() {
         "\n".repeat(usize::from(height))
     );
     let _ = out.flush();
+    true
 }
 
-fn print_startup_banner(model: &str, session_id: &str, skills: &[crate::resources::Skill]) {
-    let sid_short = &session_id[..8.min(session_id.len())];
-    // Title line: bold nanopi + dim details.
-    println!(
-        "\x1b[1mnanopi\x1b[0m \x1b[2mv{} ({})  {}  session {}\x1b[0m",
-        env!("CARGO_PKG_VERSION"),
-        crate::build_id(),
-        model,
-        sid_short
+fn print_startup_banner(
+    model: &str,
+    session_id: &str,
+    skills: &[crate::resources::Skill],
+    logo_printed: bool,
+) {
+    let width = crossterm::terminal::size()
+        .map(|s| usize::from(s.0))
+        .unwrap_or(80);
+    print!(
+        "{}",
+        render_startup_banner(model, session_id, skills, logo_printed, width)
     );
-    // Loaded resources — mirrors PI's `showLoadedResources` startup
-    // section (interactive-mode.ts:1480). Skills grouped by source.
+}
+
+fn render_startup_banner(
+    model: &str,
+    session_id: &str,
+    skills: &[crate::resources::Skill],
+    logo_printed: bool,
+    width: usize,
+) -> String {
+    use crate::mode::agents_strip::{display_width, sanitize, truncate_to_width};
+    let width = width.max(1);
+    let clip = |s: &str, n: usize| truncate_to_width(&sanitize(s), n);
+    let mut out = String::new();
+    let mark = if logo_printed {
+        ""
+    } else {
+        "\x1b[36m◆\x1b[0m\x1b[33m▪\x1b[0m "
+    };
+    let mark_width = if logo_printed { 0 } else { 3 };
+    let title = clip("nanopi", width.saturating_sub(mark_width));
+    out.push_str(&format!("{mark}\x1b[1;96m{title}\x1b[0m\n"));
+    let version = format!("v{} ({})", env!("CARGO_PKG_VERSION"), crate::build_id());
+    out.push_str(&format!("\x1b[2m{}\x1b[0m\n", clip(&version, width)));
+    for (label, value) in [
+        ("Model", model),
+        ("Session", &session_id.chars().take(8).collect::<String>()),
+    ] {
+        let prefix = format!("{label:<7} ");
+        if width > display_width(&prefix) {
+            out.push_str(&format!(
+                "\x1b[36m{prefix}\x1b[0m\x1b[97m{}\x1b[0m\n",
+                clip(value, width - display_width(&prefix))
+            ));
+        } else {
+            out.push_str(&format!("{}\n", clip(label, width)));
+        }
+    }
     if !skills.is_empty() {
-        print_startup_skills(skills);
+        out.push_str(&format!(
+            "\x1b[36m{}\x1b[0m\n",
+            clip(&format!("Skills ({})", skills.len()), width)
+        ));
+        let mut groups = std::collections::BTreeMap::<&str, Vec<&str>>::new();
+        for skill in skills {
+            groups
+                .entry(skill.source.label())
+                .or_default()
+                .push(&skill.name);
+        }
+        for (source, names) in groups {
+            for name in names {
+                let prefix = format!("  {source}: ");
+                let prefix = clip(&prefix, width.saturating_sub(1));
+                let remaining = width.saturating_sub(display_width(&prefix));
+                out.push_str(&format!(
+                    "\x1b[36m{prefix}\x1b[0m{}\n",
+                    clip(name, remaining)
+                ));
+            }
+        }
     }
-    // Hint line, dim.
-    println!(
-        "\x1b[2mCtrl-C interrupt · Ctrl-D exit · / commands · /skills to relist · Enter submit\x1b[0m"
-    );
-    println!();
+    let mut used = 0;
+    for (key, description) in [
+        ("Ctrl-C", "interrupt"),
+        ("Ctrl-D", "exit"),
+        ("/", "commands"),
+        ("/skills", "to relist"),
+        ("Enter", "submit"),
+    ] {
+        let item = format!("{key} {description}");
+        let item = clip(&item, width);
+        let item_width = display_width(&item);
+        if used > 0 && used + 3 + item_width > width {
+            out.push('\n');
+            used = 0;
+        }
+        if used > 0 {
+            out.push_str(" · ");
+            used += 3;
+        }
+        let key = clip(key, item_width);
+        let rest = item.strip_prefix(&key).unwrap_or("");
+        out.push_str(&format!("\x1b[33m{key}\x1b[0m{rest}"));
+        used += item_width;
+    }
+    out.push_str("\x1b[0m\n\n");
+    out
 }
 
-/// Print a compact "Skills" section listing all loaded skills grouped
-/// by source. Same shape as PI's addLoadedSection for skills.
-fn print_startup_skills(skills: &[crate::resources::Skill]) {
-    use crate::resources::SkillSource;
-    let mut by_source: std::collections::BTreeMap<&str, Vec<&crate::resources::Skill>> =
-        std::collections::BTreeMap::new();
-    for s in skills {
-        let key = match s.source {
-            SkillSource::User => "user",
-            SkillSource::Project => "project",
-            SkillSource::Cli => "cli",
-        };
-        by_source.entry(key).or_default().push(s);
+#[cfg(test)]
+mod startup_banner_tests {
+    use super::*;
+    use crate::resources::{Skill, SkillSource};
+
+    fn plain(s: &str) -> String {
+        let mut out = String::new();
+        let mut chars = s.chars();
+        while let Some(c) = chars.next() {
+            if c == '\x1b' {
+                for next in chars.by_ref() {
+                    if next == 'm' {
+                        break;
+                    }
+                }
+            } else {
+                out.push(c);
+            }
+        }
+        out
     }
-    let total = skills.len();
-    println!(
-        "\x1b[2mSkills ({total}): \x1b[0m{}",
-        skills
-            .iter()
-            .map(|s| s.name.as_str())
-            .collect::<Vec<_>>()
-            .join(", ")
-    );
-    // Per-source breakdown, one line each — dim.
-    for (src, list) in by_source {
-        let names: Vec<String> = list.iter().map(|s| s.name.clone()).collect();
-        println!("  \x1b[2m{src}:\x1b[0m {}", names.join(", "));
+
+    #[test]
+    fn startup_banner_examples_and_widths() {
+        let skill = Skill {
+            name: "workbench".into(),
+            description: String::new(),
+            file_path: Default::default(),
+            base_dir: Default::default(),
+            source: SkillSource::Cli,
+            disable_model_invocation: false,
+            when_files: vec![],
+        };
+        for width in [40, 100] {
+            let rendered = render_startup_banner(
+                "anthropic/claude-opus-5-6",
+                "01a2a898-1234",
+                std::slice::from_ref(&skill),
+                false,
+                width,
+            );
+            let text = plain(&rendered);
+            println!("{width} columns:\n{text}");
+            assert_eq!(text.matches("workbench").count(), 1);
+            assert!(text.contains("cli: workbench"));
+            assert!(text.contains("01a2a898"));
+            assert!(text
+                .lines()
+                .all(|line| crate::mode::agents_strip::display_width(line) <= width));
+            assert!(rendered.contains("\x1b[0m"));
+        }
+        let long = render_startup_banner(&"模型".repeat(100), "会话编号长", &[], true, 40);
+        let text = plain(&long);
+        println!("40 columns, Unicode/no skills:\n{text}");
+        assert!(!text.contains("Skills"));
+        assert!(!text.contains('◆'));
+        assert!(text
+            .lines()
+            .all(|line| crate::mode::agents_strip::display_width(line) <= 40));
     }
 }
 

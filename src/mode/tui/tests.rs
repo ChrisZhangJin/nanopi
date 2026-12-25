@@ -11911,11 +11911,12 @@ fn delayed_echo_and_replay_show_one_header_per_message() {
     });
     assert_eq!(replayed[..6], live[..6], "replay draws the live card");
     assert_eq!(replayed[6..8], [model.as_str(), "answer"]);
-    assert_eq!(
-        replayed.iter().filter(|r| r.contains(":04:05")).count(),
-        2,
-        "no header on reports or the abort marker: {replayed:#?}"
-    );
+    assert_eq!(replayed.iter().filter(|r| *r == &you).count(), 1);
+    assert_eq!(replayed.iter().filter(|r| *r == &model).count(), 1);
+    assert!(replayed
+        .iter()
+        .any(|r| r.contains("[agent a1 done]") && r.contains(":04:05")));
+    assert!(replayed.iter().any(|r| r == session::ABORTED_REPLY));
 }
 
 /// Tool calls add no header and do not split a group: the reply texts around
