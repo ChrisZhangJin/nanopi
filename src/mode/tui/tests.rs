@@ -3,40 +3,38 @@ use crate::agent::hook::HookConfig;
 use crate::agent_registry::ReportBatch;
 use std::collections::VecDeque;
 
-/// [`pick_follow_up_held`] against the process-wide registry, no watch
-/// notices and no typing hold.
-fn pick_follow_up(
+/// `follow_up::pick_follow_up` with no watch notices.
+fn pick_user_and_reports(
     from_agent: Option<String>,
     slot: &mut VecDeque<QueuedTurn>,
     agent_reports: &mut VecDeque<ReportBatch>,
     ledger: &crate::steer_ledger::SteerLedger,
 ) -> Option<QueuedTurn> {
-    pick_follow_up_with_registry(
+    pick_follow_up(
         from_agent,
         slot,
         agent_reports,
-        crate::agent_registry::global().as_deref(),
         ledger,
+        &mut Default::default(),
     )
 }
 
-/// [`pick_follow_up_with_registry_held`] with no watch notices and no
-/// typing hold, so tests choose the registry.
-fn pick_follow_up_with_registry(
+/// `follow_up::pick_follow_up_with_registry` with no watch notices, so
+/// tests choose the registry.
+fn pick_with_registry(
     from_agent: Option<String>,
     slot: &mut VecDeque<QueuedTurn>,
     agent_reports: &mut VecDeque<ReportBatch>,
     reg: Option<&crate::agent_registry::AgentRegistry>,
     ledger: &crate::steer_ledger::SteerLedger,
 ) -> Option<QueuedTurn> {
-    pick_follow_up_with_registry_held(
+    pick_follow_up_with_registry(
         from_agent,
         slot,
         agent_reports,
         reg,
         ledger,
         &mut Default::default(),
-        false,
     )
 }
 
@@ -84,7 +82,7 @@ fn the_plugin_overflow_is_drained_last_of_the_three_sources() {
     let mut agent_reports: VecDeque<ReportBatch> = VecDeque::new();
 
     assert_eq!(
-        pick_follow_up(
+        pick_user_and_reports(
             Some("from the agent".into()),
             &mut slot,
             &mut agent_reports,
@@ -96,21 +94,21 @@ fn the_plugin_overflow_is_drained_last_of_the_three_sources() {
         "1st: a FollowUp handled inside the turn, or a demoted steer"
     );
     assert_eq!(
-        pick_follow_up(None, &mut slot, &mut agent_reports, &Default::default())
+        pick_user_and_reports(None, &mut slot, &mut agent_reports, &Default::default())
             .as_ref()
             .map(QueuedTurn::text),
         Some("from the human"),
         "2nd: the human's queued line must beat the plugin's message"
     );
     assert_eq!(
-        pick_follow_up(None, &mut slot, &mut agent_reports, &Default::default())
+        pick_user_and_reports(None, &mut slot, &mut agent_reports, &Default::default())
             .as_ref()
             .map(QueuedTurn::text),
         Some("from the plugin"),
         "3rd, and only once the human has been served"
     );
     assert_eq!(
-        pick_follow_up(None, &mut slot, &mut agent_reports, &Default::default()),
+        pick_user_and_reports(None, &mut slot, &mut agent_reports, &Default::default()),
         None,
         "and then nothing"
     );
@@ -177,7 +175,7 @@ fn draining_the_overflow_stages_the_turn_origin() {
     let mut slot: VecDeque<QueuedTurn> = VecDeque::new();
     let mut agent_reports: VecDeque<ReportBatch> = VecDeque::new();
     assert_eq!(
-        pick_follow_up(None, &mut slot, &mut agent_reports, &Default::default())
+        pick_user_and_reports(None, &mut slot, &mut agent_reports, &Default::default())
             .as_ref()
             .map(QueuedTurn::text),
         Some("x")
@@ -214,7 +212,7 @@ fn pending_follow_ups_batches_concurrent_reports() {
 
     let mut slot: VecDeque<QueuedTurn> = VecDeque::new();
     let mut agent_reports: VecDeque<ReportBatch> = VecDeque::new();
-    let text = pick_follow_up_with_registry(
+    let text = pick_with_registry(
         None,
         &mut slot,
         &mut agent_reports,
@@ -225,7 +223,7 @@ fn pending_follow_ups_batches_concurrent_reports() {
     assert!(text.text().contains("[agent a1 finished"), "{text:?}");
     assert!(text.text().contains("[agent a2 finished"), "{text:?}");
     assert_eq!(
-        pick_follow_up_with_registry(
+        pick_with_registry(
             None,
             &mut slot,
             &mut agent_reports,
@@ -248,7 +246,7 @@ fn idle_pick_surfaces_a_pending_agent_report() {
     reg.push_report("a1", crate::agent_registry::AgentState::Completed, "done");
     let mut slot: VecDeque<QueuedTurn> = VecDeque::new();
     let mut agent_reports: VecDeque<ReportBatch> = VecDeque::new();
-    let text = pick_follow_up_with_registry(
+    let text = pick_with_registry(
         None,
         &mut slot,
         &mut agent_reports,
@@ -292,7 +290,7 @@ fn streaming_send_failure_keeps_the_report_for_the_next_idle_pick() {
     assert_eq!(agent_reports.len(), 1, "kept, not dropped");
 
     let mut slot: VecDeque<QueuedTurn> = VecDeque::new();
-    let text = pick_follow_up_with_registry(
+    let text = pick_with_registry(
         None,
         &mut slot,
         &mut agent_reports,
@@ -302,7 +300,7 @@ fn streaming_send_failure_keeps_the_report_for_the_next_idle_pick() {
     .expect("the next idle pick finds it");
     assert!(text.text().contains("[agent a1 finished"), "{text:?}");
     assert_eq!(
-        pick_follow_up_with_registry(
+        pick_with_registry(
             None,
             &mut slot,
             &mut agent_reports,
@@ -328,7 +326,7 @@ fn human_follow_up_outranks_a_pending_agent_report() {
     let mut agent_reports: VecDeque<ReportBatch> = VecDeque::new();
 
     assert_eq!(
-        pick_follow_up_with_registry(
+        pick_with_registry(
             Some("from the agent field".into()),
             &mut slot,
             &mut agent_reports,
@@ -341,7 +339,7 @@ fn human_follow_up_outranks_a_pending_agent_report() {
         "1st: Agent::pending_follow_ups"
     );
     assert_eq!(
-        pick_follow_up_with_registry(
+        pick_with_registry(
             None,
             &mut slot,
             &mut agent_reports,
@@ -353,7 +351,7 @@ fn human_follow_up_outranks_a_pending_agent_report() {
         Some("from the human"),
         "2nd: follow_up_slot beats the background-agent report"
     );
-    let text = pick_follow_up_with_registry(
+    let text = pick_with_registry(
         None,
         &mut slot,
         &mut agent_reports,
@@ -9311,9 +9309,8 @@ async fn t6_1_force_insert_cancels_the_request_and_sends_one_merged_prompt() {
 
     // The turn-done drain, verbatim: the merge starts, once.
     let mut reports = VecDeque::new();
-    let next =
-        pick_follow_up_with_registry(None, &mut follow_up, &mut reports, None, &app.steer_ledger)
-            .expect("the merged prompt starts the next turn");
+    let next = pick_with_registry(None, &mut follow_up, &mut reports, None, &app.steer_ledger)
+        .expect("the merged prompt starts the next turn");
     let merged = next.text().to_string();
     assert_eq!(
         merged.matches("answer the first question").count(),
@@ -9323,7 +9320,7 @@ async fn t6_1_force_insert_cancels_the_request_and_sends_one_merged_prompt() {
     assert!(merged.contains("queued follow-up"), "{merged}");
     assert!(app.pending_chat.is_none(), "no draft left to recover twice");
     assert_eq!(
-        pick_follow_up_with_registry(None, &mut follow_up, &mut reports, None, &app.steer_ledger),
+        pick_with_registry(None, &mut follow_up, &mut reports, None, &app.steer_ledger),
         None,
         "nothing else waits — the merged prompt was sent exactly once"
     );
@@ -9528,7 +9525,7 @@ fn t6_5_force_insert_merges_only_the_first_queued_item() {
     let mut reports = VecDeque::new();
     let mut pick = |slot: &mut VecDeque<QueuedTurn>,
                     ledger: &std::sync::Arc<crate::steer_ledger::SteerLedger>| {
-        pick_follow_up_with_registry(None, slot, &mut reports, None, ledger)
+        pick_with_registry(None, slot, &mut reports, None, ledger)
     };
     let first = pick(&mut follow_up, &app.steer_ledger).unwrap();
     assert!(first.text().contains("first queued"));
@@ -9601,20 +9598,20 @@ fn pick_follow_up_starts_waiting_steers_as_chat_turns_in_order() {
     let mut slot = VecDeque::new();
     let mut reports = VecDeque::new();
 
-    let first = pick_follow_up_with_registry(None, &mut slot, &mut reports, None, &ledger)
+    let first = pick_with_registry(None, &mut slot, &mut reports, None, &ledger)
         .expect("a waiting steer starts the next turn");
     assert!(
         is_chat(&first, "first steer"),
         "as a Chat turn: no echo before the first reply, Esc puts it back"
     );
-    let second = pick_follow_up_with_registry(None, &mut slot, &mut reports, None, &ledger)
+    let second = pick_with_registry(None, &mut slot, &mut reports, None, &ledger)
         .expect("the second one follows");
     assert!(
         is_chat(&second, "second steer"),
         "FIFO: the older message first"
     );
     assert!(
-        pick_follow_up_with_registry(None, &mut slot, &mut reports, None, &ledger).is_none(),
+        pick_with_registry(None, &mut slot, &mut reports, None, &ledger).is_none(),
         "and then nothing"
     );
     assert!(ledger.is_empty());
@@ -9634,12 +9631,12 @@ fn an_older_queued_line_starts_before_a_waiting_steer() {
     let mut reports = VecDeque::new();
 
     assert_eq!(
-        pick_follow_up_with_registry(None, &mut slot, &mut reports, None, &ledger),
+        pick_with_registry(None, &mut slot, &mut reports, None, &ledger),
         Some(QueuedTurn::Other("typed earlier".into())),
         "the queued line keeps its place"
     );
     assert!(
-        pick_follow_up_with_registry(None, &mut slot, &mut reports, None, &ledger)
+        pick_with_registry(None, &mut slot, &mut reports, None, &ledger)
             .is_some_and(|t| is_chat(&t, "typed later")),
         "the waiting steer follows"
     );
@@ -9871,24 +9868,22 @@ fn pending_and_queued_areas_coexist() {
         .any(|r| r.contains("a steer")));
 }
 
-// ── Typing guard (ISSUE #2): agent reports are delivered whatever the
-// editor holds; plugin messages / scheduled tasks / loops still wait.
+// ── A draft never delays a message: agent reports, plugin messages,
+// watch notices and /loop iterations start at the next safe boundary.
 
-fn held_pick(
+fn draft_pick(
     reg: &crate::agent_registry::AgentRegistry,
     slot: &mut VecDeque<QueuedTurn>,
-    app: &App,
-    now: std::time::Instant,
+    app: &mut App,
 ) -> Option<QueuedTurn> {
     let mut reports: VecDeque<ReportBatch> = VecDeque::new();
-    pick_follow_up_with_registry_held(
+    pick_follow_up_with_registry(
         None,
         slot,
         &mut reports,
         Some(reg),
         &app.steer_ledger,
-        &mut Default::default(),
-        app.hold_unsolicited(now),
+        &mut app.watch_notices,
     )
 }
 
@@ -9903,11 +9898,10 @@ fn editor_state(app: &App) -> (String, (usize, usize), bool, Vec<String>, String
     )
 }
 
-/// Replaces the old `draft_in_editor_holds_agent_report`: a draft no
-/// longer blocks a finished agent's report. It is picked (delivered)
-/// once, and the draft's text and cursor are untouched.
+/// A draft does not block a finished agent's report. It is picked
+/// (delivered) once, and the draft's text and cursor are untouched.
 #[test]
-fn draft_in_editor_holds_agent_report() {
+fn draft_in_editor_does_not_hold_agent_report() {
     // `plugin_send` is process-wide: keep a parallel plugin test
     // from leaking into (or being drained by) this pick.
     let _g = send_guard();
@@ -9919,44 +9913,17 @@ fn draft_in_editor_holds_agent_report() {
     app.input
         .handle_key(KeyEvent::new(KeyCode::Left, KeyModifiers::NONE));
     let before = editor_state(&app);
-    let later = std::time::Instant::now() + std::time::Duration::from_secs(60);
     let mut slot = VecDeque::new();
-    assert!(
-        app.hold_unsolicited(later),
-        "the draft still counts as typing"
-    );
-    let got = held_pick(&reg, &mut slot, &app, later).expect("delivered despite the draft");
+    let got = draft_pick(&reg, &mut slot, &mut app).expect("delivered despite the draft");
     assert!(got.text().contains("[watchdog] warn"), "{got:?}");
     assert!(!reg.has_pending_reports(), "taken, so delivered once");
-    assert_eq!(held_pick(&reg, &mut slot, &app, later), None, "no repeat");
+    assert_eq!(draft_pick(&reg, &mut slot, &mut app), None, "no repeat");
     assert_eq!(
         editor_state(&app),
         before,
         "draft text and cursor untouched"
     );
     assert_eq!(app.input.as_string(), "half a thought");
-}
-
-#[test]
-fn recent_key_does_not_hold_report() {
-    // `plugin_send` is process-wide: keep a parallel plugin test
-    // from leaking into (or being drained by) this pick.
-    let _g = send_guard();
-    let reg = crate::agent_registry::AgentRegistry::new(&reg_cfg());
-    reg.push_entry("[watchdog] warn".into());
-    let mut app = mkapp();
-    let t0 = std::time::Instant::now();
-    app.last_edit_key_at = Some(t0);
-    let mut slot = VecDeque::new();
-    let got = held_pick(
-        &reg,
-        &mut slot,
-        &app,
-        t0 + std::time::Duration::from_millis(100),
-    )
-    .expect("a fresh keypress does not hold a report either");
-    assert!(got.text().contains("[watchdog] warn"));
-    assert!(!reg.has_pending_reports());
 }
 
 /// The report turn really starts (idle path, `handle_action`) with a
@@ -9972,9 +9939,8 @@ async fn report_turn_with_chip_draft_keeps_the_editor() {
     seed_input(&mut app, " please");
     assert!(app.input.has_chips());
     let before = editor_state(&app);
-    let now = std::time::Instant::now();
     let mut follow_up: VecDeque<QueuedTurn> = VecDeque::new();
-    let next = held_pick(&reg, &mut follow_up, &app, now).expect("report picked");
+    let next = draft_pick(&reg, &mut follow_up, &mut app).expect("report picked");
     assert!(next.text().contains("[agent a1 finished"), "{next:?}");
 
     let _g = send_guard();
@@ -10013,23 +9979,14 @@ fn reports_during_draft_deliver_each_once_in_order() {
     reg.push_report("a3", crate::agent_registry::AgentState::Completed, "third");
     let mut app = mkapp();
     seed_input(&mut app, "draft");
-    let now = std::time::Instant::now();
-    let hold = app.hold_unsolicited(now);
-    assert!(hold);
     let mut slot: VecDeque<QueuedTurn> = VecDeque::new();
     let mut reports: VecDeque<ReportBatch> = ["report one", "report two"]
         .map(|r| r.to_string().into())
         .into();
     let mut got = Vec::new();
-    while let Some(t) = pick_follow_up_with_registry_held(
-        None,
-        &mut slot,
-        &mut reports,
-        Some(&reg),
-        &app.steer_ledger,
-        &mut Default::default(),
-        hold,
-    ) {
+    while let Some(t) =
+        pick_with_registry(None, &mut slot, &mut reports, Some(&reg), &app.steer_ledger)
+    {
         got.push(t.text().to_string());
     }
     assert_eq!(got.len(), 3, "{got:?}");
@@ -10063,14 +10020,12 @@ fn busy_turn_with_draft_consumes_report_once_at_boundary() {
     assert!(rx.try_recv().is_err(), "exactly once");
     let mut slot = VecDeque::new();
     assert_eq!(
-        pick_follow_up_with_registry_held(
+        pick_with_registry(
             None,
             &mut slot,
             &mut agent_reports,
             Some(&reg),
             &app.steer_ledger,
-            &mut Default::default(),
-            true,
         ),
         None,
         "nothing left for the turn end to deliver twice"
@@ -10078,59 +10033,60 @@ fn busy_turn_with_draft_consumes_report_once_at_boundary() {
     assert_eq!(app.input.as_string(), "typing while it works");
 }
 
-/// Plugin overflow keeps the old policy: held while the user writes,
-/// delivered once the editor is clear and quiet.
-#[test]
-fn plugin_message_still_waits_for_the_draft() {
+/// Plugin messages, text or chip in the editor: delivered at once, each
+/// once and in order, and the turn that starts leaves the editor alone.
+#[tokio::test]
+async fn plugin_messages_do_not_wait_for_a_chip_draft() {
     let _g = send_guard();
-    crate::plugin_send::send("p", "from the plugin").expect("queued, no live channel");
+    crate::plugin_send::send("p", "first").expect("queued, no live channel");
+    crate::plugin_send::send("q", "second").expect("queued, no live channel");
+    let reg = crate::agent_registry::AgentRegistry::new(&reg_cfg());
     let mut app = mkapp();
-    seed_input(&mut app, "x");
-    let t0 = std::time::Instant::now();
-    app.last_edit_key_at = Some(t0);
-    let mut slot = VecDeque::new();
-    let mut reports = VecDeque::new();
-    let ledger = app.steer_ledger.clone();
-    let mut pick = |hold| {
-        pick_follow_up_with_registry_held(
-            None,
-            &mut slot,
-            &mut reports,
-            None,
-            &ledger,
-            &mut Default::default(),
-            hold,
-        )
-    };
-    assert!(app.hold_unsolicited(t0));
-    assert_eq!(pick(app.hold_unsolicited(t0)), None);
-    assert_eq!(crate::plugin_send::pending_count(), 1, "kept, untouched");
-    assert_eq!(
-        unsolicited_waiting(&Default::default()),
-        1,
-        "the dock counts it"
-    );
-    app.input.clear();
-    let quiet = t0 + std::time::Duration::from_secs(3);
-    assert!(!app.hold_unsolicited(quiet));
-    let got = pick(false).expect("delivered once quiet");
-    assert_eq!(got.text(), "from the plugin");
-    assert_eq!(crate::plugin_send::pending_count(), 0);
-}
-
-#[test]
-fn chip_only_editor_counts_as_draft() {
-    let mut app = mkapp();
+    seed_input(&mut app, "look at ");
     app.input.paste_image("/tmp/a.png");
-    assert!(app.input.has_chips(), "sanity: the editor holds a chip");
-    let later = std::time::Instant::now() + std::time::Duration::from_secs(60);
-    assert!(app.hold_unsolicited(later), "a chip alone is a draft");
-    app.input.clear();
-    assert!(!app.hold_unsolicited(later));
+    seed_input(&mut app, " please");
+    app.input
+        .handle_key(KeyEvent::new(KeyCode::Left, KeyModifiers::NONE));
+    let before = editor_state(&app);
+    let mut slot: VecDeque<QueuedTurn> = VecDeque::new();
+    let first = draft_pick(&reg, &mut slot, &mut app).expect("delivered despite the draft");
+    assert_eq!(first.text(), "first");
+    start_beside_draft(&mut app, first).await;
+    assert_eq!(editor_state(&app), before);
+    let second = draft_pick(&reg, &mut slot, &mut app).expect("the next one");
+    assert_eq!(second.text(), "second");
+    assert_eq!(draft_pick(&reg, &mut slot, &mut app), None, "no repeat");
+}
+
+/// Run `next` through `handle_action` as the idle tick does, check a
+/// turn started, and abort it.
+async fn start_beside_draft(app: &mut App, next: QueuedTurn) {
+    let agent_slot: Arc<Mutex<Option<Agent>>> = Arc::new(Mutex::new(None));
+    let (mut ag_rx, mut steer_tx, mut cancel, mut turn_task) = (None, None, None, None);
+    let mut follow_up = VecDeque::new();
+    let mut term = test_term();
+    handle_action(
+        next.into_action(),
+        app,
+        &mut term,
+        &agent_slot,
+        &mut ag_rx,
+        &mut steer_tx,
+        &mut follow_up,
+        &mut cancel,
+        &mut turn_task,
+    )
+    .await
+    .expect("the turn starts");
+    assert_eq!(app.status, Status::Streaming, "delivered as a turn");
+    assert!(app.pending_chat.is_none(), "not posing as the user's chat");
+    if let Some(t) = turn_task.take() {
+        t.abort();
+    }
 }
 
 #[test]
-fn user_sources_are_never_held() {
+fn user_sources_go_first_with_a_draft() {
     // `plugin_send` is process-wide: keep a parallel plugin test
     // from leaking into (or being drained by) this pick.
     let _g = send_guard();
@@ -10138,69 +10094,20 @@ fn user_sources_are_never_held() {
     reg.push_entry("[watchdog] warn".into());
     let mut app = mkapp();
     seed_input(&mut app, "typing");
-    app.last_edit_key_at = Some(std::time::Instant::now());
     let mut slot: VecDeque<QueuedTurn> = VecDeque::new();
     slot.push_back(QueuedTurn::Other("user line".into()));
     let mut reports: VecDeque<ReportBatch> = VecDeque::new();
-    let got = pick_follow_up_with_registry_held(
-        None,
-        &mut slot,
-        &mut reports,
-        Some(&reg),
-        &app.steer_ledger,
-        &mut Default::default(),
-        true,
-    )
-    .expect("the user's queued line still goes");
+    let got = pick_with_registry(None, &mut slot, &mut reports, Some(&reg), &app.steer_ledger)
+        .expect("the user's queued line still goes");
     assert_eq!(got.text(), "user line");
     assert!(
         reg.has_pending_reports(),
         "the report did not leapfrog or vanish"
     );
     // The next pick delivers the report, still behind the user's line.
-    let got = pick_follow_up_with_registry_held(
-        None,
-        &mut slot,
-        &mut reports,
-        Some(&reg),
-        &app.steer_ledger,
-        &mut Default::default(),
-        true,
-    )
-    .expect("the report follows");
+    let got = pick_with_registry(None, &mut slot, &mut reports, Some(&reg), &app.steer_ledger)
+        .expect("the report follows");
     assert!(got.text().contains("[watchdog] warn"));
-}
-
-#[test]
-fn user_enter_is_unaffected_by_the_guard() {
-    let mut app = mkapp();
-    seed_input(&mut app, "hello");
-    let k = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
-    let action = interpret_key(&mut app, k);
-    assert!(
-        !matches!(action, KeyAction::Nothing),
-        "Enter still submits: {action:?}"
-    );
-    assert!(
-        app.last_edit_key_at.is_some(),
-        "and the keypress was stamped"
-    );
-}
-
-#[test]
-fn held_reports_show_dock_hint_only() {
-    assert_eq!(reports_waiting_hint(0), None);
-    assert_eq!(
-        reports_waiting_hint(2).as_deref(),
-        Some("2 message(s) waiting · send or clear input to deliver")
-    );
-    let mut app = mkapp();
-    assert_eq!(strip_text(&app), "");
-    app.reports_waiting = 3;
-    assert_eq!(
-        strip_text(&app),
-        "3 message(s) waiting · send or clear input to deliver"
-    );
 }
 
 /// The watchdog row under the agent rows grows the dock by exactly the row
@@ -10327,14 +10234,13 @@ fn job_notice_opens_a_turn_when_idle() {
     let reg = crate::agent_registry::AgentRegistry::new(&crate::config::AgentConfig::default());
     let notice = "[job j-1a2b exited 0 after 3s · 2 B output · use job_output to read]";
     reg.push_entry(notice.into());
-    let next = pick_follow_up_with_registry_held(
+    let next = pick_follow_up_with_registry(
         None,
         &mut std::collections::VecDeque::new(),
         &mut std::collections::VecDeque::new(),
         Some(&reg),
         &crate::steer_ledger::SteerLedger::default(),
         &mut crate::watch::PendingNotices::default(),
-        true,
     )
     .expect("a turn");
     match next.into_action() {
@@ -10372,8 +10278,11 @@ fn old_session_with_schedule_task_still_loads() {
     assert!(replayed.contains("schedule_task"), "{replayed}");
 }
 
-#[test]
-fn due_loop_iteration_waits_while_the_user_types() {
+/// A due `/loop` iteration fires with a chip draft in the editor, once,
+/// and the turn it starts leaves the editor alone.
+#[tokio::test]
+async fn due_loop_iteration_fires_beside_a_draft() {
+    let _g = send_guard();
     let mut app = mkapp();
     let t0 = std::time::Instant::now();
     app.loop_state = Some(crate::loops::LoopState::new(
@@ -10381,26 +10290,19 @@ fn due_loop_iteration_waits_while_the_user_types() {
         crate::loops::Pace::Fixed(std::time::Duration::from_secs(300)),
         t0,
     ));
-    seed_input(&mut app, "typing");
-    assert_eq!(
-        poll_loop(&mut app, t0, false),
-        LoopPoll::Nothing,
-        "a draft holds the loop"
-    );
-    assert_eq!(app.loop_state.as_ref().unwrap().iterations, 0);
-    assert!(!app.loop_turn);
-    app.input.clear();
-    app.last_edit_key_at = Some(t0);
-    assert_eq!(
-        poll_loop(&mut app, t0 + std::time::Duration::from_secs(2), false),
-        LoopPoll::Nothing
-    );
-    match poll_loop(&mut app, t0 + std::time::Duration::from_secs(3), false) {
-        LoopPoll::Fire(text) => assert!(text.contains("check CI"), "{text}"),
-        other => panic!("expected the held iteration to fire: {other:?}"),
-    }
+    seed_input(&mut app, "typing ");
+    app.input.paste_image("/tmp/a.png");
+    let _ = interpret_key(&mut app, KeyEvent::new(KeyCode::Left, KeyModifiers::NONE));
+    let before = editor_state(&app);
+    let LoopPoll::Fire(text) = poll_loop(&mut app, t0, false) else {
+        panic!("a draft and a fresh key must not delay the iteration");
+    };
+    assert!(text.contains("check CI"), "{text}");
     assert!(app.loop_turn);
     assert_eq!(app.loop_state.as_ref().unwrap().iterations, 1);
+    assert_eq!(poll_loop(&mut app, t0, false), LoopPoll::Nothing, "once");
+    start_beside_draft(&mut app, QueuedTurn::Notice(text)).await;
+    assert_eq!(editor_state(&app), before);
 }
 
 // ── Tips in the thinking strip (docs/tips-strip-design.md §8.6) ─────
@@ -11526,14 +11428,13 @@ fn follow_up_sources_are_picked_in_the_documented_order_with_watch() {
 
     let mut got = Vec::new();
     let mut first = Some("from the agent".to_string());
-    while let Some(t) = pick_follow_up_with_registry_held(
+    while let Some(t) = pick_follow_up_with_registry(
         first.take(),
         &mut slot,
         &mut reports,
         Some(&reg),
         &ledger,
         &mut watch,
-        false,
     ) {
         got.push(t.text().to_string());
     }
@@ -11550,76 +11451,34 @@ fn follow_up_sources_are_picked_in_the_documented_order_with_watch() {
     assert_eq!(got[6], "from the plugin");
 }
 
-/// The typing gate keeps the watch notice untouched and counts it for
-/// the dock; once quiet it is delivered. Agent reports stay ungated.
-#[test]
-fn typing_gate_holds_the_watch_notice_but_not_agent_reports() {
+/// A draft and a fresh key do not delay a watch notice: it follows the
+/// agent report, is delivered once, and the editor stays as it was.
+#[tokio::test]
+async fn watch_notice_does_not_wait_for_a_draft() {
     let _g = send_guard();
     let reg = crate::agent_registry::AgentRegistry::new(&reg_cfg());
     reg.push_report("a1", crate::agent_registry::AgentState::Completed, "done");
     let mut app = mkapp();
     seed_input(&mut app, "typing");
-    let t0 = std::time::Instant::now();
-    app.last_edit_key_at = Some(t0);
+    let _ = interpret_key(&mut app, KeyEvent::new(KeyCode::Left, KeyModifiers::NONE));
+    let before = editor_state(&app);
     app.watch_notices.push(&watch_notice("wb", 1, 1));
     app.watch_notices.push(&watch_notice("wb", 2, 3));
     assert_eq!(app.watch_notices.len(), 1, "coalesced: one per watch");
     let mut slot: VecDeque<QueuedTurn> = VecDeque::new();
-    let mut reports: VecDeque<ReportBatch> = VecDeque::new();
-    let ledger = app.steer_ledger.clone();
-    let hold = app.hold_unsolicited(t0);
-    assert!(hold);
 
-    // The agent report is delivered through the gate...
-    let got = pick_follow_up_with_registry_held(
-        None,
-        &mut slot,
-        &mut reports,
-        Some(&reg),
-        &ledger,
-        &mut app.watch_notices,
-        hold,
-    )
-    .expect("report not held");
+    let got = draft_pick(&reg, &mut slot, &mut app).expect("report first");
     assert!(got.text().contains("[agent a1 finished"));
-    // ...the watch notice is not.
-    assert_eq!(
-        pick_follow_up_with_registry_held(
-            None,
-            &mut slot,
-            &mut reports,
-            Some(&reg),
-            &ledger,
-            &mut app.watch_notices,
-            hold,
-        ),
-        None
-    );
-    assert_eq!(app.watch_notices.len(), 1, "kept, untouched");
-    assert!(
-        unsolicited_waiting(&app.watch_notices) >= 1,
-        "the dock counts it"
-    );
-    assert_eq!(app.input.as_string(), "typing");
-
-    app.input.clear();
-    let quiet = t0 + std::time::Duration::from_secs(3);
-    assert!(!app.hold_unsolicited(quiet));
-    let got = pick_follow_up_with_registry_held(
-        None,
-        &mut slot,
-        &mut reports,
-        Some(&reg),
-        &ledger,
-        &mut app.watch_notices,
-        false,
-    )
-    .expect("delivered once quiet");
+    let got = draft_pick(&reg, &mut slot, &mut app).expect("then the watch notice");
     assert_eq!(
         got.text(),
         "[watch wb] 3 new item(s), 3 pending, from `wb inbox`.\n3 new of 3"
     );
     assert!(app.watch_notices.is_empty());
+    assert_eq!(draft_pick(&reg, &mut slot, &mut app), None, "no repeat");
+    start_beside_draft(&mut app, got).await;
+    assert!(app.watch_turn, "the turn runs unattended");
+    assert_eq!(editor_state(&app), before);
 }
 
 /// Structural: `event_loop.rs` hands the watch queue to the pick in
@@ -11634,7 +11493,7 @@ fn watch_notices_reach_the_pick_from_one_place_only() {
         2,
         "the idle tick and the turn end are the only hand-offs; do not add a third"
     );
-    assert_eq!(ev.matches("pick_follow_up_held(").count(), 2);
+    assert_eq!(ev.matches("pick_follow_up(").count(), 2);
     assert_eq!(ev.matches("drain_watch_events(").count(), 1);
     assert!(
         !ev.contains("watch_notices.pop") && !ev.contains("SteerMessage::FollowUp { text: n"),
@@ -12414,7 +12273,7 @@ async fn live_notices_are_headed_notice_and_typed_lookalikes_you() {
             let turn = if typed {
                 QueuedTurn::Other(notice.into())
             } else {
-                pick_follow_up(
+                pick_user_and_reports(
                     None,
                     &mut VecDeque::new(),
                     &mut VecDeque::from([ReportBatch::from(notice.to_string())]),

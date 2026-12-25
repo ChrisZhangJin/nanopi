@@ -1061,7 +1061,6 @@ pub(super) fn interpret_key(app: &mut App, k: KeyEvent) -> KeyAction {
     if k.code == KeyCode::Enter && !k.modifiers.contains(KeyModifiers::SHIFT) {
         stage_pending_shown(app);
     }
-    app.last_edit_key_at = Some(std::time::Instant::now());
     let action = app.input.handle_key_without_submit_history(k);
     let out = match action {
         TbAction::Nothing => KeyAction::Nothing,

@@ -685,7 +685,7 @@ pub struct WatchStatus {
 }
 
 /// At most one undelivered notice per watch (design §6.4). Notices that
-/// arrive while the typing gate holds the previous one are merged: `new`
+/// arrive before the previous one is taken (a turn is running) are merged: `new`
 /// adds up, `count` and the template are the latest, new keys are merged
 /// without duplicates (cap 20, the rest counted in `more`), the text is
 /// re-rendered.

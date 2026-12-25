@@ -651,14 +651,12 @@ pub(in crate::mode::tui) enum LoopPoll {
 }
 
 /// The `/loop` part of the idle tick: expire it, or fire an iteration
-/// that is due — unless the user is writing ([`App::hold_unsolicited`]),
-/// in which case it stays due and fires once the editor is quiet.
+/// that is due, whatever the editor holds.
 pub(in crate::mode::tui) fn poll_loop(
     app: &mut App,
     now: std::time::Instant,
     want_tool: bool,
 ) -> LoopPoll {
-    let hold = app.hold_unsolicited(now);
     let Some(l) = app.loop_state.as_mut() else {
         return LoopPoll::Nothing;
     };
@@ -667,7 +665,7 @@ pub(in crate::mode::tui) fn poll_loop(
         app.loop_state = None;
         return LoopPoll::Expired(n);
     }
-    if !l.due(now) || hold {
+    if !l.due(now) {
         return LoopPoll::Nothing;
     }
     if want_tool && !app.wakeup_tool_on {

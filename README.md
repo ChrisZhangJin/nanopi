@@ -1192,9 +1192,8 @@ the loop runs; an iteration that neither reschedules nor stops gets one
 fallback check 20 minutes later, and the loop ends if that one does not
 reschedule either. One loop per session (a new `/loop` replaces it); loops
 expire after 7 days and do not survive a restart. The first line of a
-`/skill:<name>` prompt is kept intact so the skill still expands. A due
-iteration also waits while you are typing (a draft in the editor, or a key in
-the last 3 seconds) and runs once the editor is quiet.
+`/skill:<name>` prompt is kept intact so the skill still expands. A draft in
+the input box does not delay a due iteration, and the draft stays as it is.
 
 **Later work** needs no extra command: the model starts a background job with
 `on_done`, ends its turn, and the completion notice starts a new one (see
@@ -1434,7 +1433,7 @@ Two more fire around context compaction: `session_before_compact` and `session_c
 
 ## Watch sidecar (`[[watch]]`, `/watch`)
 
-A `[[watch]]` entry polls a cheap shell command in the background and wakes the session only when there is new work. Polling costs no model tokens; a notice starts one ordinary turn at the next turn boundary (never mid-turn, and never while you are typing). Configure it in `config.toml`:
+A `[[watch]]` entry polls a cheap shell command in the background and wakes the session only when there is new work. Polling costs no model tokens; a notice starts one ordinary turn at the next turn boundary (never mid-turn). A draft in the input box does not delay it, and the draft stays as it is. Configure it in `config.toml`:
 
 ```toml
 [[watch]]

@@ -220,16 +220,6 @@ fn draw_status_strip_body(buf: &mut Buffer, area: Rect, app: &App) {
         return;
     }
 
-    // Reports held back while the user types: dock only, not scrollback.
-    if let Some(hint) = reports_waiting_hint(app.reports_waiting) {
-        buf.set_line(
-            area.x,
-            area.y,
-            &Line::styled(hint, Style::default().fg(Color::Yellow)),
-            area.width,
-        );
-        return;
-    }
     if let Some(started) = app.turn_started_at {
         // Thinking is live: `✻ thinking · NNs`; its text is in the
         // think pane above. A rotating usage tip fills the rest of the

@@ -1,42 +1,6 @@
 use super::*;
 use crate::agent_registry::ReportBatch;
 
-/// How long after the last editor key the user still counts as typing.
-pub(super) const TYPING_QUIET: std::time::Duration = std::time::Duration::from_secs(3);
-
-impl App {
-    /// True while plugin messages, watch notices and `/loop`
-    /// iterations must not start a turn: the editor holds a draft
-    /// (chips included) or a key reached it within [`TYPING_QUIET`].
-    ///
-    /// **Agent reports are NOT behind this gate** (ISSUE #2): a
-    /// finished background agent's report is delivered into the
-    /// conversation as soon as a safe boundary comes — the idle pick,
-    /// a turn's end, or a running turn's next iteration (`SteerMessage::
-    /// FollowUp`) — whatever the editor holds. Starting that turn never
-    /// touches the editor: the draft's text, cursor, chips and focus
-    /// stay exactly as the user left them. Only the software-initiated
-    /// sources above keep waiting for the user.
-    pub(super) fn hold_unsolicited(&self, now: std::time::Instant) -> bool {
-        !self.input.is_empty()
-            || self
-                .last_edit_key_at
-                .is_some_and(|t| now.saturating_duration_since(t) < TYPING_QUIET)
-    }
-}
-
-/// Plugin messages and watch notices waiting on the user's input to
-/// finish. Agent reports are never held (see [`App::hold_unsolicited`]),
-/// so they are not counted here.
-pub(super) fn unsolicited_waiting(watch: &crate::watch::PendingNotices) -> usize {
-    crate::plugin_send::pending_count() + watch.len()
-}
-
-/// The dock hint for [`unsolicited_waiting`] messages; `None` for zero.
-pub(super) fn reports_waiting_hint(n: usize) -> Option<String> {
-    (n > 0).then(|| format!("{n} message(s) waiting · send or clear input to deliver"))
-}
-
 /// Choose the next turn's text from the follow-up sources, in order.
 ///
 /// 1. `Agent::pending_follow_ups` — a `SteerMessage::FollowUp` handled
@@ -53,10 +17,8 @@ pub(super) fn reports_waiting_hint(n: usize) -> Option<String> {
 ///    this ordering preserves.
 /// 4. finished background-agent reports (`agent_reports`, then the
 ///    registry's own).
-/// 5. a watch notice (`App::watch_notices`, one per watch, coalesced) —
-///    held by the typing gate.
-/// 6. `plugin_send`'s overflow — a plugin message with no live channel —
-///    also held.
+/// 5. a watch notice (`App::watch_notices`, one per watch, coalesced).
+/// 6. `plugin_send`'s overflow — a plugin message with no live channel.
 ///
 /// **The software sources go LAST, plugin after watch, and that is a
 /// decision rather than an accident of writing order.** A human's
@@ -65,9 +27,11 @@ pub(super) fn reports_waiting_hint(n: usize) -> Option<String> {
 /// (a notice is a whole turn). Putting either first would let it cut in
 /// front of the person at the keyboard. A watch goes before the plugin
 /// because the user declared it in their config, while the plugin
-/// overflow is the generic fallback. Unlike agent reports (a job the
-/// user dispatched) a watch notice is passive, so it waits for the
-/// typing gate like the plugin does (docs/design/watch-sidecar.md §6.1).
+/// overflow is the generic fallback.
+///
+/// No source waits for the editor: a draft, a chip or a recent key does
+/// not delay delivery, and starting such a turn never touches the
+/// editor (text, cursor, chips and focus stay as the user left them).
 ///
 /// Extracted purely so the ORDER is reachable from a test — the loop
 /// body it came from needs a live `Term` and agent slot.
@@ -95,43 +59,35 @@ pub(super) fn reports_waiting_hint(n: usize) -> Option<String> {
 /// Placed after the human sources (typed and watched land) but before
 /// the plugin's, matching the plugin's existing "goes LAST" rationale.
 ///
-/// Used by the idle ticker and the turn end: with `hold`
-/// set (the user is writing, [`App::hold_unsolicited`]) the watch
-/// notices and the plugin overflow stay queued untouched. Agent reports are taken either
-/// way, in their arrival order and after the user's own sources —
-/// ISSUE #2: a draft no longer blocks their delivery.
-pub(super) fn pick_follow_up_held(
+/// Used by the idle ticker and the turn end.
+pub(super) fn pick_follow_up(
     from_agent: Option<String>,
     slot: &mut std::collections::VecDeque<QueuedTurn>,
     agent_reports: &mut std::collections::VecDeque<ReportBatch>,
     ledger: &crate::steer_ledger::SteerLedger,
     watch: &mut crate::watch::PendingNotices,
-    hold: bool,
 ) -> Option<QueuedTurn> {
-    pick_follow_up_with_registry_held(
+    pick_follow_up_with_registry(
         from_agent,
         slot,
         agent_reports,
         crate::agent_registry::global().as_deref(),
         ledger,
         watch,
-        hold,
     )
 }
 
-/// [`pick_follow_up_held`] with the registry passed explicitly, so
+/// [`pick_follow_up`] with the registry passed explicitly, so
 /// tests are not at the mercy of the process-wide `OnceLock` (which
 /// only ever accepts its FIRST caller and is shared with every other
-/// test in this binary). `hold` skips the watch notices and the plugin
-/// overflow.
-pub(super) fn pick_follow_up_with_registry_held(
+/// test in this binary).
+pub(super) fn pick_follow_up_with_registry(
     from_agent: Option<String>,
     slot: &mut std::collections::VecDeque<QueuedTurn>,
     agent_reports: &mut std::collections::VecDeque<ReportBatch>,
     reg: Option<&crate::agent_registry::AgentRegistry>,
     ledger: &crate::steer_ledger::SteerLedger,
     watch: &mut crate::watch::PendingNotices,
-    hold: bool,
 ) -> Option<QueuedTurn> {
     // `pending_follow_ups` holds only reports and plugin messages here:
     // a manual steer stays in the ledger.
@@ -151,7 +107,7 @@ pub(super) fn pick_follow_up_with_registry_held(
                     sent_at,
                 })
         })
-        // Agent reports: never held by a draft (ISSUE #2). The outbox
+        // Agent reports. The outbox
         // slot (an earlier failed steer) goes before a fresh batch so
         // order is kept; each is popped/taken, so delivered once.
         .or_else(|| {
@@ -160,27 +116,14 @@ pub(super) fn pick_follow_up_with_registry_held(
                 .or_else(|| reg.and_then(|r| r.take_batch()))
                 .map(|batch| QueuedTurn::Notice(batch.text()))
         })
-        // A watch notice: software spending the user's money, so it
-        // waits for the typing gate. `pop` stages the notice so the turn
+        // A watch notice. `pop` stages the notice so the turn
         // start can print its dim line and mark the turn unattended.
-        .or_else(|| {
-            if hold {
-                None
-            } else {
-                watch.pop().map(|n| QueuedTurn::Notice(n.text()))
-            }
-        })
+        .or_else(|| watch.pop().map(|n| QueuedTurn::Notice(n.text())))
         // `take_pending` also stages the turn origin, which is what
         // makes §2.4's rule 2 true for a turn a plugin STARTED (as
         // opposed to one it steered). `KeyAction::StartTurn`'s
         // `plugin_send::reset_turn()` promotes it a moment later.
-        .or_else(|| {
-            if hold {
-                None
-            } else {
-                crate::plugin_send::take_pending().map(|p| QueuedTurn::Notice(p.text))
-            }
-        })
+        .or_else(|| crate::plugin_send::take_pending().map(|p| QueuedTurn::Notice(p.text)))
 }
 
 /// Drain the watch sidecar's events (ticker only): a notice is queued
@@ -331,7 +274,7 @@ pub(super) fn force_insert(
 /// 04-01), so this never needs to merge multiple calls itself. On a
 /// failed send — no turn ever ran, or the turn just ended — the text
 /// is pushed back onto `agent_report_slot` rather than dropped; the
-/// next idle `pick_follow_up_held` call finds it there first.
+/// next idle `pick_follow_up` call finds it there first.
 pub(super) fn send_agent_reports_to_turn(
     steer_tx: Option<&mpsc::Sender<SteerMessage>>,
     agent_report_slot: &mut std::collections::VecDeque<ReportBatch>,
@@ -341,7 +284,7 @@ pub(super) fn send_agent_reports_to_turn(
 }
 
 /// Same as [`send_agent_reports_to_turn`], but with an explicit
-/// registry for tests (see [`pick_follow_up_with_registry_held`]).
+/// registry for tests (see [`pick_follow_up_with_registry`]).
 pub(super) fn send_agent_reports_to_turn_with_registry(
     steer_tx: Option<&mpsc::Sender<SteerMessage>>,
     agent_report_slot: &mut std::collections::VecDeque<ReportBatch>,

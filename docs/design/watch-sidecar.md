@@ -6,6 +6,8 @@
 
 证据约定：`文件:行号` 均为读到的工作区版本（工作区有大量未提交改动，行号可能漂移；2026-12-19 初稿，2026-12-20 修订时重新核实了 workbench 侧事实，见 §3.3、§4、§11）。**未能核实的内容一律标「未核实」**，不当作事实使用。
 
+> **后续变更：打字门已移除。** 本文中的 `hold_unsolicited`、`TYPING_QUIET`、`unsolicited_waiting()` 和「send or clear input」提示均已删除。watch 通知、plugin 消息与 `/loop` 迭代不再因输入框有草稿或刚按过键而等待，和 agent report 一样在下一个安全边界开 turn，且不改动编辑器。来源顺序与空闲/压缩/弹窗条件不变。下文保留当时的设计原文。
+
 ## 1. 背景与目标
 
 1. 长时间开着的 nanopi TUI 会话需要「发现新工作」，但空闲时不能为此花模型 token。workbench 是 pull-only：服务器从不推送、唤醒 agent，拉取时机由客户端决定（pull-inbox-poc.md「模型」一节）。

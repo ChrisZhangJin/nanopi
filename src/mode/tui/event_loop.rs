@@ -277,16 +277,9 @@ pub(super) async fn run_app(
                 if compacting(app) || app.base_confirm.is_some() || app.quit_confirm.is_some() || app.profile_delete.is_some() || app.profile_editor.is_some() || app.account_panel.is_some() || app.profile_picker.is_some() || app.profile_wizard.is_some() || app.account_editor.is_some() || app.backup_prompt.is_some() || app.backup_import.is_some() {
                     // Nothing new starts while a modal setup or compaction is active.
                 } else if app.status != Status::Streaming && turn_task.is_none() {
-                    // Plugin messages never start a turn while the user
-                    // is writing; agent reports do, without touching the
-                    // editor (ISSUE #2). See `hold_unsolicited`.
-                    let hold = app.hold_unsolicited(std::time::Instant::now());
-                    let waiting = if hold { unsolicited_waiting(&app.watch_notices) } else { 0 };
-                    if waiting != app.reports_waiting {
-                        app.reports_waiting = waiting;
-                        redraw(term, app)?;
-                    }
-                    if let Some(next) = pick_follow_up_held(None, &mut follow_up_slot, &mut agent_report_slot, &app.steer_ledger, &mut app.watch_notices, hold) {
+                    // A draft in the editor does not delay delivery, and
+                    // the turn starts without touching it.
+                    if let Some(next) = pick_follow_up(None, &mut follow_up_slot, &mut agent_report_slot, &app.steer_ledger, &mut app.watch_notices) {
                         handle_action(
                             next.into_action(),
                             app, term, &agent_slot,
@@ -294,7 +287,6 @@ pub(super) async fn run_app(
                         ).await?;
                     }
                 } else if app.status == Status::Streaming {
-                    app.reports_waiting = 0;
                     // D-06: a background agent finished while the main
                     // agent is mid-turn. Deliver it as a
                     // `SteerMessage::FollowUp` at the next iteration
@@ -607,16 +599,13 @@ pub(super) async fn run_app(
                         // of the slot and cannot be written to.
                         //
                         // v0.12 adds a THIRD source, last of the three:
-                        // see `pick_follow_up_held`.
+                        // see `pick_follow_up`.
                         let from_agent = {
                             let mut g = agent_slot.lock().await;
                             g.as_mut().and_then(|a| a.pending_follow_ups.pop_front())
                         };
                         follow_up_slot.append(&mut app.compact_queue);
-                        // Same typing guard as the idle ticker: plugin messages
-                        // wait for the user, agent reports do not (ISSUE #2).
-                        let hold = app.hold_unsolicited(std::time::Instant::now());
-                        let follow_up = pick_follow_up_held(from_agent, &mut follow_up_slot, &mut agent_report_slot, &app.steer_ledger, &mut app.watch_notices, hold);
+                        let follow_up = pick_follow_up(from_agent, &mut follow_up_slot, &mut agent_report_slot, &app.steer_ledger, &mut app.watch_notices);
                         // /loop: a finished iteration schedules the next.
                         after_loop_iteration(term, app, was_cancelled || withdrawn, turn_error.as_deref())?;
                         // A watch turn is over: the next turn is attended again.

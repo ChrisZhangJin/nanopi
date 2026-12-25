@@ -1611,14 +1611,6 @@ struct App {
     /// oldest Queued prompt. Set when a turn starts, cleared when it
     /// ends; read only while `status == Streaming`.
     turn_prompt: Option<String>,
-    /// When the last key reached the main editor. With a non-empty
-    /// editor it keeps agent reports / plugin messages from starting a
-    /// turn under the user's hands ([`App::hold_unsolicited`]).
-    last_edit_key_at: Option<std::time::Instant>,
-    /// Non-user follow-ups (agent reports, plugin overflow) being held
-    /// back while the user types; the dock status row shows the count.
-    /// Refreshed by the idle ticker, 0 when nothing is held.
-    reports_waiting: usize,
     /// `schedule_wakeup` is registered on the agent (self-paced loop).
     wakeup_tool_on: bool,
     /// Tool calls the current turn has made, `schedule_wakeup` aside —
@@ -2034,8 +2026,6 @@ impl App {
             chat_withdrawn: false,
             steer_ledger: Default::default(),
             turn_prompt: None,
-            last_edit_key_at: None,
-            reports_waiting: 0,
             wakeup_tool_on: false,
             turn_tool_calls: 0,
             background_pending: false,
