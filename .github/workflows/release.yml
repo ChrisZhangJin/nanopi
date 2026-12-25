@@ -59,19 +59,12 @@ jobs:
       matrix:
         # `features` is the literal cargo flag string (empty = stock build).
         # `cross` selects the docker-based cross toolchain; `upx` gates
-        # packing. Linux ships only static musl builds, each twice: stock and
-        # `-musl-wasm` (plugin runtime compiled in, see docs/v0.12-events.md).
-        # macOS/Windows are stock-only. There are no GNU or Android assets.
+        # packing. Linux ships only static musl builds with the WASM plugin
+        # runtime (`-musl-wasm`, see docs/v0.12-events.md). macOS/Windows are
+        # stock-only. There are no stock Linux, GNU or Android assets.
         include:
           # Fully static build for old glibc systems (CentOS 7 etc.).
           # rustls-tls means no OpenSSL C dep — musl links clean.
-          - name: linux-x86_64-musl
-            runner: ubuntu-latest
-            target: x86_64-unknown-linux-musl
-            ext: ''
-            features: ''
-            cross: false
-            upx: true
           - name: linux-x86_64-musl-wasm
             runner: ubuntu-latest
             target: x86_64-unknown-linux-musl
@@ -83,16 +76,6 @@ jobs:
           # Termux on Android (bundled webpki CA roots and PATH-resolved
           # `bash` mean no bionic-specific build is needed). `ring` pulls a
           # C/asm dep, so this needs a real cross toolchain — hence `cross`.
-          - name: linux-aarch64-musl
-            runner: ubuntu-latest
-            target: aarch64-unknown-linux-musl
-            ext: ''
-            features: ''
-            cross: true
-            # UPX 4.x packs linux/arm64 as well as x86: measured 3730232 ->
-            # 1527248 (40.9%) on the v0.12.0-preview artifact. The `|| true`
-            # in the staging step still covers a stub that refuses to run.
-            upx: true
           - name: linux-aarch64-musl-wasm
             runner: ubuntu-latest
             target: aarch64-unknown-linux-musl

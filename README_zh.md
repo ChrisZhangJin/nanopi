@@ -39,22 +39,20 @@
 # 替换 VERSION 为你想要的 tag（如 v0.19.3）
 VERSION=v0.19.3
 curl -L -o nanopi \
-  "https://github.com/ChrisZhangJin/nanopi/releases/download/${VERSION}/nanopi-${VERSION}-linux-x86_64-musl"
+  "https://github.com/ChrisZhangJin/nanopi/releases/download/${VERSION}/nanopi-${VERSION}-linux-x86_64-musl-wasm"
 chmod +x nanopi
 ./nanopi --version
 ```
 
 每个 release 提供预编译二进制：
-- `nanopi-<ver>-linux-x86_64-musl` —— 全静态 x86_64 Linux（推荐）
-- `nanopi-<ver>-linux-aarch64-musl` —— 全静态 arm64：树莓派、arm64 服务器
+- `nanopi-<ver>-linux-x86_64-musl-wasm` —— 全静态 x86_64 Linux（推荐）
+- `nanopi-<ver>-linux-aarch64-musl-wasm` —— 全静态 arm64：树莓派、arm64 服务器
 - `nanopi-<ver>-macos-aarch64` —— Apple Silicon（M1+）
 - `nanopi-<ver>-windows-x86_64.exe` —— Windows 10/11
 
-两个 Linux 产物都另有一份 `-musl-wasm` 版本
-（`nanopi-<ver>-linux-x86_64-musl-wasm`、
-`nanopi-<ver>-linux-aarch64-musl-wasm`），用 `--features wasm` 构建。只有要跑
-`[[extensions]]` WASM 插件时才需要它 —— 它内含 wasmtime 运行时。
-不再发布 GNU/glibc Linux 和 Android 二进制。
+Linux 二进制内含 wasmtime 运行时，可运行 `[[extensions]]` WASM 插件。不带 WASM 的
+Linux 版本、GNU/glibc Linux 和 Android 二进制都不发布；需要更小的无 WASM Linux
+二进制请[从源码编译](#从源码编译)。
 
 macOS 和 Windows 只发标准版；要插件支持请自行编译 `cargo build --release --features wasm`。
 

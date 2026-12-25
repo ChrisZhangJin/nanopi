@@ -39,23 +39,22 @@ Grab a build from [Releases](https://github.com/ChrisZhangJin/nanopi/releases/la
 # Adjust VERSION to the tag you want (e.g. v0.19.3)
 VERSION=v0.19.3
 curl -L -o nanopi \
-  "https://github.com/ChrisZhangJin/nanopi/releases/download/${VERSION}/nanopi-${VERSION}-linux-x86_64-musl"
+  "https://github.com/ChrisZhangJin/nanopi/releases/download/${VERSION}/nanopi-${VERSION}-linux-x86_64-musl-wasm"
 chmod +x nanopi
 ./nanopi --version
 ```
 
 Per release, prebuilt binaries ship for:
-- `nanopi-<ver>-linux-x86_64-musl` — fully static x86_64 Linux (recommended)
-- `nanopi-<ver>-linux-aarch64-musl` — static arm64: Raspberry Pi and
+- `nanopi-<ver>-linux-x86_64-musl-wasm` — fully static x86_64 Linux (recommended)
+- `nanopi-<ver>-linux-aarch64-musl-wasm` — static arm64: Raspberry Pi and
   arm64 servers
 - `nanopi-<ver>-macos-aarch64` — Apple Silicon (M1+)
 - `nanopi-<ver>-windows-x86_64.exe` — Windows 10/11
 
-Both Linux assets also have a `-musl-wasm` twin
-(`nanopi-<ver>-linux-x86_64-musl-wasm`,
-`nanopi-<ver>-linux-aarch64-musl-wasm`) built with `--features wasm`. Take it
-only if you use `[[extensions]]` WASM plugins — it carries the wasmtime
-runtime. GNU/glibc Linux and Android binaries are no longer published.
+The Linux binaries include the wasmtime runtime for `[[extensions]]` WASM
+plugins. Linux builds without WASM, GNU/glibc Linux and Android binaries are not
+published; for a smaller Linux binary without WASM,
+[build from source](#build-from-source).
 
 macOS and Windows are stock-only; for plugin support there, build from source with `cargo build --release --features wasm`.
 

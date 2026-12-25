@@ -46,7 +46,7 @@ jobs:
         # by TEST_LOCK, so no global serial flag is needed.
         run: cargo test --all-targets
 
-  # The release matrix ships `-musl-wasm` variants for Linux, so
+  # The Linux release binaries are all `-musl-wasm` builds, so
   # a compile error that only appears under the feature would otherwise
   # stay invisible until a tag is pushed. Checked, not tested: pulling in
   # wasmtime + cranelift already costs a few minutes, and the feature's

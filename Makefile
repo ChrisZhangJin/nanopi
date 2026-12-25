@@ -1,5 +1,6 @@
 # Local musl + UPX release build.
-# Mirrors the linux-x86_64-musl matrix in .github/workflows/release.yml.
+# `make` is a local build without WASM (not published). The published Linux
+# package is `make wasm`, mirroring linux-x86_64-musl-wasm in release.yml.
 # Produces dist/nanopi-v<version>-linux-x86_64-musl.
 
 VERSION  := $(shell cat VERSION 2>/dev/null || grep '^version' Cargo.toml | head -1 | cut -d'"' -f2)
