@@ -7,7 +7,8 @@ use serde_json::Value;
 
 /// Columns of a [`LineKind::ScoreRow`], tab-separated in the line's text.
 const COLUMNS: [&str; 7] = ["total", "succ", "cost", "speed", "tag", "hlth", "idle"];
-const CELL: usize = 6;
+/// Room for `0.000`, plus a `?` on cost and speed, and a gap.
+const CELLS: [usize; 7] = [6, 6, 7, 7, 6, 6, 5];
 const INDENT: usize = 4;
 
 pub(super) fn is_scored(meta: &Value) -> bool {
@@ -65,6 +66,108 @@ fn listed(items: Vec<String>) -> String {
         n => format!(", +{n} more"),
     };
     format!("{}{more}", items[..items.len().min(3)].join(", "))
+}
+
+/// The task's effective difficulty and the archived points behind it.
+/// Without an assessment only the `recorded` level is shown; nothing is
+/// rated again.
+pub(super) fn difficulty(
+    plan: Option<&crate::agent::brief::DispatchPlan>,
+    recorded: Option<&str>,
+) -> Vec<CardLine> {
+    use LineKind::*;
+    let line = |kind, text| CardLine { kind, text };
+    let Some((plan, a)) = plan.and_then(|p| Some((p, p.assessment.as_ref()?))) else {
+        return vec![match recorded {
+            Some(level) => line(
+                Body,
+                format!("  Task difficulty: {level} (points not recorded)"),
+            ),
+            None => line(Dim, "  Task difficulty: not recorded".into()),
+        }];
+    };
+    let (level, computed) = (plan.difficulty(), a.result.difficulty);
+    let raised = if level > computed {
+        format!(" (raised from {})", computed.as_str())
+    } else {
+        String::new()
+    };
+    let yes = a.yes_points();
+    let yes = if yes.is_empty() {
+        "none".to_string()
+    } else {
+        crate::agent::difficulty::points_label(&yes)
+    };
+    vec![
+        line(
+            Body,
+            format!(
+                "  Task difficulty: {}{raised} · points {} (rubric v{})",
+                level.as_str(),
+                a.result.score,
+                a.rubric
+            ),
+        ),
+        line(Dim, format!("    yes: {}", super::brief_line(&yes))),
+        line(
+            Dim,
+            format!(
+                "    files changed: {} (+{}) · plan steps: {} (+{})",
+                a.given.files_changed,
+                a.result.files_points,
+                plan.steps.len(),
+                a.result.step_points
+            ),
+        ),
+        line(Dim, format!("    reason: {}", super::brief_line(&a.reason))),
+    ]
+}
+
+/// The selected row's archived total and what each weighted component adds.
+pub(super) fn breakdown(meta: &Value, retried: bool) -> Vec<CardLine> {
+    use LineKind::*;
+    let line = |kind, text| CardLine { kind, text };
+    let Some(row) = meta["candidates"]
+        .as_array()
+        .and_then(|rows| rows.iter().find(|r| r["id"] == meta["chosen"]))
+    else {
+        return Vec::new();
+    };
+    let number = |v: Option<f64>| v.map_or_else(|| "—".to_string(), |v| format!("{v:.3}"));
+    let pick = if retried { "First pick" } else { "Selected" };
+    let mut out = vec![line(
+        Body,
+        format!(
+            "  {pick} model score: {} ({}) · component × weight = part",
+            number(row["total"].as_f64()),
+            name(row)
+        ),
+    )];
+    for key in ["success", "cost", "speed", "tag", "health"] {
+        let value = row["components"][key].as_f64();
+        let weight = row["weights"][key].as_f64();
+        let neutral = (key == "cost" && row["cost_known"] == false)
+            || (key == "speed" && row.get("mean_ms").is_some_and(Value::is_null));
+        let note = if neutral {
+            " (not measured; neutral)"
+        } else {
+            ""
+        };
+        out.push(line(
+            Body,
+            format!(
+                "    {key} {} × {} = {}{note}",
+                number(value),
+                number(weight),
+                number(value.zip(weight).map(|(v, w)| v * w))
+            ),
+        ));
+    }
+    out.push(line(
+        Dim,
+        "    total as archived; rounded parts may not add up exactly".into(),
+    ));
+    out
 }
 
 /// Why the archived pick was made, most decisive sentence first.
@@ -271,7 +374,7 @@ pub(super) fn table(meta: &Value, retried: bool) -> Vec<CardLine> {
     out.push(line(ScoreRow, COLUMNS.join("\t")));
     let number = |v: &Value| {
         v.as_f64()
-            .map_or_else(|| "—".to_string(), |v| format!("{v:.2}"))
+            .map_or_else(|| "—".to_string(), |v| format!("{v:.3}"))
     };
     let mut unknown = false;
     for (i, r) in rows.iter().enumerate() {
@@ -340,8 +443,12 @@ pub(super) fn table(meta: &Value, retried: bool) -> Vec<CardLine> {
 /// cannot hold them (the header row is then dropped).
 pub(super) fn draw_row(text: &str, width: usize) -> Vec<String> {
     let cells: Vec<&str> = text.split('\t').collect();
-    if width >= INDENT + CELL * COLUMNS.len() {
-        let row: String = cells.iter().map(|c| format!("{c:>CELL$}")).collect();
+    if width >= INDENT + CELLS.iter().sum::<usize>() {
+        let row: String = cells
+            .iter()
+            .zip(CELLS)
+            .map(|(c, w)| format!("{c:>w$}"))
+            .collect();
         return vec![format!("{}{row}", " ".repeat(INDENT))];
     }
     if cells.first() == Some(&COLUMNS[0]) {

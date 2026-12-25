@@ -1155,7 +1155,7 @@ fn brief_tab_shows_the_assessment() {
     crate::agent::brief::write_plan(path, &plan).unwrap();
     let t = card_text(&brief_lines(path, false));
     for want in [
-        "difficulty: hard (raised from medium) · score 5 (rubric v1)",
+        "Task difficulty: hard (raised from medium) · points 5 (rubric v1)",
         "yes: no_single_check +3, new_tests +1",
         "files changed: 4 (+1) · plan steps: 1 (+0)",
         "reason: red ",
@@ -1181,7 +1181,7 @@ fn brief_tab_shows_the_assessment() {
     .unwrap();
     let old = card_text(&brief_lines(path, false));
     assert!(
-        !old.contains("difficulty:") && !old.contains("reason:"),
+        !old.contains("difficulty: hard") && !old.contains("reason:"),
         "{old}"
     );
 }

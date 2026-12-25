@@ -826,18 +826,6 @@ fn routing_lines(dir: &Path, content: Option<&str>) -> Vec<CardLine> {
         kind: Dim,
         text: text.into(),
     };
-    let any_route = [&policy, &source, &eligible, &reason]
-        .iter()
-        .any(|v| v.is_some())
-        || estimate.is_some()
-        || evidence.is_some();
-    for t in crate::tool::agent::transfer_records(dir) {
-        out.push(body(format!("  Transferred: {}", t.summary())));
-    }
-    if !any_route && model.is_none() && account.is_none() {
-        out.push(dim("  not recorded"));
-        return out;
-    }
     let meta = evidence
         .as_ref()
         .and_then(|(body, cut)| {
@@ -847,6 +835,31 @@ fn routing_lines(dir: &Path, content: Option<&str>) -> Vec<CardLine> {
             serde_json::from_str::<serde_json::Value>(body).ok()
         })
         .filter(|m| m["chosen"].is_string() && m["candidates"].is_array());
+    // The task comes first: its difficulty bounds who could be picked.
+    let level = field("difficulty").or_else(|| {
+        meta.as_ref()?["difficulty"]
+            .as_str()
+            .map(brief_line)
+            .filter(|v| !v.trim().is_empty())
+    });
+    let any_route = [&policy, &source, &eligible, &reason]
+        .iter()
+        .any(|v| v.is_some())
+        || estimate.is_some()
+        || evidence.is_some();
+    // A brief that recorded nothing at all keeps its single "not recorded".
+    let plan = crate::agent::brief::load_plan(dir);
+    let assessed = plan.as_ref().is_some_and(|p| p.assessment.is_some());
+    if assessed || level.is_some() || any_route || model.is_some() || account.is_some() {
+        out.extend(score_view::difficulty(plan.as_ref(), level.as_deref()));
+    }
+    for t in crate::tool::agent::transfer_records(dir) {
+        out.push(body(format!("  Transferred: {}", t.summary())));
+    }
+    if !any_route && model.is_none() && account.is_none() {
+        out.push(dim("  not recorded"));
+        return out;
+    }
     let retried = field("route_attempt")
         .and_then(|n| n.parse::<u32>().ok())
         .is_some_and(|n| n > 1)
@@ -871,6 +884,7 @@ fn routing_lines(dir: &Path, content: Option<&str>) -> Vec<CardLine> {
                 format!("  {text}")
             }));
         }
+        out.extend(score_view::breakdown(meta, retried));
     } else if let Some(decision) = meta.as_ref().and_then(|meta| {
         let eligible = eligible.as_ref().and_then(|n| n.parse().ok());
         routing_decision(meta, policy.as_deref(), eligible)
@@ -1518,41 +1532,6 @@ pub fn brief_lines(dir: &Path, worker_ended: bool) -> Vec<CardLine> {
                 Dim,
                 format!("  progress counts plan steps 1–{}", plan.steps.len()),
             ));
-            if let Some(a) = &plan.assessment {
-                let (level, computed) = (plan.difficulty(), a.result.difficulty);
-                let raised = if level > computed {
-                    format!(" (raised from {})", computed.as_str())
-                } else {
-                    String::new()
-                };
-                out.push(l(
-                    Section,
-                    format!(
-                        "  difficulty: {}{raised} · score {} (rubric v{})",
-                        level.as_str(),
-                        a.result.score,
-                        a.rubric
-                    ),
-                ));
-                let yes = a.yes_points();
-                let yes = if yes.is_empty() {
-                    "none".to_string()
-                } else {
-                    crate::agent::difficulty::points_label(&yes)
-                };
-                out.push(l(Dim, format!("    yes: {}", brief_line(&yes))));
-                out.push(l(
-                    Dim,
-                    format!(
-                        "    files changed: {} (+{}) · plan steps: {} (+{})",
-                        a.given.files_changed,
-                        a.result.files_points,
-                        plan.steps.len(),
-                        a.result.step_points
-                    ),
-                ));
-                out.push(l(Dim, format!("    reason: {}", brief_line(&a.reason))));
-            }
             // The current step: the first one not yet submitted.
             let current = (!worker_ended)
                 .then(|| (0..plan.steps.len()).find(|i| submitted & (1 << i) == 0))

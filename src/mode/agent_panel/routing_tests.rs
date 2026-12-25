@@ -252,7 +252,7 @@ fn normal_scored_pick_leads_with_the_score_and_reads_at_both_widths() {
         "Ordinary pick; no rotation this time (counter 3/20).",
         "Weights: success 30% · cost 10% · speed 10% · tag 25% · health 25%",
         "1 ▶ office/lead [selected] · n=20",
-        "0.50?",
+        "0.500?",
         LONG,
     ] {
         assert!(out.contains(shown), "missing {shown}: {out}");
@@ -262,21 +262,76 @@ fn normal_scored_pick_leads_with_the_score_and_reads_at_both_widths() {
     }
     let wide = draw(&dir, 115);
     assert!(
-        wide.contains(" total  succ  cost speed   tag  hlth  idle"),
+        wide.contains(" total  succ   cost  speed   tag  hlth idle"),
         "{wide}"
     );
     assert!(
-        wide.contains("  0.61  0.86 0.50? 0.50?  0.00  1.00    2d"),
+        wide.contains(" 0.612 0.860 0.500? 0.500? 0.000 1.000   2d"),
         "{wide}"
     );
     let pane = draw(&dir, 51);
     assert!(
-        pane.contains("  0.74  0.86 0.50? 0.50?  0.00  1.00   new"),
+        pane.contains(" 0.742 0.860 0.500? 0.500? 0.000 1.000  new"),
         "{pane}"
     );
     let narrow = draw(&dir, 30);
-    assert!(narrow.contains("total 0.74  succ 0.86"), "{narrow}");
+    assert!(narrow.contains("total 0.742  succ 0.860"), "{narrow}");
     assert!(narrow.contains("idle new"), "{narrow}");
+}
+
+#[test]
+fn difficulty_and_score_breakdown_lead_a_long_brief() {
+    let mut row = scored_row("office/anthropic/claude-haiku-5-5", 1, 0.615);
+    row["components"] = serde_json::json!(
+        {"success": 0.55, "cost": 1.0, "speed": 1.0, "tag": 0.0, "health": 1.0});
+    row["cost_known"] = true.into();
+    row["mean_ms"] = 10.into();
+    let meta = serde_json::json!({"chosen": row["id"].clone(), "difficulty": "hard",
+        "candidates": [row], "rotation": {"outcome": "not_counted"}});
+    let dir = archive("Auto", meta.clone());
+    let brief = dir.path().join("brief.md");
+    let body = std::fs::read_to_string(&brief).unwrap();
+    std::fs::write(&brief, body + &"long task line\n".repeat(100)).unwrap();
+
+    // No plan: the level route.json recorded, without points.
+    let out = text(&dir);
+    assert!(
+        out.contains("Routing\n  Task difficulty: hard (points not recorded)\n  Why:"),
+        "{out}"
+    );
+    for shown in [
+        "Selected model score: 0.615 (haiku-5-5) · component × weight = part",
+        "success 0.550 × 0.300 = 0.165\n",
+        "cost 1.000 × 0.100 = 0.100\n",
+        "speed 1.000 × 0.100 = 0.100\n",
+        "tag 0.000 × 0.250 = 0.000\n",
+        "health 1.000 × 0.250 = 0.250\n",
+    ] {
+        assert!(out.contains(shown), "missing {shown}: {out}");
+    }
+    let at = |s: &str| out.find(s).unwrap();
+    assert!(at("health 1.000 ×") < at("long task line"), "{out}");
+
+    let item = serde_json::json!({"goals": [{"goal": "g", "acceptance": "a"}],
+        "plan": {"assessment": crate::agent::difficulty::test_assessment(&["new_tests"]),
+            "steps": [{"do": "s", "how": "h", "verify": "v"}]}});
+    let plan = crate::agent::brief::plan_from_value(&item, "").unwrap();
+    crate::agent::brief::write_plan(dir.path(), &plan).unwrap();
+    let out = text(&dir);
+    assert!(out.contains("Task difficulty: easy · points 1"), "{out}");
+    assert_eq!(out.matches("difficulty: easy").count(), 1, "{out}");
+    let drawn = draw(&dir, 51);
+    println!("{drawn}");
+    assert!(drawn.contains("Task difficulty"), "{drawn}");
+    assert!(drawn.contains("0.165"), "{drawn}");
+
+    // Missing archived numbers are said to be missing, not filled in.
+    let mut bare = meta;
+    bare["candidates"][0]["weights"] = serde_json::Value::Null;
+    bare["candidates"][0]["total"] = serde_json::Value::Null;
+    let out = text(&archive("Auto", bare));
+    assert!(out.contains("model score: — (haiku-5-5)"), "{out}");
+    assert!(out.contains("success 0.550 × — = —"), "{out}");
 }
 
 #[test]
