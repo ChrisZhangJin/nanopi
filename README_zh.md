@@ -2,71 +2,32 @@
 
 # nanopi
 
-**不装 Node，不装 Python，没有 `node_modules`。**
+轻量的独立终端编码助手，使用 Rust 构建为单文件程序，无需 Node 或 Python 运行时。
 
-一个可以直接 `scp` 到没有任何运行时的机器上跑的编码 Agent CLI ——
-单文件 ~4 MB 静态 Rust 二进制，移植自 [Pi](https://github.com/earendil-works/pi)。
-Alpine 能跑，CentOS 6 能跑，`npm install` 跑不通的地方它也能跑。
-
-[![Release](https://img.shields.io/github/v/release/ChrisZhangJin/nanopi?style=flat-square&color=blue)](https://github.com/ChrisZhangJin/nanopi/releases/latest)
-[![License](https://img.shields.io/badge/license-MIT-blue.svg?style=flat-square)](LICENSE)
-![Binary](https://img.shields.io/badge/binary-~4%20MB-brightgreen?style=flat-square)
-![Static musl](https://img.shields.io/badge/static-musl-informational?style=flat-square)
-![Rust](https://img.shields.io/badge/rust-stable-orange?style=flat-square&logo=rust&logoColor=white)
-[![CI](https://img.shields.io/github/actions/workflow/status/ChrisZhangJin/nanopi/ci.yml?branch=main&style=flat-square&label=CI)](https://github.com/ChrisZhangJin/nanopi/actions/workflows/ci.yml)
-
-[English](README.md) · **简体中文**
-
-<br>
-
-<img src="https://raw.githubusercontent.com/ChrisZhangJin/nanopi/main/img/tui.png" alt="nanopi TUI 截图" width="760">
-
-<p><em>Linux 上的 TUI（macOS / Linux 终端）</em></p>
-
-<img src="https://raw.githubusercontent.com/ChrisZhangJin/nanopi/main/img/tui_win.png" alt="nanopi TUI 截图（Windows）" width="760">
-
-<p><em>Windows 上的 TUI —— 在 Windows 10/11 上跑 <code>nanopi.exe</code> 实拍</em></p>
+[许可证](LICENSE) · [Releases](https://github.com/ChrisZhangJin/nanopi/releases/latest) · [English](README.md) · **简体中文**
 
 </div>
 
----
+## 工作流
 
-## 为什么用 nanopi？
+- 将任务并行分派给多个 agent，或通过 chain 按顺序执行；状态栏和 agent 面板展示进度与报告。
+- 在 Brief 中查看任务难度、候选模型和加权路由依据；标签与 profile 帮助选择适合任务的模型池。
+- 使用 Trace 查看工具调用；watchdog 监测进度，必要时可转交任务。后台 job 的 `on_done` 会在完成时通知 agent。
+- 会话可恢复或 fork，JSONL 记录和项目输入历史让工作跨重启延续。
 
-- 🚫 **零运行时依赖** —— 不装 Node、不装 Python、不用包管理器。
-  下载一个文件，`chmod +x`，直接跑
-- 🖥 **能塞进老机器** —— glibc 2.12+（CentOS 6），或者用纯静态 musl 版跑
-  Alpine 和其他一切环境
-- 🪶 **~4 MB 静态二进制** —— musl + LTO + strip（下载体积 1.6 MB，UPX 压缩后）
-- 🧬 **PI-parity** —— 对齐 [Pi](https://github.com/earendil-works/pi) 的用户界面：JSONL 会话、hooks、skills、`-p`、`/fork`、`/resume`
-- 🔌 **多 provider** —— 任何 OpenAI 兼容端点（DeepSeek、ollama、vLLM …）以及原生 Anthropic；`config.toml` 里的 `provider` / `api_kind` 可以在 base_url 嗅探不够用时显式指定厂商和协议。回复文本开头（前面只有空白字符）出现的 `<think>…</think>` 块——R1 系列模型（R1 本身、各类蒸馏版、QwQ、GLM 等）经由任意 OpenAI 兼容端点提供服务时常见——会被拆出来按思考渲染；出现在正文其他文字之后的 `<think>` 则原样保留为普通文本。`inline_think_tags = true | false` 可覆盖默认值（默认开启）。
-- 🛠 **流式工具调用** —— `read` / `write` / `edit` / `bash`，在 ratatui TUI 里实时渲染
-- 🪝 **Claude Code 协议的 hooks** —— JSON 走 stdin、退出码 2 表示拒绝的 shell 钩子，事件名沿用 PI 的命名（`tool_execution_start` / `tool_execution_end` / `input` / …）
-- 🧠 **Agent Skills** —— 遵循 [官方规范](https://agentskills.io/specification) 的 `SKILL.md` 发现 + `/skill:name` 展开
-- 🎛 **默认编排模式** —— TUI 里主 agent 先侦察代码、小活自己做，真正的活派专属 agent 去做，运行状态实时显示在输入框下方
+![多个 agent 并行工作的状态栏](img/multi-agents.png)
+*并行 agent 的任务、进度和 watchdog 状态。*
 
-## 设计初衷 —— 为什么要做 nanopi
+![Agent 面板中的 Brief 与模型路由评分](img/agent-panel.png)
+*Brief 中的路由决策和候选模型评分。*
 
-Pi 是个好用的编码 agent,但上游选择不支持一些真实用户切实需要的场景:
+![账号面板中的模型统计](img/model_stats.png)
+*账号面板中的调用、成功率和延迟统计。*
 
-| 上游 issue | 用户诉求 | 上游状态 |
-|---|---|---|
-| [pi#8591](https://github.com/earendil-works/pi/issues/8591) | 为 Alpine 提供 musl 静态构建 | not planned |
-| [pi#6546](https://github.com/earendil-works/pi/issues/6546) | 解决老 Linux 上的 glibc 版本不匹配 | not planned |
-| [pi#6075](https://github.com/earendil-works/pi/issues/6075) | 启动太慢 | not planned |
+![不同工作配置的 profile 列表](img/profile.png)
+*Profile 中的编排模型、worker 模型池和偏好。*
 
-三个互不相识的人分别要求 musl 构建、老 glibc 兼容和更轻的启动,上游把这三条
-都关闭为 *not planned*。这对上游是合理的取舍 —— Pi 面向的是现代机器 —— 但老硬件
-这一块就没人管了。**nanopi 正是为这个场景做的 Rust 重写版:**
-
-- **musl 静态构建** —— 零运行时依赖,能在 Alpine 容器里跑
-  (CI 矩阵见 [`release.yml`](https://github.com/ChrisZhangJin/nanopi/blob/main/.github/workflows/release.yml))
-- **glibc 2.12+(CentOS 6)** —— 动态版覆盖老服务器,musl 版覆盖其余环境
-- **~4 MB** —— Rust + LTO + `opt-level = "z"` + `panic = abort` + strip;
-  发布的二进制经 UPX 压缩到 1.6 MB
-- **预编译覆盖** `linux-x86_64`、`linux-x86_64-musl`、`linux-aarch64-musl`、
-  `android-aarch64`、`macos-aarch64`、`windows-x86_64`。每个 Linux 和
-  Android target 另有一份编入插件运行时的 `-wasm` 变体
+更多操作细节见 [agent 文档](docs/agents.md)。本页面描述当前源码；已发布版本的功能请以对应版本为准。
 
 ## 安装
 
@@ -94,8 +55,7 @@ chmod +x nanopi
 
 以上每个 Linux 和 Android 产物都另有一份 `-wasm` 双胞胎（如
 `nanopi-<ver>-linux-x86_64-musl-wasm`），用 `--features wasm` 构建。只有要跑
-`[[extensions]]` WASM 插件时才需要它 —— 它内含 wasmtime 运行时，约 7.2 MiB，
-而标准版约 4 MB。
+`[[extensions]]` WASM 插件时才需要它 —— 它内含 wasmtime 运行时。
 
 macOS 和 Windows 只发标准版；要插件支持请自行编译 `cargo build --release --features wasm`。
 
@@ -864,9 +824,9 @@ nanopi 有两套扩展机制，从 v0.12.0 起两者都能看到全部生命周�
 | shell hooks | ✗ | ✗ | ✓（11 个） | ✓ | ✗ —— 每次都是新进程 | fork + exec |
 | WASM 插件 | ✓ | ✓ | ✓（11 个，选择性加入，只能观察） | ✗ | ✓ —— `Store` 常驻 | 一次函数调用 |
 
-一句话说清楚：**WASM 插件只能观察，shell hooks 能拒绝** —— 为什么 nanopi 保留两套而不像 PI 那样合并成一个 `ExtensionAPI`，见 [`docs/v0.12-events.md`](https://github.com/ChrisZhangJin/nanopi/blob/main/docs/v0.12-events.md) 第 8 节。
+**WASM 插件只能观察，shell hooks 能拒绝**。
 
-Shell hooks 会在工具调用前后触发，沿用 Claude Code 的 hook *协议*（JSON 走 stdin、退出码 2 表示拒绝、`tool_name` / `tool_input` / `hookSpecificOutput` 等字段）—— 但事件*名字*用的是 PI 的命名，不是 Claude Code 的。配置写在 `~/.nanopi/settings.toml`：
+Shell hooks 会在工具调用前后触发，沿用 Claude Code 的 hook *协议*（JSON 走 stdin、退出码 2 表示拒绝、`tool_name` / `tool_input` / `hookSpecificOutput` 等字段）。配置写在 `~/.nanopi/settings.toml`：
 
 ```toml
 [[hooks.tool_execution_start]]
@@ -876,20 +836,9 @@ command = "logger 'nanopi 即将执行 shell'"
 
 TOML key 是 snake_case（`tool_execution_start`，不是 `ToolExecutionStart`）。`matcher` 是正则，具体拿什么去匹配取决于事件：工具名、session id、turn 号，或压缩原因。`input` 是唯一一个没有东西可匹配的事件 —— 用户消息不是工具调用 —— 所以那里的 `matcher` 只能是 `"*"`，写别的会在启动时直接报错并说明原因，而不是加载成功却永远不触发。完整协议见 [`docs/v0.5-research.md`](https://github.com/ChrisZhangJin/nanopi/blob/main/docs/v0.5-research.md) 第 6 节。
 
-### v0.12 改名
-
-nanopi 早期借用了 Claude Code 对四个钩子的命名。v0.12 把它们改成 PI 的命名，没有别名、也没有过渡期 —— 配置里如果还用左边的旧 key，启动时直接报错加载失败，错误信息会指出右边的新 key：
-
-| 旧 key（已停用 —— 硬错误） | 新 key |
-|---|---|
-| `pre_tool_use` | `tool_execution_start` |
-| `post_tool_use` | `tool_execution_end` |
-| `user_prompt_submit` | `input` |
-| `session_end` | `session_shutdown` |
-
 ### 生命周期事件（v0.11.0）
 
-除了上面这几个走 Claude Code 协议的钩子，nanopi 还多四个对齐 Pi `before_agent_start` / `turn_start` / `turn_end` / `message_end` 的生命周期钩子：
+除了上面这几个走 Claude Code 协议的钩子，nanopi 还提供四个生命周期钩子：
 
 | Hook key | 触发时机 | 可阻断？ |
 |---|---|---|
@@ -906,7 +855,7 @@ nanopi 早期借用了 Claude Code 对四个钩子的命名。v0.12 把它们改
 
 Shell hook 能观察、能否决，但没法给模型加一个可调用的新工具。扩展可以。nanopi 的扩展是一个 WebAssembly 组件 —— 用 Rust、Go、C 或任何能编译到 WASM 的语言写 —— 它导出的工具会和 `bash`、`read` 并列出现在模型的工具列表里。
 
-**这是编译期可选项。** 官方发布的二进制不含 WASM 运行时，所以保持在 ~4 MB；`[[extensions]]` 配置会被忽略并在 stderr 警告。要用的话：
+**这是编译期可选项。** 不含 WASM 运行时的构建中，`[[extensions]]` 配置会被忽略并在 stderr 警告。要用的话：
 
 ```bash
 cargo build --release --features wasm
@@ -940,7 +889,7 @@ path = "~/.nanopi/extensions/my-tool.wasm"
 
 | 导出 | 签名 | 用途 |
 |---|---|---|
-| `list-events` | `() -> string` | *可选。* 插件想观察的 PI 事件名称，JSON 数组。 |
+| `list-events` | `() -> string` | *可选。* 插件想观察的 事件名称，JSON 数组。 |
 | `handle-event` | `(event: string, payload-json: string) -> string` | *可选。* 每当某个事件同时满足「这里请求过」和「config 授予过」，就会被调用一次。返回值被忽略 —— 这是纯观察，插件无法通过它否决或改写任何东西。 |
 
 投递需要**两份名单同时点头**：插件的 `list-events` 导出，加上 config 里 `[[extensions]].events` 的授权（完整语法见 `config.toml.example`）。任何一边缺席都不会投递 —— 如果插件请求了但 config 没授权，加载时会报出来，所以「看起来该收到事件却没收到」的插件能知道原因。`handle-event` 拿到的 payload 和 shell hook 在 stdin 上收到的是逐字节相同的 —— 同一份 `HookInput` JSON，同一个构造函数。
@@ -1027,23 +976,6 @@ entry 是**模式**，不是主机名 —— 一个「抓模型给的任意 URL�
 
 宿主侧的插件状态刻意在重载中存活：插件的 host-store 文件（它们在磁盘上，重载不是恢复出厂设置），以及 `plugin_send` 的循环保护和已经花掉的每会话消息预算（否则 `/reload` 就等于退款，插件可以靠重载自己绕开自己的上限）。唯一的例外是插件对系统提示词的贡献：如果插件已从配置中消失，或失去了 `allow_context`，这份贡献会被丢弃 —— 留着它等于在提示词里放一段没有任何活着的东西能为之负责的文本。
 
-## 版本
-
-| 版本 | 状态 | 体积 | 说明 |
-|---|---|---|---|
-| **v0.19.0** | 当前 | 3.7 MB | 有依据的 worker 选模型：dispatch 结果（`supersedes`、停止来源、每日用量）写入 `stats.db` v3，`nanopi stats backfill-outcomes` 与 `/stats outcomes`；评分式 Auto（Thompson 抽样、5% 探索）、High Quality 与 Economy（取代 Fast），每次选择附理由；账号余额与用量限额进入 profile 编辑器、`/usage` 和路由；Claude prompt-cache 断点与 worker 缓存命中率；worker 报告精简、状态行思考滚动、面板对话视图、轮换提示；`/account` 设置面板（Settings / Models / Stats）、账号/模型全局启停与单模型 token 配额；`account add` 不再填模型、改为探测模型列表；选择器隐藏非 chat 模型 |
-| v0.11.0 | 已发布 | ~1.6 MB | WASM 扩展，带门控的 `host-fs-read` / `host-http-get`，以及插件注册的 slash 命令；Pi 生命周期钩子（`before_agent_start`、`turn_start`、`turn_end`、`message_end`）；流式中途转向；可配置的工具执行模式 |
-| v0.10.0 | 已发布 | 1.6 MB | 自定义 system prompt（`--system-prompt`、`SYSTEM.md`）；显式 `api_kind` 优先于 vendor 嗅探；`-p` 模式工具失败可读；发布产物 UPX 压缩 |
-| v0.9.x | 已发布 | ~3.9 MB | 首次运行向导，`/settings` + `/keybindings`，8 个 vendor 分发，重试封装（0.9.2–0.9.3）；v0.9.1 修了 v0.9.0 的 tool-loop bug |
-| v0.9.0 | 已发布 | ~4.0 MB | Skills（PI-parity），`--skill`/`--no-skills`，折叠 TUI 卡片，`UserPromptSubmit` hook |
-| v0.8.x | 已发布 | ~3.9 MB | 完整 ratatui TUI、`/fork`、`--continue`/`--session`、hooks、JSONL 会话 |
-| v0.5.0 | 已发布 | ~3.0 MB | 工具（read/write/edit/bash）、`-p` 模式、JSON 输出、hooks |
-| v0.1.0 | 已发布 | 2.4 MB | 单文件 OpenAI 流式演示（保留为 `nanopi_v0_1` 二进制） |
-
-体积都是发布的 musl 产物。从 v0.10.0 起，这个产物经过 UPX 压缩（`make`），所以 1.6 MB
-无法和上面几行未压缩的数字直接对比 —— 同一次编译在压缩前是 4.4 MB。v0.11.0 那个数字
-是近似值：它测自开发构建，而非已发布的 tag。
-
 ## 本地诊断（`--diagnostics`）
 
 可选的本地性能与卡顿记录，用来排查回合变慢或界面卡死。**默认关闭**：除非显式开启，否则不写任何文件，所有埋点都是空操作。开启后默认级别是 `basic`；`detailed` 需要另外显式选择，只适合短时间的本地排障。
@@ -1062,15 +994,6 @@ nanopi --diagnostics-summary ~/.nanopi/diagnostics         # 输出 JSON 汇总�
 - **分享之前：** `detailed` 运行产生的 `events*.jsonl`、`summary.json` 和 `--diagnostics-summary` 输出在交给别人之前请先检查并脱敏；排障结束后请关闭 `detailed`（或整个诊断功能）。
 
 两个环境变量见 [docs/environment.md](docs/environment.md)。
-
-## 路线图
-
-不列特性清单。nanopi 是 Pi 的 Rust 轻量实现：目标是用一个小体积静态二进制承载
-Pi 的核心能力，而不是把 Pi 做的每件事都对齐。一个特性值不值得进来，看它配不配
-得上它增加的体积。
-
-已知缺口：Linux aarch64 暂未加入 CI 矩阵 —— 需自行构建
-`cargo build --release --target aarch64-unknown-linux-musl`（见上方）。
 
 ## Cargo 国内镜像
 
@@ -1098,7 +1021,6 @@ linker = "musl-gcc"
 
 ## 致谢
 
-- [Pi](https://github.com/earendil-works/pi) —— nanopi 移植自这份 TypeScript agent
 - [Claude Code](https://github.com/anthropics/claude-code) —— hook 协议、`-p` 模式、skills 规范
 - [ratatui](https://github.com/ratatui-org/ratatui) 与 [crossterm](https://github.com/crossterm-rs/crossterm) —— TUI 底层
 

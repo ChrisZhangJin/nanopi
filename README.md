@@ -2,77 +2,32 @@
 
 # nanopi
 
-**No Node. No Python. No `node_modules`.**
+An independent, lightweight terminal coding agent built as a single Rust binary. No Node or Python runtime required.
 
-A coding-agent CLI you can `scp` onto a box that has no runtime —
-a single ~4 MB static Rust binary, ported from [Pi](https://github.com/earendil-works/pi).
-Runs on Alpine, on CentOS 6, and anywhere `npm install` isn't an option.
-
-[![Release](https://img.shields.io/github/v/release/ChrisZhangJin/nanopi?style=flat-square&color=blue)](https://github.com/ChrisZhangJin/nanopi/releases/latest)
-[![License](https://img.shields.io/badge/license-MIT-blue.svg?style=flat-square)](LICENSE)
-![Binary](https://img.shields.io/badge/binary-~4%20MB-brightgreen?style=flat-square)
-![Static musl](https://img.shields.io/badge/static-musl-informational?style=flat-square)
-![Rust](https://img.shields.io/badge/rust-stable-orange?style=flat-square&logo=rust&logoColor=white)
-[![CI](https://img.shields.io/github/actions/workflow/status/ChrisZhangJin/nanopi/ci.yml?branch=main&style=flat-square&label=CI)](https://github.com/ChrisZhangJin/nanopi/actions/workflows/ci.yml)
-
-**English** · [简体中文](README_zh.md)
-
-<br>
-
-<img src="https://raw.githubusercontent.com/ChrisZhangJin/nanopi/main/img/tui.png" alt="nanopi TUI screenshot" width="760">
-
-<p><em>TUI on Linux (macOS / Linux terminal)</em></p>
-
-<img src="https://raw.githubusercontent.com/ChrisZhangJin/nanopi/main/img/tui_win.png" alt="nanopi TUI screenshot (Windows)" width="760">
-
-<p><em>TUI on Windows — captured from <code>nanopi.exe</code> on Windows 10/11</em></p>
+[License](LICENSE) · [Releases](https://github.com/ChrisZhangJin/nanopi/releases/latest) · **English** · [简体中文](README_zh.md)
 
 </div>
 
----
+## Workflows
 
-## Why nanopi?
+- Delegate work to agents in parallel or run a chain of steps; follow progress and reports in the status strip and agent panel.
+- Inspect task difficulty, model candidates and weighted routing in the Brief. Tags and profiles help select an appropriate worker pool.
+- Inspect tool calls in Trace; the watchdog monitors progress and tasks can be transferred. Background jobs can notify the agent on completion with `on_done`.
+- Resume or fork sessions; JSONL records and workspace prompt history keep work available across restarts.
 
-- 🚫 **Zero runtime dependencies** — no Node, no Python, no package manager.
-  Download one file, `chmod +x`, run.
-- 🖥 **Runs on ancient boxes** — glibc 2.12+ (CentOS 6), or the fully static
-  musl build on Alpine and anything else
-- 🪶 **~4 MB static binary** — musl + LTO + strip (the download is 1.6 MB,
-  UPX-packed)
-- 🧬 **PI-parity** — mirrors [Pi](https://github.com/earendil-works/pi)'s surface: JSONL sessions, hooks, skills, `-p`, `/fork`, `/resume`
-- 🔌 **Multi-provider** — any OpenAI-compatible endpoint (DeepSeek, ollama, vLLM, …) plus native Anthropic; `provider` / `api_kind` in `config.toml` pick the vendor and wire protocol explicitly when the base_url sniff isn't enough. A **leading** `<think>…</think>` block in the reply text (R1-lineage models — R1, its distills, QwQ, GLM, etc. — served through any OpenAI-compatible endpoint) is split out and rendered as thinking; a `<think>` appearing after other text is left literal. `inline_think_tags = true | false` overrides the default (on).
-- 🛠 **Streaming tool calls** — `read` / `write` / `edit` / `bash`, rendered live in a ratatui TUI
-- 🪝 **Claude Code-protocol hooks** — JSON-on-stdin, exit-2-to-block shell hooks, using PI's event names (`tool_execution_start` / `tool_execution_end` / `input` / …)
-- 🧠 **Agent Skills** — [spec-compliant](https://agentskills.io/specification) `SKILL.md` discovery + `/skill:name` expansion
-- 🎛 **Orchestrator by default** — in the TUI the main agent scouts the code, handles quick lookups itself, and delegates real work to dedicated agents shown live under the input box
+![Status strip showing agents working in parallel](img/multi-agents.png)
+*Parallel agent tasks, progress and watchdog status.*
 
-## Background — why nanopi exists
+![Agent panel showing the Brief and model routing scores](img/agent-panel.png)
+*Routing decisions and candidate scores in the Brief.*
 
-Pi is a great coding agent, but its upstream chose not to support
-certain environments that real users need:
+![Account panel showing per-model statistics](img/model_stats.png)
+*Calls, success rates and latency in the account panel.*
 
-| Upstream issue | User request | Upstream status |
-|---|---|---|
-| [pi#8591](https://github.com/earendil-works/pi/issues/8591) | musl-linked builds for Alpine | not planned |
-| [pi#6546](https://github.com/earendil-works/pi/issues/6546) | Avoid glibc version mismatch on older Linux | not planned |
-| [pi#6075](https://github.com/earendil-works/pi/issues/6075) | Startup time is too slow | not planned |
+![Profiles with orchestrator and worker models](img/profile.png)
+*Profiles with orchestrator models, worker pools and preferences.*
 
-Three separate people asked for musl builds, old-glibc compatibility and
-a lighter startup; upstream closed all three as *not planned*. That is a
-reasonable call for them — Pi targets modern machines — but it leaves the
-old-hardware case unserved. **nanopi is a Rust rewrite for exactly that
-case:**
-
-- **Static musl build** — zero runtime deps, runs in Alpine containers
-  (see [`release.yml`](https://github.com/ChrisZhangJin/nanopi/blob/main/.github/workflows/release.yml) for the CI matrix)
-- **glibc 2.12+ (CentOS 6)** — the dynamic build covers old servers;
-  the musl build covers everything else
-- **~4 MB** — Rust + LTO + `opt-level = "z"` + `panic = abort` + strip;
-  the published binary is UPX-packed down to 1.6 MB
-- **Prebuilt for** `linux-x86_64`, `linux-x86_64-musl`,
-  `linux-aarch64-musl`, `android-aarch64`, `macos-aarch64` and
-  `windows-x86_64`. Each Linux and Android target also ships a `-wasm`
-  variant with the plugin runtime compiled in.
+See the [agent documentation](docs/agents.md) for details. This page describes the current source tree; capabilities in a release depend on that release.
 
 ## Install
 
@@ -103,7 +58,7 @@ Per release, prebuilt binaries ship for:
 Every Linux and Android asset above also has a `-wasm` twin (e.g.
 `nanopi-<ver>-linux-x86_64-musl-wasm`) built with `--features wasm`. Take it
 only if you use `[[extensions]]` WASM plugins — it carries the wasmtime
-runtime and is ~7.2 MiB against the stock build's ~4 MB.
+runtime.
 
 macOS and Windows are stock-only; for plugin support there, build from source with `cargo build --release --features wasm`.
 
@@ -1402,9 +1357,9 @@ nanopi has two extension systems, and as of v0.12.0 they can both see every life
 | shell hooks | ✗ | ✗ | ✓ (11) | ✓ | ✗ — fresh process | fork + exec |
 | WASM plugins | ✓ | ✓ | ✓ (11, opt-in, observe-only) | ✗ | ✓ — `Store` persists | one function call |
 
-In one sentence: **WASM plugins observe, shell hooks can refuse** — see [`docs/v0.12-events.md`](https://github.com/ChrisZhangJin/nanopi/blob/main/docs/v0.12-events.md) §8 for why nanopi keeps both instead of merging into one system like PI's `ExtensionAPI`.
+**WASM plugins observe; shell hooks can refuse.**
 
-Shell hooks fire around tool calls, using Claude Code's hook *protocol* (JSON on stdin, exit code 2 to block, `tool_name` / `tool_input` / `hookSpecificOutput` fields) — but PI's *event names*, not Claude Code's. Configure in `~/.nanopi/settings.toml`:
+Shell hooks fire around tool calls, using Claude Code's hook *protocol* (JSON on stdin, exit code 2 to block, `tool_name` / `tool_input` / `hookSpecificOutput` fields). Configure in `~/.nanopi/settings.toml`:
 
 ```toml
 [[hooks.tool_execution_start]]
@@ -1414,20 +1369,9 @@ command = "logger 'nanopi about to shell out'"
 
 Keys are `snake_case` (`tool_execution_start`, not `ToolExecutionStart`). `matcher` is a regex, and what it is tested against depends on the event: the tool name, the session id, the turn number, or the compaction reason. `input` is the one event with nothing to match against — a user message is not a tool call — so `matcher` there must be `"*"`, and any other value is a startup error rather than a hook that silently never fires. Full protocol in [`docs/v0.5-research.md`](https://github.com/ChrisZhangJin/nanopi/blob/main/docs/v0.5-research.md) §6.
 
-### Renamed in v0.12
-
-nanopi used to borrow Claude Code's names for four hooks. v0.12 renames them to PI's names, with no alias and no deprecation period — a config using an old key on the left fails to load at startup, and the error names the replacement on the right:
-
-| Old key (retired — hard error) | New key |
-|---|---|
-| `pre_tool_use` | `tool_execution_start` |
-| `post_tool_use` | `tool_execution_end` |
-| `user_prompt_submit` | `input` |
-| `session_end` | `session_shutdown` |
-
 ### Lifecycle events (v0.11.0)
 
-In addition to the Claude Code-protocol trio above, nanopi exposes four lifecycle hooks that mirror Pi's `before_agent_start` / `turn_start` / `turn_end` / `message_end`:
+In addition to the Claude Code-protocol trio above, nanopi exposes four lifecycle hooks:
 
 | Hook key | Fires | Blockable? |
 |---|---|---|
@@ -1475,7 +1419,7 @@ Design: [`docs/design/watch-sidecar.md`](docs/design/watch-sidecar.md).
 
 Shell hooks can observe and veto, but they can't add a tool the model is allowed to call. Extensions can. A nanopi extension is a WebAssembly component — written in Rust, Go, C, or anything else that compiles to WASM — whose exported tools show up in the model's tool list next to `bash` and `read`.
 
-**This is opt-in at build time.** The stock release binary has no WASM runtime, so it stays ~4 MB; `[[extensions]]` entries are ignored with a warning. To use them:
+**This is opt-in at build time.** Builds without the WASM runtime ignore `[[extensions]]` entries with a warning. To use them:
 
 ```bash
 cargo build --release --features wasm
@@ -1509,7 +1453,7 @@ The two command exports live in a second WIT world, `extension-commands`, which 
 
 | Export | Signature | Purpose |
 |---|---|---|
-| `list-events` | `() -> string` | *Optional.* JSON array of PI event names the plugin wants to observe. |
+| `list-events` | `() -> string` | *Optional.* JSON array of event names the plugin wants to observe. |
 | `handle-event` | `(event: string, payload-json: string) -> string` | *Optional.* Called for every event both requested here AND granted by config. Return value is ignored — this is observe-only, a plugin cannot veto or transform through it. |
 
 Delivery needs **both lists to agree**: the plugin's `list-events` and the config's `[[extensions]].events` (`config.toml.example` documents the full grant syntax). Either alone grants nothing — an unsatisfied request (exported but not granted) is reported at load, so a plugin that looks like it should be receiving events but isn't says why. The payload handed to `handle-event` is byte-identical to what a shell hook receives on stdin for the same event — same `HookInput` JSON, same builder.
@@ -1621,41 +1565,6 @@ A tool call already in flight when a reload lands is **refused, not executed and
 
 Host-side plugin state survives a reload, deliberately: the plugin's host-store files (they are on disk, and a reload is not a factory reset), and the `plugin_send` loop guard and spent per-session message budget (otherwise `/reload` would be a budget refund, and a plugin could reload itself out of its own limit). The one exception is a plugin's system-prompt contribution, which is dropped if the plugin is gone from the config or has lost `allow_context` — keeping it would put text in the prompt that nothing live can account for.
 
-## Versions
-
-| Version | Status | Size | Notes |
-|---|---|---|---|
-| **v0.19.0** | current | 3.7 MB | Measured worker routing: dispatch outcomes (`supersedes`, stop source, daily usage) in `stats.db` v3, `nanopi stats backfill-outcomes` and `/stats outcomes`; scored Auto (Thompson sampling, 5% exploration), High Quality and Economy (replaces Fast) with a reason per pick; account balances and usage limits in the profile editor, `/usage` and routing; Claude prompt-cache breakpoints and worker cache hit rates; slim worker reports, status-strip thinking ticker, panel dialog view, rotating tips; `/account` settings panel (Settings / Models / Stats), global account/model switches and per-model token quotas; `account add` probes the model list instead of asking for a model; non-chat models hidden from pickers |
-| v0.18.6 | released | 3.5 MB | /goal preflight alignment interview (confirmed agreement; `NANOPI_GOAL_CRITERIA` for headless runs); unattended `/goal` and `/loop` never open `ask_user`; bash tool 120 s default timeout with `timeout_secs` (1..=3600) and process-group kill; provider failure diagnostics and `(recorded failure: …)` health text; watchdog per-agent events, repeated-failure warnings and independent-model LLM check; status strip and slash-palette paste fixes; generic vision detection; latency stats in milliseconds; new `docs/environment.md` |
-| v0.18.5 | released | 3.5 MB | Background review pipeline (hidden read-only reviewer, `review_queue`, ratings.db v4) replaces `review_agent`; `[feedback] enabled` / `/feedback on\|off` switch; background parallel/chain dispatch in the TUI; transient provider errors retried and failed workers auto-continue; images kept for routed Claude models |
-| v0.18.4 | released | 3.2 MB | Ratings evaluated per model (`/feedback models` summary, `/feedback recent` shows the model); agents strip phase labels (`▶ <command> · Ns`, `thinking · after …`, `replying`), wrapped long commands and last 3 completed tool calls |
-| v0.18.3 | released | 3.2 MB | `review_agent` checklist reviews (ratings.db v2); SystemOne decision integration with circuit breaker and fallback ladder; local decision history (ratings.db v3); standalone `tools/systemone-sync`; agent strip with redacted real commands and honest busy bar |
-| v0.18.2 | released | 2.6 MB | Auto worker routing through an optional Jev/Laya-compatible SystemOne decision service, or random assignment without one; legacy routing settings removed; interactive backup import with per-section skip/merge/overwrite, sessions and rollback snapshots |
-| v0.18.1 | released | 2.7 MB | Orchestrator routing details, per-worker cache and phase timings; safe worker continuation, pause and resume; Fast-mode integration checks after all worker activity settles; encrypted backup import/export for profiles, accounts, skills, MCP and memory; per-endpoint main-model cache metrics; GLM-5.4 defaults |
-| v0.18.0 | released | — | Provider accounts (`accounts.toml`; key file, env or macOS Keychain) with automatic profile migration and `nanopi migrate`; per-account model discovery (`/account`, `/model refresh`); profile-owned cross-account worker routing (High Quality/Fast/Auto); budgets, per-account concurrency, failover and `/usage`; worktree merge queue with verify and `/agents merge\|resolve`; session retention and `/sessions` |
-| v0.17.3 | released | 2.2 MB | Bare `nanopi` resumes the last session; slimmer footer (no zero token counts, 12-column context bar, effective effort only) and compact bar; agent elapsed time beside name/id; `/agents list` grouped active/finished with short figure bios |
-| v0.17.2 | released | 2.3 MB | Named agents (random historical figures, never repeated); agents say why they stopped and `/agents continue` picks them up; higher sub-agent limits; Dream with a live panel and a structured summary; `/image <path>` and auto-detected inline images with the logo at startup; input history position and line-wise arrows; build tag in `--version` |
-| v0.17.1 | released | 2.2 MB | Live compaction progress with input queued until it finishes; collapsed agent reports (Ctrl+G shows all); per-agent progress bar; CJK-aware scrollback wrapping; Dream times in local time |
-| v0.17.0 | released | — | `/effort`; persistent experience library and nightly Dream; read-only agent panel and shared status checks |
-| v0.16.1 | released | 2.0 MB | `/goal` (work until a verified condition), `/loop` (fixed or self-paced), background mode (`/background`, `--foreground`); config profiles; per-command sudo gate; hybrid orchestrator; cut-off replies reported; shared input history |
-| v0.15.0 | released | — | MCP servers (stdio + Streamable HTTP, `/mcp`); interactive `/agents` picker; orderly SIGTERM/SIGHUP exit |
-| v0.14.0 | released | 1.8 MB | Orchestrator as the default main agent; user-editable `models.json`; context usage bar |
-| v0.13.0 | released | — | Orchestrator mode; background agent dispatch; agents strip (Ctrl+G) |
-| v0.12.x | released | — | One hook-event vocabulary, plugin capabilities, hot-reloadable extensions (`docs/releases/v0.12.0.md`); explicit DNS, `sh`/ripgrep fallbacks (0.12.1) |
-| v0.11.0 | closed | ~1.6 MB | WASM extensions with gated `host-fs-read` / `host-http-get` and plugin-registered slash commands; Pi lifecycle hooks (`before_agent_start`, `turn_start`, `turn_end`, `message_end`); mid-stream steering; configurable tool exec mode |
-| v0.10.0 | released | 1.6 MB | Custom system prompt (`--system-prompt`, `SYSTEM.md`); explicit `api_kind` beats the vendor sniff; readable tool failures in `-p`; UPX-packed release |
-| v0.9.x | released | ~3.9 MB | First-run wizard, `/settings` + `/keybindings`, 8-vendor dispatch, retry envelope (0.9.2–0.9.3); v0.9.1 fixed the v0.9.0 tool loop |
-| v0.9.0 | released | ~4.0 MB | Skills (PI-parity), `--skill`/`--no-skills`, folded TUI card, `UserPromptSubmit` hook |
-| v0.8.x | released | ~3.9 MB | Full ratatui TUI, `/fork`, `--continue`/`--session`, hooks, JSONL sessions |
-| v0.5.0 | released | ~3.0 MB | Tools (read/write/edit/bash), `-p` mode, JSON output, hooks |
-| v0.1.0 | released | 2.4 MB | Single-file OpenAI streaming demo (kept as `nanopi_v0_1` binary) |
-
-Sizes are the published musl artifact. From v0.10.0 that artifact is
-UPX-packed (`make`), so 1.6 MB is not comparable to the unpacked figures
-above it — the same build is 4.4 MB before packing. The v0.11.0 figure is
-approximate: it is measured from a development build, not a published tag.
-`—` marks sizes not recorded here.
-
 ## Local diagnostics (`--diagnostics`)
 
 Optional, local-only performance and stall records for chasing slow turns or
@@ -1708,15 +1617,6 @@ nanopi --diagnostics-summary ~/.nanopi/diagnostics         # JSON summary, no mo
 
 See [docs/environment.md](docs/environment.md) for the two environment variables.
 
-## Roadmap
-
-No feature checklist. nanopi is the lightweight Rust take on Pi: the aim is to
-carry Pi's core surface in one small static binary, not to match everything Pi
-does. A feature gets in when it earns the weight it adds.
-
-Known gap: Linux aarch64 is not in the CI matrix yet — build it yourself with
-`cargo build --release --target aarch64-unknown-linux-musl` (see above).
-
 ## Cargo mirror (China)
 
 Add to `~/.cargo/config.toml` for faster crate downloads:
@@ -1743,7 +1643,6 @@ See [`docs/v0.5-research.md`](https://github.com/ChrisZhangJin/nanopi/blob/main/
 
 ## Credits
 
-- [Pi](https://github.com/earendil-works/pi) — the upstream TypeScript agent nanopi ports.
 - [Claude Code](https://github.com/anthropics/claude-code) — hook protocol, `-p` mode, skills spec.
 - [ratatui](https://github.com/ratatui-org/ratatui) & [crossterm](https://github.com/crossterm-rs/crossterm) — the TUI foundation.
 
