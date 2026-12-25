@@ -173,7 +173,67 @@ pub(super) fn group_notice(msg: &str) -> Option<&str> {
         .then(|| &head[..=header.len()])
 }
 
-pub(super) fn report_preview(msg: &str, width: usize, key: &str) -> String {
+/// Each agent report of a prompt that batches several (blank-line joined).
+fn split_reports(msg: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut start = 0;
+    for (at, _) in msg.match_indices("\n\n[agent ") {
+        if msg[at + 2..]
+            .lines()
+            .next()
+            .and_then(report_header)
+            .is_some()
+        {
+            parts.push(&msg[start..at]);
+            start = at + 2;
+        }
+    }
+    parts.push(&msg[start..]);
+    parts
+}
+
+/// ` · time` after a report title: when the report `ended`, else when it
+/// was `sent_at`; never the current time. Shortened to the clock time,
+/// then left out, when the title row has no room.
+fn report_time(report: &str, sent_at: Option<&str>, title: &str, width: usize) -> Option<String> {
+    let stamp = report
+        .split_once("] ")
+        .filter(|_| report.lines().next().and_then(report_header).is_some())
+        .and_then(|(_, body)| crate::agent::brief::front_matter_get(body, "ended"))
+        .and_then(|t| turn_stamp(&t, &chrono::Local))
+        .or_else(|| turn_stamp(sent_at?, &chrono::Local))?;
+    let cols = |s: &str| Span::raw(s).width();
+    // The card indents every row by two columns.
+    let room = width.saturating_sub(2 + cols(title));
+    let clock = stamp.rsplit(' ').next()?;
+    [stamp.as_str(), clock]
+        .iter()
+        .map(|t| format!(" · {t}"))
+        .find(|t| cols(t) <= room)
+}
+
+/// The rows of a collapsed report card as `(text, muted time)`.
+pub(super) fn report_preview(
+    msg: &str,
+    sent_at: Option<&str>,
+    width: usize,
+    key: &str,
+) -> Vec<(String, Option<String>)> {
+    let mut rows = Vec::new();
+    for report in split_reports(msg) {
+        report_rows(report, sent_at, width, &mut rows);
+    }
+    rows.push((format!("… {key} shows the full report"), None));
+    rows
+}
+
+/// The title and summary rows of one report.
+fn report_rows(
+    msg: &str,
+    sent_at: Option<&str>,
+    width: usize,
+    rows: &mut Vec<(String, Option<String>)>,
+) {
     let headline = msg.lines().next().unwrap_or_default();
     let headline = if let Some((id, state)) = report_header(headline) {
         // How it ended, from the report (a limit and its config key, a
@@ -202,7 +262,8 @@ pub(super) fn report_preview(msg: &str, width: usize, key: &str) -> String {
         .split_once("\n## Summary\n")
         .map(|(_, rest)| rest)
         .unwrap_or_else(|| msg.split_once("] ").map_or(msg, |(_, rest)| rest));
-    let mut rows = vec![headline];
+    let time = report_time(msg, sent_at, &headline, width);
+    rows.push((headline, time));
     for line in summary
         .lines()
         .map(str::trim)
@@ -213,13 +274,11 @@ pub(super) fn report_preview(msg: &str, width: usize, key: &str) -> String {
         let clean = agents_strip::sanitize(line);
         let short = agents_strip::truncate_to_width(&clean, width.min(100).saturating_sub(5));
         if short.len() < clean.len() {
-            rows.push(format!("{short}…"));
+            rows.push((format!("{short}…"), None));
         } else if !short.is_empty() {
-            rows.push(short);
+            rows.push((short, None));
         }
     }
-    rows.push(format!("… {key} shows the full report"));
-    rows.join("\n")
 }
 
 /// Recover a capped report only from the registered agent directory, and
@@ -276,14 +335,19 @@ pub(super) fn cache_report(app: &mut App, report: &str) {
     app.collapsed_reports.push_back(report.to_owned());
 }
 
-pub(super) fn collapsed_report_preview(term: &Term, app: &mut App, report: &str) -> String {
+pub(super) fn collapsed_report_preview(
+    term: &Term,
+    app: &mut App,
+    report: &str,
+    sent_at: Option<&str>,
+) -> Vec<(String, Option<String>)> {
     let width = term.size().map(|size| size.width).unwrap_or(80) as usize;
     let key = app
         .bindings
         .get(crate::keys::ActionId::ToggleAgentsStrip)
         .map_or_else(|| "Ctrl+G".to_owned(), |key| key.to_string());
     cache_report(app, report);
-    report_preview(report, width, &key)
+    report_preview(report, sent_at, width, &key)
 }
 
 /// Whether a stored user turn was written by software. Entries without an
@@ -304,7 +368,8 @@ fn replayed_auto(content: &str, origin: Option<&str>) -> bool {
 }
 
 /// Echo a prompt; `sent_at` is its original send time. `auto` marks text
-/// the user did not type; agent reports carry no header.
+/// the user did not type; agent reports carry no header, only the time on
+/// each report's title.
 pub(super) fn render_prompt_echo(
     term: &mut Term,
     app: &mut App,
@@ -316,11 +381,32 @@ pub(super) fn render_prompt_echo(
     if !auto {
         render_user_echo(term, msg, true, sent_at)
     } else if is_agent_report(msg) {
-        let preview = collapsed_report_preview(term, app, msg);
-        render_user_echo(term, &preview, false, None)
+        let preview = collapsed_report_preview(term, app, msg, sent_at);
+        let width = usize::from(term.size()?.width);
+        for (line, bg) in report_card_rows(&preview, width) {
+            insert_line_bg(term, line, bg)?;
+        }
+        Ok(())
     } else {
         render_notice_echo(term, msg, sent_at)
     }
+}
+
+/// The unlabelled user card, with each report time in the muted color.
+fn report_card_rows(
+    preview: &[(String, Option<String>)],
+    width: usize,
+) -> Vec<(Line<'static>, Option<Style>)> {
+    let text: Vec<&str> = preview.iter().map(|(text, _)| text.as_str()).collect();
+    let mut rows = user_echo_rows(&text.join("\n"), false, None, width);
+    // The body starts after the blank row and the (empty) header row.
+    for ((line, bg), (_, time)) in rows.iter_mut().skip(2).zip(preview) {
+        if let Some(time) = time {
+            let style = bg.unwrap_or_default().fg(Color::Indexed(103));
+            line.spans.push(Span::styled(time.clone(), style));
+        }
+    }
+    rows
 }
 
 /// Insert a card for text the user did not type.

@@ -534,19 +534,79 @@ fn agent_reports_are_collapsed_and_other_messages_are_not() {
     for i in 0..30 {
         report.push_str(&format!("- point {i}\n"));
     }
-    let p = report_preview(&report, 80, "Ctrl+G");
+    let p = preview_text(&report, None, 80);
     assert_eq!(p.lines().next(), Some("✓ [agent a6 done]"));
     assert!(p.lines().count() <= 5, "{p}");
     assert!(p.contains("point 0") && !p.contains("point 29"), "{p}");
     assert!(p.contains("Ctrl+G shows the full report"), "{p}");
     assert!(!is_agent_report("[agent a1 is still working]"));
     let limited = "[agent a1 finished: limit_reached] ---\nid: a1\nstate: limit_reached\nturns: 50\nlimit: max_turns\n---\n\n# Report\n\n## Summary\n\nscanned 3 of 9 days\n";
-    let p = report_preview(limited, 120, "Ctrl+G");
+    let p = preview_text(limited, None, 120);
     assert_eq!(
         p.lines().next(),
         Some("⏱ [agent a1 stopped: hit the turn limit · /agents continue a1 · or raise [agent] max_turns]"),
         "{p}"
     );
+}
+
+fn preview_text(msg: &str, sent_at: Option<&str>, width: usize) -> String {
+    report_preview(msg, sent_at, width, "Ctrl+G")
+        .into_iter()
+        .map(|(text, time)| text + &time.unwrap_or_default())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+#[test]
+fn report_titles_carry_their_own_completion_time() {
+    let ended = ["2026-01-02T03:04:05+08:00", "2026-01-02T05:06:07+08:00"];
+    let stamp = |t: &str| turn_stamp(t, &chrono::Local).unwrap();
+    let report = |id: &str, ended: &str| {
+        format!("[agent {id} finished: done] ---\nid: {id}\nended: {ended}\n---\n\n## Summary\n\nwork of {id}\n")
+    };
+    let batch = format!("{}\n\n{}", report("a1", ended[0]), report("a2", ended[1]));
+    let sent = "2026-03-04T10:11:12Z";
+    let lines = |msg: &str, sent: Option<&str>, width| {
+        preview_text(msg, sent, width)
+            .lines()
+            .map(str::to_owned)
+            .collect::<Vec<_>>()
+    };
+    // Delivered late: each title keeps its own end time.
+    assert_eq!(
+        lines(&batch, Some(sent), 80),
+        [
+            format!("✓ [agent a1 done] · {}", stamp(ended[0])),
+            "work of a1".into(),
+            format!("✓ [agent a2 done] · {}", stamp(ended[1])),
+            "work of a2".into(),
+            "… Ctrl+G shows the full report".into(),
+        ]
+    );
+    // No end time: the send time; neither: none.
+    let bare = "[agent a1 finished: failed] boom";
+    assert!(lines(bare, Some(sent), 80)[0].ends_with(&format!(" · {}", stamp(sent))));
+    assert!(!lines(bare, None, 80)[0].contains(" · "));
+    // Narrow: the clock time only, then nothing.
+    let one = report("a1", ended[0]);
+    assert_eq!(
+        lines(&one, None, 35)[0],
+        format!("✓ [agent a1 done] · {}", &stamp(ended[0])[11..])
+    );
+    assert_eq!(lines(&one, None, 25)[0], "✓ [agent a1 done]");
+
+    let mut app = mkapp();
+    let rows = held_rows(|term| {
+        render_prompt_echo(term, &mut app, &batch, Some(sent), true).unwrap();
+    });
+    for t in ended {
+        let want = format!(" · {}", stamp(t));
+        assert_eq!(
+            rows.iter().filter(|r| r.ends_with(&want)).count(),
+            1,
+            "{rows:#?}"
+        );
+    }
 }
 
 #[test]
