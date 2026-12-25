@@ -36,8 +36,8 @@ See the [agent documentation](docs/agents.md) for details. This page describes t
 Grab a build from [Releases](https://github.com/ChrisZhangJin/nanopi/releases/latest):
 
 ```bash
-# Adjust VERSION to the tag you want (e.g. v0.9.1)
-VERSION=v0.9.1
+# Adjust VERSION to the tag you want (e.g. v0.19.3)
+VERSION=v0.19.3
 curl -L -o nanopi \
   "https://github.com/ChrisZhangJin/nanopi/releases/download/${VERSION}/nanopi-${VERSION}-linux-x86_64-musl"
 chmod +x nanopi
@@ -45,20 +45,17 @@ chmod +x nanopi
 ```
 
 Per release, prebuilt binaries ship for:
-- `nanopi-<ver>-linux-x86_64-musl` — fully static Linux, works on anything (recommended)
-- `nanopi-<ver>-linux-x86_64` — dynamic glibc Linux, slightly smaller
+- `nanopi-<ver>-linux-x86_64-musl` — fully static x86_64 Linux (recommended)
 - `nanopi-<ver>-linux-aarch64-musl` — static arm64: Raspberry Pi and
   arm64 servers
-- `nanopi-<ver>-android-aarch64` — Android (Termux or `adb shell`).
-  Prefer this over the musl build on a phone: it links bionic, so DNS
-  resolves through the system resolver with no extra setup
 - `nanopi-<ver>-macos-aarch64` — Apple Silicon (M1+)
 - `nanopi-<ver>-windows-x86_64.exe` — Windows 10/11
 
-Every Linux and Android asset above also has a `-wasm` twin (e.g.
-`nanopi-<ver>-linux-x86_64-musl-wasm`) built with `--features wasm`. Take it
+Both Linux assets also have a `-musl-wasm` twin
+(`nanopi-<ver>-linux-x86_64-musl-wasm`,
+`nanopi-<ver>-linux-aarch64-musl-wasm`) built with `--features wasm`. Take it
 only if you use `[[extensions]]` WASM plugins — it carries the wasmtime
-runtime.
+runtime. GNU/glibc Linux and Android binaries are no longer published.
 
 macOS and Windows are stock-only; for plugin support there, build from source with `cargo build --release --features wasm`.
 
@@ -69,16 +66,11 @@ nanopi resolves names with the bundled hickory resolver, which reads
 done by netd — so a **static musl** build on a phone fails every request
 with `error reading DNS system conf for hickory-dns: io error: os error 2`.
 
-The `android-aarch64` asset handles this for you: on Android nanopi
-switches off hickory and resolves through libc `getaddrinfo`, which on a
-bionic-linked binary reaches netd. (Linking bionic is not sufficient on
-its own — reqwest picks the resolver from a compile-time feature flag,
-so the switch has to be made at runtime. See `src/net.rs`.) The static
-musl build cannot do this: musl's own resolver reads the same missing
-file and then defaults to `127.0.0.1:53`.
-
-So on a phone, prefer `android-aarch64`. If you are on the musl build
-instead, give it nameservers explicitly:
+No Android binary is published. A source build for `aarch64-linux-android`
+(it needs the Android NDK) switches off hickory and resolves through libc
+`getaddrinfo`, which reaches netd (see `src/net.rs`). The static musl build
+cannot do this: musl's own resolver reads the same missing file and then
+defaults to `127.0.0.1:53`. So give it nameservers explicitly:
 
 ```bash
 export NANOPI_DNS=223.5.5.5,119.29.29.29     # or any IP[:port] list

@@ -36,8 +36,8 @@
 从 [Releases](https://github.com/ChrisZhangJin/nanopi/releases/latest) 下载：
 
 ```bash
-# 替换 VERSION 为你想要的 tag（如 v0.9.1）
-VERSION=v0.9.1
+# 替换 VERSION 为你想要的 tag（如 v0.19.3）
+VERSION=v0.19.3
 curl -L -o nanopi \
   "https://github.com/ChrisZhangJin/nanopi/releases/download/${VERSION}/nanopi-${VERSION}-linux-x86_64-musl"
 chmod +x nanopi
@@ -45,17 +45,16 @@ chmod +x nanopi
 ```
 
 每个 release 提供预编译二进制：
-- `nanopi-<ver>-linux-x86_64-musl` —— 全静态 Linux，跑在任何地方（推荐）
-- `nanopi-<ver>-linux-x86_64` —— 动态 glibc Linux，体积稍小
+- `nanopi-<ver>-linux-x86_64-musl` —— 全静态 x86_64 Linux（推荐）
 - `nanopi-<ver>-linux-aarch64-musl` —— 全静态 arm64：树莓派、arm64 服务器
-- `nanopi-<ver>-android-aarch64` —— Android（Termux 或 `adb shell`）。
-  手机上优先用这个而不是 musl 版：它链接 bionic，DNS 走系统解析器，无需额外配置
 - `nanopi-<ver>-macos-aarch64` —— Apple Silicon（M1+）
 - `nanopi-<ver>-windows-x86_64.exe` —— Windows 10/11
 
-以上每个 Linux 和 Android 产物都另有一份 `-wasm` 双胞胎（如
-`nanopi-<ver>-linux-x86_64-musl-wasm`），用 `--features wasm` 构建。只有要跑
+两个 Linux 产物都另有一份 `-musl-wasm` 版本
+（`nanopi-<ver>-linux-x86_64-musl-wasm`、
+`nanopi-<ver>-linux-aarch64-musl-wasm`），用 `--features wasm` 构建。只有要跑
 `[[extensions]]` WASM 插件时才需要它 —— 它内含 wasmtime 运行时。
+不再发布 GNU/glibc Linux 和 Android 二进制。
 
 macOS 和 Windows 只发标准版；要插件支持请自行编译 `cargo build --release --features wasm`。
 
@@ -65,13 +64,10 @@ nanopi 用内置的 hickory 解析器，它只读 `/etc/resolv.conf`，没有别
 Android 上没有这个文件（DNS 由 netd 负责），所以**静态 musl** 版在手机上
 每个请求都会失败：`error reading DNS system conf for hickory-dns: io error: os error 2`。
 
-`android-aarch64` 产物已经处理好了：在 Android 上 nanopi 会关掉 hickory，改用
-libc 的 `getaddrinfo`，在链接 bionic 的二进制里它会走到 netd。（注意**光链接
-bionic 是不够的**——reqwest 是按编译期 feature 选解析器的，这个切换必须在运行时
-做，见 `src/net.rs`。）静态 musl 版做不到这点：musl 自己的解析器读同一个不存在
-的文件，然后默认 `127.0.0.1:53`。
-
-所以手机上优先用 `android-aarch64`。如果你用的是 musl 版，显式给它 nameserver：
+现在不发布 Android 二进制。自行从源码编译 `aarch64-linux-android`（需要
+Android NDK）时，nanopi 会关掉 hickory，改用 libc 的 `getaddrinfo` 走到 netd
+（见 `src/net.rs`）。静态 musl 版做不到这点：musl 自己的解析器读同一个不存在
+的文件，然后默认 `127.0.0.1:53`。所以要显式给它 nameserver：
 
 ```bash
 export NANOPI_DNS=223.5.5.5,119.29.29.29     # 或任意 IP[:port] 列表

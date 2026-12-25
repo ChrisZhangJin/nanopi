@@ -46,7 +46,7 @@ jobs:
         # by TEST_LOCK, so no global serial flag is needed.
         run: cargo test --all-targets
 
-  # The release matrix ships `-wasm` variants for every Linux target, so
+  # The release matrix ships `-musl-wasm` variants for Linux, so
   # a compile error that only appears under the feature would otherwise
   # stay invisible until a tag is pushed. Checked, not tested: pulling in
   # wasmtime + cranelift already costs a few minutes, and the feature's
@@ -88,7 +88,7 @@ jobs:
   # The release matrix ships a `windows-x86_64` binary, but every job
   # above runs on Linux — so a `cfg`-gated break on Windows stayed
   # invisible until a tag was pushed, and then only as one red job in a
-  # release that still uploaded its other nine assets. That is exactly
+  # release that still uploaded its other assets. That is exactly
   # how `libc::getppid()` reached `src/main.rs` unguarded in v0.13.0 and
   # shipped two releases with no Windows binary at all.
   #
@@ -113,8 +113,10 @@ jobs:
       - uses: actions/checkout@v5
 
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
 
       - uses: Swatinem/rust-cache@v2
 
       - name: cargo check
-        run: cargo check
+        run: cargo check --locked --lib --bins --target x86_64-pc-windows-msvc
