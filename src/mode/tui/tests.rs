@@ -607,6 +607,25 @@ fn report_titles_carry_their_own_completion_time() {
             "{rows:#?}"
         );
     }
+
+    // Replayed from the session: the stored send time, not the clock.
+    let entries = [session::SessionEntry::Message {
+        id: "1".into(),
+        timestamp: sent.into(),
+        role: "user".into(),
+        content: bare.into(),
+        model: None,
+        origin: Some("auto".into()),
+    }];
+    let replayed = held_rows(|term| {
+        replay_history(term, &mut app, &entries, "m").unwrap();
+    });
+    let want = format!(" · {}", stamp(sent));
+    assert_eq!(
+        replayed.iter().filter(|r| r.ends_with(&want)).count(),
+        1,
+        "{replayed:#?}"
+    );
 }
 
 #[test]
