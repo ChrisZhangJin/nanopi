@@ -1051,30 +1051,6 @@ pub(crate) fn last_idle_compact_version<'a>(
     })
 }
 
-/// Local last-activity time (ISSUE #5): the later of the last user
-/// message and the last idle-compaction attempt, as recorded in the
-/// session. Local metadata for idle decisions only — never sent to a
-/// provider. ISO-8601 UTC strings compare chronologically.
-pub(crate) fn last_local_activity<'a>(
-    entries: impl DoubleEndedIterator<Item = &'a SessionEntry> + Clone,
-) -> Option<String> {
-    let user = entries.clone().rev().find_map(|e| match e {
-        SessionEntry::Message {
-            role, timestamp, ..
-        } if role == "user" => Some(timestamp),
-        _ => None,
-    });
-    let idle = entries.rev().find_map(|e| match e {
-        SessionEntry::IdleCompactAttempt { timestamp, .. } => Some(timestamp),
-        _ => None,
-    });
-    user.into_iter()
-        .chain(idle)
-        .filter(|t| !t.is_empty())
-        .max()
-        .cloned()
-}
-
 /// Summary row for the `/resume` picker: a session file with enough
 /// metadata to identify it visually (short id, model, first user
 /// message preview).

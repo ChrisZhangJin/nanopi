@@ -279,11 +279,6 @@ pub(in crate::mode::tui) async fn session_actions(
             // launch spec, including back to `None`.
             let restored_personality = new_agent.personality;
             crate::tool::agent::update_launch_spec(|spec| spec.personality = restored_personality);
-            app.last_activity = restored_last_activity(
-                new_agent.compact_gate.last_activity(),
-                std::time::Instant::now(),
-                chrono::Utc::now(),
-            );
             let new_session_id = new_agent.session_id.clone();
             let _ = session::set_active_session(&cwd, &path);
             swap_agent_with_reason(agent_slot, new_agent, "resume").await;
@@ -296,8 +291,6 @@ pub(in crate::mode::tui) async fn session_actions(
             app.input.clear();
             app.thinking = None;
             refresh_status(app, agent_slot).await;
-            // Check the armed resume gate now, in the background.
-            start_resume_compact(app, agent_slot);
 
             // Redraw the resumed session's transcript into scrollback
             // so users see the full history they're picking up on

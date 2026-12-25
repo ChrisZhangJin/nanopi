@@ -220,10 +220,9 @@ impl Agent {
         let mut compact_gate = crate::agent::loop_::compact_gate::CompactGate::new();
         // ISSUE #5: an idle pass already considered (committed, failed or
         // cancelled) this version before the restart; do not re-request.
-        compact_gate.restore_idle(
-            session::last_idle_compact_version(entries.iter().map(|(_, e)| e)),
-            session::last_local_activity(entries.iter().map(|(_, e)| e)),
-        );
+        compact_gate.restore_idle(session::last_idle_compact_version(
+            entries.iter().map(|(_, e)| e),
+        ));
         repair_orphaned_tool_calls(&mut context);
         note_if_session_ended_mid_turn(&context);
         Ok(Self {

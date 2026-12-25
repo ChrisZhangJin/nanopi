@@ -11292,29 +11292,6 @@ fn idle_compact_is_off_by_default_and_waits_for_quiet_time() {
     assert!(!idle_compact_due(&app, true, true, later));
 }
 
-#[test]
-fn idle_timer_resumes_from_saved_local_activity() {
-    let mut app = mkapp();
-    app.idle_compact_after = Some(std::time::Duration::from_secs(60));
-    let now = std::time::Instant::now();
-    let utc = chrono::Utc::now();
-    let stamp = |secs: i64| {
-        (utc - chrono::Duration::seconds(secs)).to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
-    };
-    // Saved activity older than the threshold: due immediately.
-    app.last_activity = restored_last_activity(Some(&stamp(120)), now, utc);
-    assert!(idle_compact_due(&app, true, true, now));
-    // Recent activity: the remaining quiet time still applies.
-    app.last_activity = restored_last_activity(Some(&stamp(30)), now, utc);
-    assert!(!idle_compact_due(&app, true, true, now));
-    // No record, a future time, or garbage: unchanged behavior (now).
-    for saved in [None, Some(stamp(-600)), Some("not a time".to_string())] {
-        app.last_activity = restored_last_activity(saved.as_deref(), now, utc);
-        assert_eq!(app.last_activity, now, "{saved:?}");
-        assert!(!idle_compact_due(&app, true, true, now));
-    }
-}
-
 #[tokio::test]
 async fn user_message_during_idle_compact_cancels_it_and_queues_verbatim() {
     let mut app = mkapp();
@@ -11364,33 +11341,55 @@ async fn user_message_during_idle_compact_cancels_it_and_queues_verbatim() {
 }
 
 #[tokio::test]
-async fn resume_gate_runs_in_background_on_load_and_a_skip_stays_silent() {
-    let dir = tmp_dir();
-    let mut agent = agent_with_id(&dir, "resume-gate", HooksConfig::default());
-    let agent_slot: Arc<Mutex<Option<Agent>>> = Arc::new(Mutex::new(None));
+async fn opening_a_session_compacts_nothing_and_restarts_the_idle_timer() {
+    let _h = crate::TempNanopiHome::new();
+    let cwd = tmp_dir();
+    let (path, _) = crate::session::new_session(&cwd, "m", "https://api.example/v1").unwrap();
+    // Large eligible history whose last activity is long past.
+    for (role, content) in [
+        ("user", "x".repeat(600_000)),
+        ("assistant", "y".repeat(80_000)),
+    ] {
+        session::append_entry(
+            &path,
+            &session::SessionEntry::Message {
+                id: crate::util::uuid::v7().to_string(),
+                timestamp: "2020-01-01T00:00:00Z".into(),
+                role: role.into(),
+                content,
+                model: None,
+                origin: None,
+            },
+        )
+        .unwrap();
+    }
+    let live = agent_with_id(&cwd, "open-no-compact", HooksConfig::default());
+    let slot = Arc::new(Mutex::new(Some(live)));
     let mut app = mkapp();
-    // Not armed: nothing starts.
-    *agent_slot.lock().await = Some(agent_with_id(&dir, "idle", HooksConfig::default()));
-    assert!(!start_resume_compact(&mut app, &agent_slot));
-    assert!(app.compact_task.is_none());
-    // Armed by a resume: the check starts at once, in the background,
-    // and input meanwhile waits in the compaction queue.
-    agent.compact_gate.arm_resume();
-    *agent_slot.lock().await = Some(agent);
-    assert!(start_resume_compact(&mut app, &agent_slot));
-    assert!(compacting(&app));
-    assert!(
-        app.idle_compact.is_some(),
-        "reported like an idle pass: a skip shows nothing"
-    );
-    let out = app.compact_task.take().unwrap().await.unwrap();
-    assert!(!out.ran, "an empty session is skipped");
-    let g = agent_slot.lock().await;
-    let a = g.as_ref().expect("agent back in its slot");
-    assert!(
-        !a.compact_gate_pending(),
-        "the first turn has nothing left to check"
-    );
+    let after = std::time::Duration::from_secs(60);
+    app.idle_compact_after = Some(after);
+    app.last_activity = std::time::Instant::now() - after;
+    let mut term = test_term();
+    let (mut ag_rx, mut steer_tx, mut cancel, mut turn_task) = (None, None, None, None);
+    let mut follow_up: VecDeque<QueuedTurn> = VecDeque::new();
+    handle_action(
+        KeyAction::ResumeSession(path.to_path_buf()),
+        &mut app,
+        &mut term,
+        &slot,
+        &mut ag_rx,
+        &mut steer_tx,
+        &mut follow_up,
+        &mut cancel,
+        &mut turn_task,
+    )
+    .await
+    .unwrap();
+    assert!(app.compact_task.is_none(), "no load-triggered pass");
+    assert!(app.idle_compact.is_none());
+    let now = std::time::Instant::now();
+    assert!(!idle_compact_due(&app, true, true, now));
+    assert!(idle_compact_due(&app, true, true, now + after));
 }
 
 // ── Watch sidecar notices (docs/design/watch-sidecar.md §6, §9, §12) ──

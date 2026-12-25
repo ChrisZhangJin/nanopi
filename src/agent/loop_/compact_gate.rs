@@ -1,4 +1,4 @@
-//! Pre-request compaction shared by explicit resumes and live model changes.
+//! Pre-request compaction for live model changes, exit and idle passes.
 
 use std::hash::{Hash, Hasher};
 
@@ -27,10 +27,6 @@ pub struct CompactGate {
     checked_history: Option<u64>,
     /// History version last considered by an idle pass (ISSUE #5).
     idle_checked: Option<u64>,
-    /// Local last-activity time restored from the session (ISSUE #5):
-    /// the later of the last user message and the last idle attempt.
-    /// Local metadata only; never part of a provider request.
-    last_activity: Option<String>,
     previous: Option<PreviousEndpoint>,
     /// History version the outgoing endpoint already tried to summarize
     /// before a switch: it is not asked again for the same version.
@@ -68,18 +64,11 @@ impl CompactGate {
     }
 
     /// Restore idle-compaction state replayed from the session JSONL.
-    pub(crate) fn restore_idle(&mut self, version: Option<u64>, last_activity: Option<String>) {
+    pub(crate) fn restore_idle(&mut self, version: Option<u64>) {
         self.idle_checked = version;
-        self.last_activity = last_activity;
     }
 
-    /// Local last-activity timestamp restored from the session, if any.
-    /// Seeds the TUI idle timer after start-up, `/resume` and `--continue`.
-    pub(crate) fn last_activity(&self) -> Option<&str> {
-        self.last_activity.as_deref()
-    }
-
-    /// `[compaction] auto_compact`: when off, resume / model-switch /
+    /// `[compaction] auto_compact`: when off, quit / model-switch /
     /// idle compaction never arm; only the threshold `maybe_compact`
     /// and a manual `/compact` remain.
     pub(crate) fn auto_compact(&self) -> bool {
@@ -88,17 +77,10 @@ impl CompactGate {
     }
 
     /// `[compaction] resume_min_tokens`: below this estimated size a
-    /// resume / model-switch pass is skipped (`below-size`).
+    /// quit / model-switch pass is skipped (`below-size`).
     pub(crate) fn resume_min_tokens(&self) -> u64 {
         self.resume_min_tokens
             .unwrap_or_else(compact::resume_min_tokens)
-    }
-
-    pub(crate) fn arm_resume(&mut self) {
-        if !self.auto_compact() {
-            return;
-        }
-        self.pending = Some("resume");
     }
 
     /// Called only when a new orchestrator endpoint is actually applied.
@@ -156,7 +138,7 @@ impl CompactGate {
             // summarize any new history. This survives process restarts.
             Some(1) if !safety && has_prior_summary(ctx) => Err("no-growth"),
             // Already compacted and too few new user turns since: a
-            // resume / model switch alone does not justify another
+            // quit / model switch alone does not justify another
             // pass. Counted from the replayed context, so it survives
             // restarts. The safety threshold is never gated.
             Some(_) if !safety && recent_compact(ctx) => Err("recent-compact"),
@@ -273,27 +255,6 @@ pub(crate) const SWITCH_TRIGGER: &str = "model-switch";
 pub(crate) const IDLE_TRIGGER: &str = "idle";
 
 impl Agent {
-    /// Whether a resume / model-switch check is armed for the next turn.
-    pub(crate) fn compact_gate_pending(&self) -> bool {
-        self.compact_gate.is_pending()
-    }
-
-    /// Run the armed resume / model-switch gate now, with no prompt: the
-    /// same [`CompactGate::check`] (eligibility, `below-size`, metrics) the
-    /// next turn would run, so the TUI can do it right after a session is
-    /// loaded instead of on the first message. No-op (`None`) when the
-    /// gate is not armed. Returns true if a checkpoint committed. Errors
-    /// (an oversized context) leave the gate armed for the turn path.
-    pub(crate) async fn check_compact_gate_now(&mut self) -> Option<bool> {
-        if !self.compact_gate.is_pending() {
-            return None;
-        }
-        let mut gate = std::mem::take(&mut self.compact_gate);
-        let result = gate.check(self, "", None).await;
-        self.compact_gate = gate;
-        Some(matches!(result, Ok(Eligibility::Committed { .. })))
-    }
-
     /// Whether [`Agent::compact_before_leaving`] would send a request now.
     /// `next_model` gets the next ordinary request (this agent's own model
     /// at exit). Request-free, changes nothing.
@@ -377,7 +338,7 @@ impl Agent {
         } else if self.compact_gate.idle_checked == Some(version) {
             Some("already-checked")
         } else if self.compact_gate.is_pending() {
-            // The resume/model-switch gate handles this before the next turn.
+            // The model-switch gate handles this before the next turn.
             Some("gate-pending")
         } else if !compact::should_auto_compact(self.context.estimate_chars(), window) {
             Some("below-threshold")
@@ -447,9 +408,7 @@ impl Agent {
             return;
         }
         self.compact_gate.idle_checked = Some(version);
-        if crate::session::append_idle_compact_attempt(&self.session_path, version).is_ok() {
-            self.compact_gate.last_activity = Some(crate::util::time::now_iso8601());
-        }
+        let _ = crate::session::append_idle_compact_attempt(&self.session_path, version);
     }
 }
 
@@ -470,7 +429,7 @@ fn has_prior_summary(ctx: &Context) -> bool {
 }
 
 /// Minimum new user turns after the last compaction before a
-/// resume / model-switch pass may compact again (safety excepted).
+/// quit / model-switch pass may compact again (safety excepted).
 pub(crate) const MIN_NEW_USER_TURNS: usize = 4;
 
 /// Human user turns after the leading compaction summary. Synthetic user

@@ -1066,8 +1066,6 @@ pub async fn run_tui_mode(
         a
     };
 
-    // ISSUE #5: the idle timer resumes from the session's local metadata.
-    let saved_activity = agent.compact_gate.last_activity().map(str::to_owned);
     let agent_slot: Arc<Mutex<Option<Agent>>> = Arc::new(Mutex::new(Some(agent)));
 
     // todo-0.19.1 #7: pin the session personality into the dispatch
@@ -1158,11 +1156,9 @@ pub async fn run_tui_mode(
         .unwrap_or(DEFAULT_MAX_REPLAY_ENTRIES);
     app.inline_think_tags = inline_think_tags;
     app.idle_compact_after = cfg_for_build.experimental.idle_compact_after();
-    app.last_activity = restored_last_activity(
-        saved_activity.as_deref(),
-        std::time::Instant::now(),
-        chrono::Utc::now(),
-    );
+    // ISSUE #5: opening a session is activity; only quiet time from here
+    // on counts toward idle compaction.
+    app.last_activity = std::time::Instant::now();
     app.mcp = mcp;
     // After the app exists and before the loop: the sidecar polls from
     // here on and every exit below goes through `shutdown_watch`.
@@ -1243,9 +1239,6 @@ pub async fn run_tui_mode(
             )?;
         }
     }
-    // A resumed session's compaction check runs now, in the background,
-    // not when the first message is sent.
-    start_resume_compact(&mut app, &agent_slot);
     let mut result = run_app(
         &mut terminal,
         &mut app,

@@ -840,7 +840,8 @@ OpenAI-style requests without an output cap) it is a separate summary prompt.
 
 Esc skips the wait, and it ends by itself after 90 seconds. If the pass is
 skipped, times out or fails, the full history is kept and the quit or switch
-goes on. Resuming a session and switching with `/model` still check as before.
+goes on. Switching with `/model` checks before the next request. Opening a
+session (`--continue`, `/resume`, fork or import) never compacts by itself.
 
 These passes only run above `resume_min_tokens`, or when the conversation is
 close to the window of the model that continues it. A conversation compacted
@@ -1429,7 +1430,7 @@ In addition to the Claude Code-protocol trio above, nanopi exposes four lifecycl
 
 For all four, the `matcher` runs against the turn number string (so `^1$` fires only on the first turn), and stdin carries `{ "turn_count": N, ... }` plus event-specific fields. Full enumeration in [`config.toml.example`](https://github.com/ChrisZhangJin/nanopi/blob/main/config.toml.example).
 
-Two more fire around context compaction: `session_before_compact` and `session_compact`. Both are advisory, and their `matcher` runs against the reason string (`threshold`, `manual`, `resume`, `model-switch`, `quit`, `idle` or `safety`).
+Two more fire around context compaction: `session_before_compact` and `session_compact`. Both are advisory, and their `matcher` runs against the reason string (`threshold`, `manual`, `model-switch`, `quit`, `idle` or `safety`).
 
 ## Watch sidecar (`[[watch]]`, `/watch`)
 

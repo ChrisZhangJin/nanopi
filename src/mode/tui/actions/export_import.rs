@@ -224,7 +224,6 @@ pub(in crate::mode::tui) async fn export_import_actions(
             app.input.clear();
             app.thinking = None;
             refresh_status(app, agent_slot).await;
-            start_resume_compact(app, agent_slot);
             insert_line(
                 term,
                 Line::from(vec![Span::styled(

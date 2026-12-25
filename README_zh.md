@@ -589,7 +589,8 @@ auto-compact 也只能退回到更粗糙的字符数阈值。底栏原来的 `(a
 正常退出前，以及用 `/profile use` 切到其他账号或模型前压缩一次：由仍有提示缓存的原模型
 写摘要，界面显示进度，Esc 可跳过，最多等 90 秒。跳过、超时或失败时保留完整历史，退出或
 切换照常进行。只有估算 token 数达到 `[compaction] resume_min_tokens`（默认 128000）或
-接近后续模型的窗口时才会触发；`auto_compact = false` 可关闭。
+接近后续模型的窗口时才会触发；`auto_compact = false` 可关闭。打开会话（`--continue`、
+`/resume`、fork 或导入）本身不会触发压缩。
 
 首次以交互模式启动时，nanopi 会写出 `~/.nanopi/models.json`。内置表里没有的
 模型，加到 `custom` 里即可：

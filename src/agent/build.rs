@@ -484,12 +484,12 @@ impl Agent {
         // interactive/print `--continue` was not.
         self.context.tools = self.registry.all_specs();
 
-        // `[compaction] resume_min_tokens` for every resume path (TUI,
-        // print, /resume); a broken config keeps the current value.
+        // `[compaction] resume_min_tokens` (quit / switch passes) for every
+        // resume path; a broken config keeps the current value. Loading a
+        // session never arms a compaction by itself.
         if let Ok(cfg) = crate::config::load_config(&self.cwd) {
             crate::agent::compact::set_resume_min_tokens(cfg.resume_min_tokens());
         }
-        self.compact_gate.arm_resume();
 
         // The second of the two Agent construction paths — see
         // `build_fresh`. A dispatch installed in only one of them works

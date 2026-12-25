@@ -338,7 +338,6 @@ pub(in crate::mode::tui) async fn execute_fork(
         .map(|(_, e)| Trace::from_entries(&e))
         .unwrap_or_default();
     refresh_status(app, agent_slot).await;
-    start_resume_compact(app, agent_slot);
     app.input.clear();
     if let Some(text) = fork.prefill.as_ref().filter(|s| !s.is_empty()) {
         app.input.insert_str(text);

@@ -125,7 +125,7 @@ fn session_fixture(
     head: usize,
     tail: usize,
     calls: &Calls,
-    resume: bool,
+    hydrated: bool,
 ) -> (Agent, crate::ScratchPath) {
     let dir = crate::ScratchPath::dir("nanopi-gate-");
     let path = dir.join("session.jsonl");
@@ -151,7 +151,7 @@ fn session_fixture(
         .unwrap();
     }
     let mut agent = Agent::load_session(&path, &dir).unwrap();
-    if resume {
+    if hydrated {
         hydrate(&mut agent, Fake::new(calls, WIDE));
     } else {
         agent.provider = Box::new(Fake::new(calls, WIDE));
@@ -195,6 +195,19 @@ fn switch(agent: &mut Agent, model: &str, fake: Fake) {
     agent.model = model.into();
 }
 
+/// Arm the gate through its real trigger: a switch to another account on
+/// the same model, so window-dependent expectations stay put.
+fn rearm(agent: &mut Agent, fake: Fake) {
+    let model = agent.model.clone();
+    let old = std::mem::replace(&mut agent.provider, Box::new(fake));
+    agent.compact_gate.arm_model_switch(
+        ("old-account", &model),
+        ("account", &model),
+        old,
+        &agent.context,
+    );
+}
+
 fn snapshot(agent: &Agent) -> (Vec<u8>, Vec<u8>) {
     (
         std::fs::read(&agent.session_path).unwrap(),
@@ -232,9 +245,10 @@ fn tail() -> usize {
 }
 
 #[tokio::test]
-async fn short_resume_does_not_send_or_write() {
+async fn short_history_switch_does_not_send_or_write() {
     let calls = Calls::default();
     let (mut agent, _dir) = session_fixture(12, 16, &calls, true);
+    rearm(&mut agent, Fake::new(&calls, WIDE));
     let before = snapshot(&agent);
     assert_eq!(
         check(&mut agent).await.unwrap(),
@@ -251,9 +265,10 @@ async fn short_resume_does_not_send_or_write() {
 }
 
 #[tokio::test]
-async fn long_resume_summarizes_once_before_the_first_turn() {
+async fn long_history_switch_summarizes_once_before_the_first_turn() {
     let calls = Calls::default();
     let (mut agent, _dir) = session_fixture(4000, tail(), &calls, true);
+    rearm(&mut agent, Fake::new(&calls, WIDE));
     assert!(calls.lock().unwrap().is_empty());
     assert_eq!(turn(&mut agent).await.unwrap(), "answer");
     assert_eq!(*calls.lock().unwrap(), ["summary", "ordinary"]);
@@ -295,9 +310,10 @@ async fn long_resume_summarizes_once_before_the_first_turn() {
 }
 
 #[tokio::test]
-async fn repeated_resume_without_growth_is_request_free_after_reload() {
+async fn repeated_switch_without_growth_is_request_free_after_reload() {
     let calls = Calls::default();
     let (mut agent, _dir) = session_fixture(4000, tail(), &calls, true);
+    rearm(&mut agent, Fake::new(&calls, WIDE));
     assert!(matches!(
         check(&mut agent).await.unwrap(),
         Eligibility::Committed { .. }
@@ -305,6 +321,7 @@ async fn repeated_resume_without_growth_is_request_free_after_reload() {
     let mut reloaded = Agent::load_session(&agent.session_path, &agent.cwd).unwrap();
     hydrate(&mut reloaded, Fake::new(&calls, WIDE));
     reloaded.compact_gate.resume_min_tokens = Some(0);
+    rearm(&mut reloaded, Fake::new(&calls, WIDE));
     let before = snapshot(&reloaded);
     assert_eq!(
         check(&mut reloaded).await.unwrap(),
@@ -317,7 +334,7 @@ async fn repeated_resume_without_growth_is_request_free_after_reload() {
 }
 
 #[tokio::test]
-async fn overlapping_resume_and_switch_use_old_prefix_once() {
+async fn switch_uses_old_prefix_once() {
     let calls = Calls::default();
     let (mut agent, _dir) = session_fixture(4000, tail(), &calls, true);
     hydrate(
@@ -372,7 +389,7 @@ async fn sent_append_failure_preserves_history_and_never_falls_back_or_retries()
             reason: "attempt-failed"
         }
     );
-    agent.compact_gate.arm_resume();
+    rearm(&mut agent, Fake::new(&calls, "qwen-max"));
     assert_eq!(
         check(&mut agent).await.unwrap(),
         Eligibility::Skipped {
@@ -492,8 +509,9 @@ async fn idle_precheck_below_threshold_or_without_budget_sends_nothing() {
     let (mut big, dir2) = idle_fixture(&calls);
     let before = snapshot(&big);
     assert_eq!(big.idle_compact_precheck(false), Err("no-budget"));
-    // An armed resume gate owns the next compaction.
+    // An armed switch gate owns the next compaction.
     let (mut resumed, _dir3) = session_fixture(IDLE_HEAD, tail(), &calls, true);
+    rearm(&mut resumed, Fake::new(&calls, WIDE));
     assert_eq!(resumed.idle_compact_precheck(true), Err("gate-pending"));
 
     assert!(calls.lock().unwrap().is_empty(), "zero provider requests");
@@ -625,7 +643,6 @@ async fn failed_or_cancelled_idle_version_is_request_free_after_reload() {
     );
     let mut reloaded = reload(&agent, &calls, &dir);
     assert_eq!(reloaded.idle_compact_precheck(true), Err("already-checked"));
-    assert!(reloaded.compact_gate.last_activity().is_some());
     assert_eq!(
         *calls.lock().unwrap(),
         ["summary"],
@@ -718,7 +735,7 @@ fn append_exchange(agent: &Agent, answer_chars: usize) {
     }
 }
 
-/// `--continue`: replay the JSONL, hydrate (arms the resume gate).
+/// `--continue`: replay the JSONL and hydrate. Nothing is armed.
 fn resume(agent: &Agent, calls: &Calls, dir: &std::path::Path) -> Agent {
     let mut reloaded = Agent::load_session(&agent.session_path, &agent.cwd).unwrap();
     hydrate(&mut reloaded, Fake::new(calls, WIDE));
@@ -736,7 +753,7 @@ async fn manual_compact_then_short_growth_is_not_recompacted_after_restart() {
     // One more exchange after /compact, then quit and `--continue`.
     append_exchange(&agent, tail());
     let mut resumed = resume(&agent, &calls, &dir);
-    assert!(resumed.compact_gate.is_pending());
+    rearm(&mut resumed, Fake::new(&calls, WIDE));
     let before = snapshot(&resumed);
     assert_eq!(
         check(&mut resumed).await.unwrap(),
@@ -754,9 +771,10 @@ async fn manual_compact_then_short_growth_is_not_recompacted_after_restart() {
 }
 
 #[tokio::test]
-async fn four_new_user_turns_after_compact_allow_the_resume_pass() {
+async fn four_new_user_turns_after_compact_allow_the_switch_pass() {
     let calls = Calls::default();
     let (mut agent, dir) = session_fixture(4000, tail(), &calls, true);
+    rearm(&mut agent, Fake::new(&calls, WIDE));
     assert!(matches!(
         check(&mut agent).await.unwrap(),
         Eligibility::Committed { .. }
@@ -766,6 +784,7 @@ async fn four_new_user_turns_after_compact_allow_the_resume_pass() {
     }
     let mut resumed = resume(&agent, &calls, &dir);
     assert_eq!(user_turns_since_summary(&resumed.context), 3);
+    rearm(&mut resumed, Fake::new(&calls, WIDE));
     assert_eq!(
         check(&mut resumed).await.unwrap(),
         Eligibility::Skipped {
@@ -775,9 +794,12 @@ async fn four_new_user_turns_after_compact_allow_the_resume_pass() {
     append_exchange(&agent, tail() / 3);
     let mut resumed = resume(&agent, &calls, &dir);
     assert_eq!(user_turns_since_summary(&resumed.context), 4);
+    rearm(&mut resumed, Fake::new(&calls, WIDE));
     assert_eq!(
         check(&mut resumed).await.unwrap(),
-        Eligibility::Committed { reason: "resume" }
+        Eligibility::Committed {
+            reason: "model-switch"
+        }
     );
     assert_eq!(*calls.lock().unwrap(), ["summary", "summary"]);
 }
@@ -791,6 +813,7 @@ async fn safety_compaction_ignores_the_recent_compact_gate() {
     append_exchange(&agent, IDLE_HEAD + tail());
     let mut resumed = resume(&agent, &calls, &dir);
     assert_eq!(user_turns_since_summary(&resumed.context), 1);
+    rearm(&mut resumed, Fake::new(&calls, WIDE));
     assert_eq!(
         check(&mut resumed).await.unwrap(),
         Eligibility::Committed { reason: "safety" }
@@ -803,8 +826,7 @@ async fn auto_compact_off_keeps_only_threshold_and_manual_compaction() {
     let (mut agent, dir) = idle_fixture(&calls);
     agent.compact_gate.auto_compact = Some(false);
     assert!(!agent.compact_gate.auto_compact());
-    // Resume and model switch never arm the gate.
-    agent.compact_gate.arm_resume();
+    // A model switch never arms the gate.
     switch(&mut agent, "qwen-max", Fake::new(&calls, WIDE));
     assert!(!agent.compact_gate.is_pending());
     // Idle compaction is off too, request-free, with a visible reason.
@@ -827,15 +849,12 @@ async fn auto_compact_off_keeps_only_threshold_and_manual_compaction() {
     assert!(resumed.compact_now(None, "manual").await);
 }
 
-#[tokio::test]
-async fn auto_compact_on_resume_arms_the_gate_by_default() {
-    let mut gate = CompactGate::new();
-    assert!(gate.auto_compact(), "default on");
-    gate.arm_resume();
-    assert!(gate.is_pending());
+#[test]
+fn auto_compact_is_on_by_default() {
+    assert!(CompactGate::new().auto_compact());
 }
 
-// ── Human turns only, and a size floor for resume / model switch ──
+// ── Human turns only, and a size floor for model switch ──
 
 /// Append a user-role message (human or notice) and an assistant reply.
 fn append_user(agent: &Agent, user: &str, answer_chars: usize) {
@@ -903,7 +922,7 @@ async fn user_scenario(calls: &Calls, humans: usize) -> (Agent, crate::ScratchPa
     }
     let mut resumed = resume(&agent, calls, &dir);
     resumed.model = MILLION.into();
-    resumed.provider = Box::new(Fake::new(calls, MILLION));
+    rearm(&mut resumed, Fake::new(calls, MILLION));
     (resumed, dir)
 }
 
@@ -926,7 +945,9 @@ async fn notices_do_not_count_toward_new_user_turns() {
     assert_eq!(user_turns_since_summary(&resumed.context), 4);
     assert_eq!(
         check(&mut resumed).await.unwrap(),
-        Eligibility::Committed { reason: "resume" }
+        Eligibility::Committed {
+            reason: "model-switch"
+        }
     );
 }
 
@@ -970,49 +991,26 @@ async fn size_floor_applies_to_model_switch_but_not_to_safety() {
     // Past the near-window threshold: safety compacts whatever the floor.
     let (mut big, _dir2) = session_fixture(IDLE_HEAD, tail(), &calls, true);
     big.compact_gate.resume_min_tokens = Some(u64::MAX);
+    rearm(&mut big, Fake::new(&calls, WIDE));
     assert_eq!(
         check(&mut big).await.unwrap(),
         Eligibility::Committed { reason: "safety" }
     );
 }
 
-// ── The resume gate runs on load, not on the first message ──
+// ── Loading a session never compacts ──
 
 #[tokio::test]
-async fn load_time_check_skips_silently_and_first_turn_sends_only_the_request() {
+async fn loading_large_history_arms_nothing_and_first_turn_sends_only_the_request() {
     let calls = Calls::default();
-    let (mut resumed, dir) = user_scenario(&calls, 4).await;
-    resumed.compact_gate.resume_min_tokens = None;
-    calls.lock().unwrap().clear();
-    assert!(resumed.compact_gate_pending());
-    assert_eq!(resumed.check_compact_gate_now().await, Some(false));
-    assert!(!resumed.compact_gate_pending(), "check clears the gate");
-    assert_eq!(resumed.check_compact_gate_now().await, None, "not armed");
-    let rows = metrics::read_rows(&dir, None);
-    assert_eq!(rows.back().unwrap().0.reason, "below-size");
-    let n = rows.len();
-    // The first message is an ordinary request; no resume pass.
-    assert_eq!(turn(&mut resumed).await.unwrap(), "answer");
-    assert_eq!(*calls.lock().unwrap(), ["ordinary"]);
-    assert!(metrics::read_rows(&dir, None)
-        .iter()
-        .skip(n)
-        .all(|(row, _)| row.trigger != "resume"));
-}
-
-#[tokio::test]
-async fn load_time_check_commits_before_the_first_turn() {
-    let calls = Calls::default();
-    let (mut agent, _dir) = session_fixture(4000, tail(), &calls, true);
-    assert_eq!(agent.check_compact_gate_now().await, Some(true));
-    assert_eq!(checkpoints(&agent), 1);
+    let (mut agent, dir) = session_fixture(4000, tail(), &calls, true);
+    assert!(!agent.compact_gate.is_pending());
+    // The history is eligible for a pass: only the load trigger is gone.
+    assert!(agent.leaving_compact_due(WIDE));
     assert_eq!(turn(&mut agent).await.unwrap(), "answer");
-    assert_eq!(*calls.lock().unwrap(), ["summary", "ordinary"]);
-    assert_eq!(
-        checkpoints(&agent),
-        1,
-        "the first turn does not compact again"
-    );
+    assert_eq!(*calls.lock().unwrap(), ["ordinary"]);
+    assert_eq!(checkpoints(&agent), 0);
+    assert!(metrics::read_rows(&dir, None).is_empty());
 }
 
 // ── Compaction before leaving: normal exit and profile switch ──
@@ -1060,7 +1058,7 @@ async fn quit_pass_is_replayed_and_the_restart_does_not_compact_again() {
         .context
         .flatten_range(0, 1)
         .contains("fixture-only sentinel"));
-    assert_eq!(resumed.check_compact_gate_now().await, Some(false));
+    assert!(!resumed.compact_gate.is_pending());
     assert!(!resumed.leaving_compact_due(WIDE));
     assert_eq!(
         leave(&mut resumed, QUIT_TRIGGER, WIDE).await,
@@ -1094,13 +1092,19 @@ async fn leaving_is_request_free_when_small_disabled_or_already_checked() {
         leave(&mut short, QUIT_TRIGGER, WIDE).await,
         LeaveOutcome::NotDue
     );
-    // The resume check already tried this history and failed.
+    // A switch check already tried this history and failed.
     let (mut failed, _d) = session_fixture(4000, tail(), &calls, true);
-    failed.provider = Box::new(Fake {
-        fail_summary: true,
-        ..Fake::new(&calls, WIDE)
-    });
-    assert_eq!(failed.check_compact_gate_now().await, Some(false));
+    rearm(
+        &mut failed,
+        Fake {
+            fail_summary: true,
+            ..Fake::new(&calls, WIDE)
+        },
+    );
+    assert!(matches!(
+        check(&mut failed).await.unwrap(),
+        Eligibility::Failed { .. }
+    ));
     assert_eq!(*calls.lock().unwrap(), ["summary"]);
     assert_eq!(
         leave(&mut failed, QUIT_TRIGGER, WIDE).await,
@@ -1110,7 +1114,7 @@ async fn leaving_is_request_free_when_small_disabled_or_already_checked() {
 }
 
 #[tokio::test]
-async fn skipped_timed_out_or_failed_leave_keeps_history_and_the_resume_check() {
+async fn skipped_timed_out_or_failed_leave_keeps_history_and_the_next_quit_pass() {
     for (end, reason) in [
         (LeaveOutcome::Skipped, "user-skip"),
         (LeaveOutcome::TimedOut, "timeout"),
@@ -1147,9 +1151,13 @@ async fn skipped_timed_out_or_failed_leave_keeps_history_and_the_resume_check() 
         assert_eq!(snapshot(&agent), before, "{reason}");
         assert_eq!(last_row(&dir).2, reason);
         assert_eq!(*calls.lock().unwrap(), ["summary"]);
-        // The next start still has its own check.
+        // The next start arms nothing; its own quit pass still runs.
         let mut resumed = resume(&agent, &calls, &dir);
-        assert_eq!(resumed.check_compact_gate_now().await, Some(true));
+        assert!(!resumed.compact_gate.is_pending());
+        assert_eq!(
+            leave(&mut resumed, QUIT_TRIGGER, WIDE).await,
+            LeaveOutcome::Committed
+        );
     }
 }
 

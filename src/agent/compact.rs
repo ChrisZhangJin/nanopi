@@ -58,7 +58,7 @@ pub fn auto_compact_enabled() -> bool {
 }
 
 /// Process-wide `[compaction] resume_min_tokens`: estimated context
-/// tokens below which a resume / model-switch pass is skipped.
+/// tokens below which a quit / model-switch pass is skipped.
 static RESUME_MIN_TOKENS: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(crate::config::DEFAULT_RESUME_MIN_TOKENS);
 

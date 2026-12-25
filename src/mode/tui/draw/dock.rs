@@ -174,22 +174,6 @@ pub(in crate::mode::tui) fn idle_compact_due(
         && now.saturating_duration_since(app.last_activity) >= after
 }
 
-/// ISSUE #5: the idle timer's start after a load, from the session's
-/// local last-activity time (RFC3339, `CompactGate::last_activity`).
-/// `now - max(0, now_utc - saved)`; a missing, unparsable or future time
-/// falls back to `now`. Local only: never part of a provider request.
-pub(in crate::mode::tui) fn restored_last_activity(
-    saved: Option<&str>,
-    now: std::time::Instant,
-    now_utc: chrono::DateTime<chrono::Utc>,
-) -> std::time::Instant {
-    saved
-        .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
-        .and_then(|saved| (now_utc - saved.with_timezone(&chrono::Utc)).to_std().ok())
-        .and_then(|quiet| now.checked_sub(quiet))
-        .unwrap_or(now)
-}
-
 /// Start an idle pass if the agent is in its slot and passes the
 /// request-free precheck. Never blocks on the slot.
 pub(in crate::mode::tui) fn start_idle_compact(
@@ -240,58 +224,6 @@ pub(in crate::mode::tui) fn start_idle_compact(
         *slot.lock().await = Some(a);
         out
     }));
-}
-
-/// Run the resume gate right after a session is loaded (`--continue`,
-/// `/resume`, fork, import) instead of on the first message. Background,
-/// like [`start_idle_compact`]: the agent leaves its slot for the check,
-/// so input typed meanwhile queues in `compact_queue`. The pass reports
-/// through `idle_compact`, so a skip (`ran == false`) stays silent and a
-/// commit shows the usual `CompactFinished` line. The check ignores the
-/// token: a resume pass is not cancelled by input, the input just waits.
-/// No-op when the gate is not armed or the slot is busy (the start of the
-/// next turn still runs the check).
-pub(in crate::mode::tui) fn start_resume_compact(
-    app: &mut App,
-    agent_slot: &Arc<Mutex<Option<Agent>>>,
-) -> bool {
-    if app.compact_task.is_some() {
-        return false;
-    }
-    let Ok(g) = agent_slot.try_lock() else {
-        return false;
-    };
-    if !g.as_ref().is_some_and(Agent::compact_gate_pending) {
-        return false;
-    }
-    drop(g);
-    app.idle_compact = Some(CancellationToken::new());
-    let slot = agent_slot.clone();
-    app.compact_task = Some(tokio::spawn(async move {
-        let Some(mut a) = slot.lock().await.take() else {
-            return CompactOutcome {
-                ran: false,
-                before: 0,
-                after: 0,
-                usage: Default::default(),
-                endpoint_usage: Default::default(),
-                turn_count: 0,
-            };
-        };
-        let before = a.context.estimate_chars();
-        let ran = a.check_compact_gate_now().await.unwrap_or(false);
-        let out = CompactOutcome {
-            ran,
-            before,
-            after: a.context.estimate_chars(),
-            usage: a.usage_total.clone(),
-            endpoint_usage: a.main_usage.current().clone(),
-            turn_count: a.turn_count,
-        };
-        *slot.lock().await = Some(a);
-        out
-    }));
-    true
 }
 
 /// The input box's frame. While browsing history, the top border names

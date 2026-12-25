@@ -990,16 +990,10 @@ fn idle_compact_attempts_replay_the_last_version_and_activity() {
         },
     )
     .unwrap();
-    assert_eq!(
-        last_local_activity(read_session(&path).unwrap().1.iter()).as_deref(),
-        Some("2026-12-01T00:00:00Z")
-    );
     append_idle_compact_attempt(&path, 7).unwrap();
     append_idle_compact_attempt(&path, u64::MAX).unwrap();
     let (_, entries) = read_session(&path).unwrap();
     assert_eq!(last_idle_compact_version(entries.iter()), Some(u64::MAX));
-    let activity = last_local_activity(entries.iter()).unwrap();
-    assert!(activity.as_str() > "2026-12-01T00:00:00Z", "{activity}");
     // Not a tree row, not a transcript turn.
     assert!(tree_items(&entries)
         .iter()
